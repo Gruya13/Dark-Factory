@@ -1,0 +1,10 @@
+bin/*.AppImage
+arena/
+runs/
+logs/
+node_modules/
+.env
+.env.*
+agent_config.yaml
+upstreams.json
+*.log
