@@ -121,6 +121,49 @@ test('translateResponsesRequestToChat converts developer->system, flattens names
   assert.match(sse, /event: response\.created/);
   assert.match(sse, /"namespace":"mcp__factory"/);
   assert.match(sse, /event: response\.completed/);
+
+  // Verify stripNamespacePrefix + compactSystemPrompt + stripSystemBlocks + excludeTools.
+  const nsMap = new Map();
+  const compactReq = translateResponsesRequestToChat(
+    {
+      model: 'qwen2.5-7b',
+      instructions: 'Huge 9k OpenAI system prompt...',
+      input: [
+        { type: 'message', role: 'developer', content: [{ type: 'input_text', text: '<skills_instructions>bloat</skills_instructions>\nSeat policy' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Go' }] },
+      ],
+      tools: [
+        { type: 'function', name: 'jam_ask_user', parameters: { type: 'object' } },
+        {
+          type: 'namespace',
+          name: 'mcp__factory',
+          tools: [{ type: 'function', name: 'dfmcp_prepare', parameters: { type: 'object' } }],
+        },
+      ],
+    },
+    'qwen2.5-7b',
+    {
+      stripSystemBlocks: true,
+      stripNamespacePrefix: true,
+      compactSystemPrompt: 'Compact system.',
+      excludeTools: ['jam_ask_user'],
+      namespaceMapOut: nsMap,
+    },
+  );
+  assert.equal(compactReq.messages[0].content, 'Compact system.');
+  assert.equal(compactReq.messages[1].content, 'Seat policy');
+  assert.deepEqual(compactReq.tools.map((t) => t.function.name), ['dfmcp_prepare']);
+  assert.equal(nsMap.get('dfmcp_prepare'), 'mcp__factory');
+  const restored = translateChatCompletionToResponsesObject(
+    {
+      id: 'c2',
+      choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 't1', type: 'function', function: { name: 'dfmcp_prepare', arguments: '{"stage":1}' } }] } }],
+    },
+    'qwen2.5-7b',
+    { namespaceMap: nsMap },
+  );
+  assert.equal(restored.output[0].namespace, 'mcp__factory');
+  assert.equal(restored.output[0].name, 'dfmcp_prepare');
 });
 
 test('proxy retries 503, fails over to fallback, supports hot-reloaded upstreams.json, and passes harness usage.review', async () => {

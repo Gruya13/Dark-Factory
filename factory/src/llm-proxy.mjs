@@ -34,13 +34,32 @@ function extractContentText(content) {
 export function translateResponsesRequestToChat(
   reqBody,
   upstreamModelOverride,
-  { excludeToolNamespaces = [] } = {},
+  {
+    excludeToolNamespaces = [],
+    excludeTools = [],
+    stripSystemBlocks = false,
+    stripNamespacePrefix = false,
+    compactSystemPrompt = '',
+    namespaceMapOut = null,
+  } = {},
 ) {
   const messages = [];
   const excludedSet = new Set(excludeToolNamespaces);
+  const excludedToolsSet = new Set(excludeTools);
 
-  if (typeof reqBody?.instructions === 'string' && reqBody.instructions.trim().length > 0) {
-    messages.push({ role: 'system', content: reqBody.instructions });
+  const cleanSystemText = (text) => {
+    if (!stripSystemBlocks || typeof text !== 'string') return text;
+    return text
+      .replace(/<skills_instructions>[\s\S]*?<\/skills_instructions>/gi, '')
+      .replace(/<recommended_plugins>[\s\S]*?<\/recommended_plugins>/gi, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  };
+
+  if (typeof compactSystemPrompt === 'string' && compactSystemPrompt.trim().length > 0) {
+    messages.push({ role: 'system', content: compactSystemPrompt.trim() });
+  } else if (typeof reqBody?.instructions === 'string' && reqBody.instructions.trim().length > 0) {
+    messages.push({ role: 'system', content: cleanSystemText(reqBody.instructions) });
   }
 
   const input = reqBody?.input;
@@ -56,7 +75,7 @@ export function translateResponsesRequestToChat(
       }
 
       if (itemType === 'function_call') {
-        const flatName = item.namespace
+        const flatName = item.namespace && !stripNamespacePrefix
           ? `${item.namespace}${NAMESPACE_SEP}${item.name || ''}`
           : (item.name || '');
         const toolCall = {
@@ -98,7 +117,9 @@ export function translateResponsesRequestToChat(
 
       if (itemType === 'message' || (!itemType && item.role)) {
         const role = item.role === 'developer' ? 'system' : (item.role || 'user');
-        const text = extractContentText(item.content);
+        const rawText = extractContentText(item.content);
+        const text = role === 'system' ? cleanSystemText(rawText) : rawText;
+        if (role === 'system' && !text) continue;
         messages.push({ role, content: text });
       }
     }
@@ -116,7 +137,7 @@ export function translateResponsesRequestToChat(
       if (!tool || typeof tool !== 'object') continue;
       if (tool.type === 'function') {
         const fn = tool.function && typeof tool.function === 'object' ? tool.function : tool;
-        if (!fn?.name) continue;
+        if (!fn?.name || excludedToolsSet.has(fn.name)) continue;
         fnTools.push({
           type: 'function',
           function: {
@@ -128,10 +149,17 @@ export function translateResponsesRequestToChat(
       } else if (tool.type === 'namespace' && tool.name && !excludedSet.has(tool.name)) {
         for (const subTool of tool.tools || []) {
           if (!subTool || subTool.type !== 'function' || !subTool.name) continue;
+          if (excludedToolsSet.has(subTool.name)) continue;
+          const exposedName = stripNamespacePrefix
+            ? subTool.name
+            : `${tool.name}${NAMESPACE_SEP}${subTool.name}`;
+          if (namespaceMapOut && stripNamespacePrefix) {
+            namespaceMapOut.set(exposedName, tool.name);
+          }
           fnTools.push({
             type: 'function',
             function: {
-              name: `${tool.name}${NAMESPACE_SEP}${subTool.name}`,
+              name: exposedName,
               ...(subTool.description ? { description: subTool.description } : {}),
               parameters: subTool.parameters ?? { type: 'object', properties: {} },
             },
@@ -166,7 +194,7 @@ export function translateResponsesRequestToChat(
 export function translateChatCompletionToResponsesObject(
   chatJson,
   requestedModel,
-  { stripThinkTags = false } = {},
+  { stripThinkTags = false, namespaceMap = null } = {},
 ) {
   const choice = chatJson?.choices?.[0] || {};
   const msg = choice.message || {};
@@ -194,8 +222,11 @@ export function translateChatCompletionToResponsesObject(
       : JSON.stringify(tc?.function?.arguments ?? {});
     const rawName = tc?.function?.name || '';
     const sepIdx = rawName.indexOf(NAMESPACE_SEP);
-    const namespace = sepIdx !== -1 ? rawName.slice(0, sepIdx) : null;
+    let namespace = sepIdx !== -1 ? rawName.slice(0, sepIdx) : null;
     const name = sepIdx !== -1 ? rawName.slice(sepIdx + NAMESPACE_SEP.length) : rawName;
+    if (!namespace && namespaceMap && namespaceMap.has(name)) {
+      namespace = namespaceMap.get(name);
+    }
     output.push({
       id: `fc_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`,
       type: 'function_call',
@@ -512,12 +543,19 @@ export function createLlmProxyServer({
             const normalizedResp = { ...rawResp, model: requestedModel };
             return { payload: normalizedResp, routeRole: role, baseUrl, fallbackUsed, fallbackReason };
           }
+          const namespaceMap = new Map();
           const chatReq = translateResponsesRequestToChat(body, targetModel, {
             excludeToolNamespaces: endpoint.excludeToolNamespaces || [],
+            excludeTools: endpoint.excludeTools || [],
+            stripSystemBlocks: Boolean(endpoint.stripSystemBlocks),
+            stripNamespacePrefix: Boolean(endpoint.stripNamespacePrefix),
+            compactSystemPrompt: endpoint.compactSystemPrompt || '',
+            namespaceMapOut: namespaceMap,
           });
           const chatJson = await fetchJsonWithRetries(`${baseUrl}/chat/completions`, chatReq, endpoint);
           const respObj = translateChatCompletionToResponsesObject(chatJson, requestedModel, {
             stripThinkTags: Boolean(endpoint.stripThinkTags),
+            namespaceMap,
           });
           return { payload: respObj, routeRole: role, baseUrl, fallbackUsed, fallbackReason };
         }

@@ -172,7 +172,7 @@ Dark-Factory/
 
 #### Dan 3 — Utorak, 8. decembar: `P0` `dark-factory-mcp` + Rani Vertikalni Isečak u BAND Sobi (`~3 CU` Nalog #1)
 - [x] **[P0]** `factory/src/log-distiller.mjs` v1 (poslednjih ≤ 25 linija pada) + `factory/src/dark-factory-mcp.mjs` (`dfmcp_prepare`, `dfmcp_commit`, `dfmcp_register_tests`, `dfmcp_verify` sa `PRECONDITION_FAILED` bez registrovanih auditor testova, `dfmcp_seal` nad tačnim parom `(commit_sha, spec_tests_sha256)`) + unit/integracioni testovi (`20/20` prolaza u `npm test`), ažuriran `colab/dark_factory_vllm.ipynb` za `[RT-02]` (`localhost_run`/`cloudflare_named` + stroga `tool_calls` provera) i dodat `scripts/setup-codex-home.sh` za `[RT-12]`
-- [ ] **[RT-03 Vertikalni isečak]** Autonomni prolaz **Stage 1 zadatka `toy`** u BAND sobi iz 1 početne poruke sa 4 seat-a i jednim malim modelom (uključujući probu odbijanja kada nedostaju auditorovi testovi i eksport probnog `room.json`)
+- [ ] **[RT-03 Vertikalni isečak]** Autonomni prolaz **Stage 1 zadatka `toy`** u BAND sobi iz 1 početne poruke sa 4 seat-a i jednim malim modelom (uključujući probu odbijanja kada nedostaju auditorovi testovi i eksport probnog `room.json`) — *delimično verifikovano 6. dec na `colab-b` T4 (`~0.7 CU`): potvrđen `Qwen2.5-7B-Instruct-AWQ` sa čistim `tool_calls`, `df-coordinator` pozvao `factory:dfmcp_prepare(stage=1)` + `jam_send` i paralelno probudio `df-builder` i `df-spec-auditor`; uhvaćena 4 ključna nalaza i odmah ugrađena u `llm-proxy.mjs` (`stripNamespacePrefix`, `stripSystemBlocks`, `compactSystemPrompt`, `excludeTools: ["jam_ask_user", ...]`), plus potvrđeno da `localhost.run` puca posle 15 min → za pun prolaz treba **Cloudflare Named Tunnel**.*
 
 ---
 
