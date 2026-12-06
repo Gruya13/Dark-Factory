@@ -425,3 +425,60 @@ test('live Codex CLI 0.174.0 completes MCP spike_ping tool roundtrip through llm
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('fallback FIFO queue enforces maxConcurrency=1 across concurrent failover requests', async () => {
+  let inFlight = 0;
+  let maxObservedInFlight = 0;
+  const order = [];
+
+  const deadPrimary = await startMockServer((_req, res) => {
+    res.writeHead(503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'down' }));
+  });
+
+  const slowFallback = await startMockServer(async (req, res) => {
+    const reqJson = await readReqJson(req);
+    inFlight += 1;
+    if (inFlight > maxObservedInFlight) maxObservedInFlight = inFlight;
+    const tag = reqJson.messages?.[0]?.content || '';
+    order.push(tag);
+    await new Promise((r) => setTimeout(r, 60));
+    inFlight -= 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      id: `fb-${tag}`,
+      model: reqJson.model,
+      choices: [{ message: { role: 'assistant', content: `OK:${tag}` } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    }));
+  });
+
+  const proxy = createLlmProxyServer({
+    config: {
+      models: {
+        'qwen2.5-14b': {
+          primary: { baseUrl: deadPrimary.url, model: 'p', wire: 'chat', maxRetries: 0 },
+          fallback: { baseUrl: slowFallback.url, model: 'f', wire: 'chat', maxRetries: 0 },
+        },
+      },
+    },
+    port: 0,
+  });
+  const port = await proxy.start();
+
+  try {
+    const responses = await Promise.all(
+      ['r1', 'r2', 'r3'].map((tag) => fetch(`http://127.0.0.1:${port}/v1/responses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'qwen2.5-14b', stream: false, input: tag }),
+      }).then((r) => r.json())),
+    );
+    assert.equal(maxObservedInFlight, 1, `Expected maxConcurrency=1 on fallback, saw ${maxObservedInFlight}`);
+    assert.equal(order.length, 3);
+    assert.deepEqual(responses.map((r) => r.output[0].content[0].text), ['OK:r1', 'OK:r2', 'OK:r3']);
+  } finally {
+    await proxy.stop();
+    await Promise.all([deadPrimary.close(), slowFallback.close()]);
+  }
+});

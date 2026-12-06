@@ -491,9 +491,38 @@ function extractUsageSummary(responseOrChatJson) {
   return { inputTokens, cachedInputTokens, outputTokens };
 }
 
+function createFifoLimiter(maxConcurrency) {
+  const limit = Math.max(1, Number(maxConcurrency) || 1);
+  let active = 0;
+  const queue = [];
+
+  const pump = () => {
+    while (active < limit && queue.length > 0) {
+      const next = queue.shift();
+      active += 1;
+      Promise.resolve()
+        .then(next.fn)
+        .then(next.resolve, next.reject)
+        .finally(() => {
+          active -= 1;
+          pump();
+        });
+    }
+  };
+
+  return {
+    run(fn) {
+      return new Promise((resolve, reject) => {
+        queue.push({ fn, resolve, reject });
+        pump();
+      });
+    },
+  };
+}
+
 /**
  * Create a local OpenAI-compatible proxy (`127.0.0.1:8080/v1`) supporting Codex `/v1/responses`,
- * `/v1/chat/completions`, hot-reloaded `upstreams.json`, primary->fallback failover, and JSONL telemetry.
+ * `/v1/chat/completions`, hot-reloaded `upstreams.json`, primary->fallback failover, FIFO fallback queue, and JSONL telemetry.
  */
 export function createLlmProxyServer({
   config = { models: {} },
@@ -503,6 +532,15 @@ export function createLlmProxyServer({
   port = 8080,
 } = {}) {
   let latestConfig = config;
+  const limiters = new Map();
+
+  function getLimiter(key, maxConcurrency) {
+    const cacheKey = `${key}:${maxConcurrency}`;
+    if (!limiters.has(cacheKey)) {
+      limiters.set(cacheKey, createFifoLimiter(maxConcurrency));
+    }
+    return limiters.get(cacheKey);
+  }
 
   function loadCurrentConfig() {
     if (configPath && fs.existsSync(configPath)) {
@@ -535,7 +573,7 @@ export function createLlmProxyServer({
       const wire = endpoint.wire || 'chat';
       const targetModel = endpoint.model || requestedModel;
 
-      try {
+      const execEndpoint = async () => {
         if (incomingMode === 'responses') {
           if (wire === 'responses') {
             const upstreamPayload = { ...body, model: targetModel, stream: false };
@@ -570,6 +608,16 @@ export function createLlmProxyServer({
           fallbackUsed,
           fallbackReason,
         };
+      };
+
+      try {
+        const effectiveMaxConc = Number.isInteger(endpoint.maxConcurrency)
+          ? endpoint.maxConcurrency
+          : (role === 'fallback' ? 1 : 0);
+        if (effectiveMaxConc > 0) {
+          return await getLimiter(`${role}:${baseUrl}`, effectiveMaxConc).run(execEndpoint);
+        }
+        return await execEndpoint();
       } catch (err) {
         if (i === 0 && candidates.length > 1) {
           fallbackUsed = true;

@@ -179,9 +179,9 @@ Dark-Factory/
 ### FAZA II — P1/P2 Poliranje, 4/4 `toy`, Soak Test i Stres-Test (`~25 CU` → ~85/85 CU pred 14. dec)
 
 #### Dan 4 — Sreda, 9. decembar: `P1/P2` Moduli, Engleski Mandati i Odluka o Modelu (`0–5 CU`)
-- [ ] **[P1/P2]** `factory/src/attest-runner.mjs` (detached worktree nad `commit_sha`, bez SHA-256 poređenja stdout-a), FIFO `maxConcurrency = 1` + `Retry-After` + `upstreams.json` u `llm-proxy.mjs`, atomski `factory/src/memory-channel.mjs` (`tmp + renameSync`) i `metrics.json` kolektor
-- [ ] Pisanje engleskih generičkih mandata (`coordinator.md`, `builder.md`, `spec-auditor.md`, `verifier.md`) sa `Harness: Codex`, `Model:`, `dfmcp_*`, invarijantnim concurrency i UI pravilima
-- [ ] Lint mandata protiv svih `vocabulary.py` rečnika (`toy` i `dispatch`, 0 prekršaja) + zaključavanje izbora malih modela prema odgovoru sa Discorda (ili datirane konzervativne pretpostavke)
+- [x] **[P1/P2]** `factory/src/attest-runner.mjs` (detached worktree nad `commit_sha`, `string[]` argv, bez SHA-256 poređenja stdout-a), FIFO `maxConcurrency = 1` + `Retry-After` + `upstreams.example.json` u `llm-proxy.mjs`, atomski `factory/src/memory-channel.mjs` (`tmp + renameSync`) i `factory/src/metrics-collector.mjs` (`metrics.json` kolektor) + unit testovi
+- [x] Pisanje engleskih generičkih mandata (`factory/mandates/coordinator.md`, `builder.md`, `spec-auditor.md`, `verifier.md`) sa `Harness: Codex`, `Model:`, `dfmcp_*`, invarijantnim concurrency i UI pravilima i `jam_no_reply` disciplinom
+- [x] Lint mandata protiv svih `vocabulary.py` rečnika (`toy` i `dispatch`, **0 prekršaja** kroz `factory/tests/mandates-lint.test.mjs`) *(izbor tačnog plafona modela ostaje otvoren dok ne stigne odgovor organizatora sa Discorda ili do 9. decembra)*
 
 #### Dan 5 — Četvrtak, 10. decembar: Kompletan 4/4 `toy` Run + 60-min Soak Test (`~10 CU` Nalog #1)
 - [ ] Potpuno autonomni 4/4 run na `toy` zadatku iz jedne početne poruke + eksport `room.json` + prolaz `harness check` i `harness run --track toy --all --mode isolated`
