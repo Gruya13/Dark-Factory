@@ -118,6 +118,13 @@ export function translateResponsesRequestToChat(
       if (itemType === 'message' || (!itemType && item.role)) {
         const role = item.role === 'developer' ? 'system' : (item.role || 'user');
         const rawText = extractContentText(item.content);
+        if (
+          compactSystemPrompt
+          && item.role === 'developer'
+          && rawText.includes('You are a coding agent running in the Codex CLI')
+        ) {
+          continue;
+        }
         const text = role === 'system' ? cleanSystemText(rawText) : rawText;
         if (role === 'system' && !text) continue;
         messages.push({ role, content: text });

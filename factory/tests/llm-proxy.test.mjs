@@ -129,6 +129,7 @@ test('translateResponsesRequestToChat converts developer->system, flattens names
       model: 'qwen2.5-7b',
       instructions: 'Huge 9k OpenAI system prompt...',
       input: [
+        { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'You are a coding agent running in the Codex CLI... Preamble: bloat' }] },
         { type: 'message', role: 'developer', content: [{ type: 'input_text', text: '<skills_instructions>bloat</skills_instructions>\nSeat policy' }] },
         { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Go' }] },
       ],
