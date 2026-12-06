@@ -1,10 +1,10 @@
-# Proof-Gated Dark Factory v2 — Operativni Manifest
+# Proof-Gated Dark Factory v2.1 — Operativni Manifest
 
 > Glavni referentni dokument za učešće na **Starfield Labs × BAND Dark Factory Hackathon** (14.–21. decembar 2026; rok za predaju: **ponedeljak, 21. decembar u 18:00 CET / 17:00 UTC**).
 
 ---
 
-## 1. Cilj i Strategija
+## 1. Cilj, Merljiva Strategija i Izvori Pravila
 
 Izgradnja determinističke, dokazno zaključane **Dark Factory** arhitekture unutar **BAND Desktop** okruženja sa lokalnim `OpenCode` seat-ovima i determinističkim MCP dokaznim motorom (`dark-factory-mcp`), pokretane isključivo **malim open-weight modelima** radi ravnopravnog učešća u oba nagradna fonda:
 
@@ -12,90 +12,113 @@ Izgradnja determinističke, dokazno zaključane **Dark Factory** arhitekture unu
 - **$1,500 BAND Overall** ($750 / $500 / $250)
 - **Dodatni budžet:** **$0**
 
-Ključna konkurentska prednost je kombinacija **tvrdog verifikacionog sloja ispod agenata** (izolovana stabla bez `rebase`/`squash`, deterministička atestacija bez SHA-256 poređenja stdout-a, offline Docker provera, *log distillation*) i **Dual-L4 Twin Engine** unakrsne provere dve različite familije malih modela.
+Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski proizvodi `metrics.json` sa izmerenim ishodima na malim modelima (*stages passed*, *wall-clock* vreme po fazi, tokeni i CU po nalogu, broj grešaka koje je slepi `Spec-Auditor` uhvatio pre isporuke, broj 3-strike eskalacija). U `FACTORY.md` poredimo izmerene rezultate između Run #1, #2 i #3.
 
-### Otvoreno pitanje sa Discorda (čeka zvaničnu potvrdu organizatora)
+### Konsolidovana pitanja za organizatore (`#starfield-dark-factory-hackathon` i `#darkfactory-participants-chat`)
 
-- [ ] **Tačna definicija „Small Models“ kategorije:** Potvrditi na Starfield Labs (`#darkfactory-participants-chat`) / BAND (`#starfield-dark-factory-hackathon`) Discord-u tačan plafon parametara (npr. ≤ 7B, ≤ 14B ili ≤ 32B), tretman MoE modela (aktivni vs. ukupni parametri) i pravilo mešanja dve familije modela po seat-ovima.
+- [ ] **Pitanje 1 (Small Models prag & MoE):** Koji je tačan plafon parametara za *Small Models* kategoriju i kako se tretiraju MoE modeli (aktivni vs. ukupni parametri)?
+- [ ] **Pitanje 2 (Svi seat-ovi & mešanje familija):** Da li svi seat-ovi moraju koristiti mali model i da li je dozvoljeno mešati dve različite familije malih open-weight modela?
+- [ ] **Pitanje 3 (Hostovani API):** Da li se hostovani API koji poslužuje dozvoljeni mali open-weight model kvalifikuje jednako kao self-hosting?
+- [ ] **Pitanje 4 (Oba fonda):** Može li jedna prijava osvojiti nagradu i u BAND Overall i u Starfield Small Models fondu?
+- [ ] **Pitanje 5 (Automatski proxy failover):** Da li je 100% automatski prelazak lokalnog proxy-ja na rezervni endpoint **istog deklarisanog malog modela** (bez poruka u sobi i bez diranja koda) usklađen sa pravilom *no human steering*?
+
+**Pravilo odlučivanja pre odgovora:** Unapred pripremamo **3 VRAM profila za Colab L4 (24 GB)** — za prag ≤ 8B, ≤ 14B i ≤ 32B (težine + KV cache za `32k` kontekst). Ako zvanični odgovori ne stignu do **9. decembra**, zaključavamo najstrože razumno tumačenje uz eksplicitan datum i obrazloženje u `manifest.md` i `FACTORY.md`.
+
+### Tabela izvora pravila i status provere
+
+| Pravilo / Referenca | Izvor | Status | Datum / Napomena |
+| --- | --- | --- | --- |
+| Datumi, nagrade ($3,500), 3 kriterijuma bodovanja, opšti diskvalifikatori | `starfieldlabs.ai/ai-hackathons/dark-factory-hackathon` | **[V]** Verifikovano | 6. dec 2026 |
+| Opšta pravila predaje (MP4/WebM ≤ 5 min, < 300 MB upload, PDF ≤ 50 MB) | `starfieldlabs.ai/hackathon-rules` | **[V]** Verifikovano | 6. dec 2026 |
+| Obavezni lokalni BAND Desktop agenti + MCP/skills umesto remote SDK-a; BAND Pro kod na kick-offu | Ofer Mendelevitch (`ofermend`), BAND Discord `#band-desktop` | **[V]** Verifikovano | 5. dec 2026 |
+| Struktura `harness`-a (`check.py`, `docker_driver.py`, `vocabulary.py`, `usage.py`, `room.json`, 50k limit) | Sestrinski paket `band-ai/tlv-buildathon-2026` | **[M]** Sestrinska referenca | Obavezan `diff` čim zvanični paket izađe (~12./14. dec) |
 
 ---
 
-## 2. Infrastruktura — Dual-L4 Twin Engine (200 CU)
+## 2. Infrastruktura, Usaglašen CU Budžet (200 CU) i `usage.py` Zaštita
 
 ### Lokalna radna stanica
 
 - **OS / Desktop:** Arch Linux (Omarchy / Hyprland Wayland)
-- **Hardver:** Ryzen 5, 16 GB RAM, NVIDIA RTX 3050 4 GB VRAM (rezervisana za hardversko snimanje ekrana preko `gpu-screen-recorder` NVENC uz <1% CPU opterećenja; tokom zvaničnih run-ova **ne dižemo** lokalne LLM modele u RAM/VRAM!)
-- **Instalirani alati:** `Node v26.13.1`, `Docker 29.9.2`, `OpenCode v2.4.5`, `Python 3.14` + `uv` (sa Python 3.12 venv-om za `harness`), `cloudflared`, `gh`.
+- **Hardver:** Ryzen 5, 16 GB RAM, NVIDIA RTX 3050 4 GB VRAM (rezervisana za hardversko snimanje ekrana preko `gpu-screen-recorder` NVENC; tokom zvaničnih run-ova **ne dižemo** lokalne LLM modele u RAM/VRAM).
+- **Zaštita od gašenja ekrana i OOM-a:** Svaki duži *hands-off* run i snimanje pokreću se pod **`systemd-inhibit --what=idle:sleep:handle-lid-switch`** kako Hyprland idle/lock ne bi prekinuo snimanje BAND prozora. Pre kick-offa radimo obavezan 60-minutni *soak test* pod punim opterećenjem (RAM, swap, disk, prozor snimka).
+- **Instalirani alati:** `Node v26.13.1`, `Docker 29.9.2`, `OpenCode v2.4.5`, `Python 3.14` + `uv` (sa Python 3.12 `.venv` za `harness`), `cloudflared`, `gh`, `band 0.5.2`.
 
-### Dva Google Colab Pro naloga (200 CU ≈ 42–44h rada na L4 24 GB VRAM)
+### Dva Google Colab Pro naloga (200 CU ukupno — simetrična potrošnja)
 
-- **Obavezna izolacija browser profila:** Nalog #1 i Nalog #2 se uvek drže u **strogo odvojenim browser profilima** kako Google kolačići ne bi pomešali sesije i ubili WebSocket jednog taba.
-- **Asimetrična potrošnja:** Tokom razvoja/probi koristimo 1 L4 (`~30 CU`), a tokom zvaničnog takmičenja (14.–18. dec) radimo **5–6 kompletnih Dual-L4 run-ova** (`~140 CU`), uz `~26 CU` rezerve.
-- **Raspodela po GPU instancama tokom zvaničnih run-ova:**
+- **Izolacija browser profila i Colab ToS:** Nalog #1 (`100 CU`) i Nalog #2 (`100 CU`) uvek se drže u **strogo odvojenim browser profilima**. Svaki nalog koristi isključivo sopstveni plaćeni CU saldo za dodeljene seat-ove (bez preusmeravanja radi zaobilaženja limita), težine modela keširaju se na Google Drive-u radi brzog starta bez trošenja CU na skidanje, a skripta na kraju run-a automatski poziva `runtime.unassign()` da L4 ne ostane aktivan.
+- **Usaglašena CU matematika** (1× L4 ≈ `4.5–4.8 CU/h`; Dual-L4 ≈ `9.0–9.6 CU/h` ukupno):
+  - **Faza I (6.–8. dec):** `~5 CU` (kratki 30–45 min test `vLLM` + `cloudflared` tunela i rani vertikalni isečak na Nalogu #1).
+  - **Faza II (9.–11. dec):** `~25 CU` raspoređeno naizmenično (većinski Nalog #2 na kraju Faze II) tako da **oba naloga uđu u 14. decembar simetrično sa po ~85 CU** (`~170 CU` ukupno).
+  - **Faza IV (14.–18. dec):** **3 kompletna Dual-L4 zvanična run-a + 1 rezervni Dual-L4 run** (`4 × ~35 CU = ~140 CU` ukupno ≈ po `3.5–3.8h` Dual-L4 rada po run-u).
+  - **Rezerva (Faza III + vanredni troškovi):** `~30 CU` ukupno (`~15 CU` po nalogu; uključuje eventualnih `0–4 CU` u Fazi III).
+  - **Obavezni `logs/cu-ledger.md`:** Beleži početno i završno stanje CU na oba naloga, trajanje i namenu za svako paljenje.
+- **Raspodela po GPU instancama tokom zvaničnih Dual-L4 run-ova:**
   - **`Colab L4-A` (24 GB VRAM, Model Familija #1, `32k` kontekst, `vLLM` + `cloudflared`)** → opslužuje **`Builder`** i **`Coordinator`** seat-ove.
-  - **`Colab L4-B` (24 GB VRAM, Model Familija #2, `32k` kontekst, `vLLM` + `cloudflared`)** → opslužuje **`Spec-Auditor`** i **`Verifier`** seat-ove (nezavisna druga familija modela hvata zajedničke slepe tačke prve familije, uz pravi paralelni rad za kraći *delivery time*).
+  - **`Colab L4-B` (24 GB VRAM, Model Familija #2, `32k` kontekst, `vLLM` + `cloudflared`)** → opslužuje **`Spec-Auditor`** i **`Verifier`** seat-ove (druga familija modela hvata slepe tačke prve familije, uz paralelni rad za kraći *delivery time*).
 
-### Lokalni `llm-proxy.mjs` (`http://127.0.0.1:8080/v1`)
+### Lokalni `llm-proxy.mjs` (`http://127.0.0.1:8080/v1`) i zaštita od `usage.py` mina
 
-- **Rutiranje po modelu:** Preslikava deklarisani `Model:` svakog seat-a na odgovarajući Colab `cloudflared` URL (`L4-A` ili `L4-B`).
-- **`upstreams.json` hot-reload:** Pri svakom *retry*-ju čita sveži `upstreams.json` (omogućava zamenu tunela uživo bez prekida BAND sesije, sa čekanjem do 90s pre prelaska na fallback).
-- **3-slojni otpor i `429` zaštita:** API fallback se uključuje tek kao 3. sloj ako oba retry pokušaja padnu, koristi **FIFO red (`maxConcurrency = 1`)** + poštovanje `Retry-After` zaglavlja, i sme da gađa **isključivo isti ili manji small open-weight model** (nikada veliki model!).
-- **Evidencija:** Svaki poziv i eventualni fallback se upisuju u `logs/llm-usage.jsonl` radi transparentnosti u `FACTORY.md`.
+- **Zabrana ručnog diranja tunela tokom zvaničnog run-a:** Konfiguracija `upstreams.json` (primarni Colab URL-ovi + automatski rezervni API endpointi) zaključava se **pre** prvog dispatch-a. Tokom ocenjivanog run-a ne menja se ručno nijedna adresa; ako i primarni tunel i automatski fallback otkažu, run se prekida po unapred definisanom kriterijumu (svaki eventualni infrastrukturni incident loguje se sa vremenom u `logs/` i transparentno navodi u `FACTORY.md`).
+- **Identičan Model ID za `harness/usage.py`:** `usage.review()` označava svaki model kog nema u `mandates/<seat>.md` zastavicom `undeclared`. Zato primarni `vLLM` i automatski rezervni API za isti seat **moraju posluživati isti deklarisani model ID** (npr. identičan small open-weight model iz `Model:` linije mandata).
+- **Zaštita od `429` pri failoveru:** API fallback koristi **FIFO red (`maxConcurrency = 1`)** + poštovanje `Retry-After` zaglavlja, a svaki poziv, tokeni i eventualni fallback upisuju se u `logs/llm-usage.jsonl` (osnova za `usage.json` i `metrics.json`).
+- **Izolacija od lokalnih `~/.claude*` i `~/.codex*` logova (`usage.py`):** Zvanični direktorijum `runs/official-run-N/` kreira skripta neposredno pred početak run-a i **nijedan pomoćni AI agent van BAND Desktop-a nikada ne sme otvoriti tu putanju** da `harness usage` ne bi pomešao tuđe sesije sa seat-ovima. Takođe, `manifest.md` se **nikada ne kopira** u `runs/<id>/result/`.
 
 ---
 
 ## 3. Tvrda Pravila, `harness` Kapije i Diskvalifikatori
-
-Prema zvaničnim pravilima hakatona, BAND `harness` kodu (`check.py`, `docker_driver.py`, `vocabulary.py`) i potvrdi glavnog sudije Ofera Mendelevitcha (`ofermend`, 5. dec 2026):
 
 ### Obavezne kapije i format predaje
 
 1. **Lokalni BAND Desktop `OpenCode` seat-ovi (obavezno):** Eksterni remote `@band-ai/sdk` agenti se **ne računaju** u 3+ obavezna seat-a. Sva dodatna deterministička logika ide kroz **MCP server (`dark-factory-mcp`)** prikačen lokalnim `OpenCode` seat-ovima.
 2. **Struktura predajnog repozitorijuma (`runs/<id>/result/`):**
    - `README.md` — tim, izabrani track i uputstvo za čitanje repozitorijuma.
-   - `FACTORY.md` — arhitektura seat-ova, dizajn odluke, troškovi/tokeni, preuzeti moduli iz `Agent 2.0` i `Palimpsest` (MIT), i kako fabrika hvata i oporavlja loš kod.
-   - `mandates/<seat>.md` — po jedan fajl nazvan tačno po imenu seat-a u sobi; svaki mora počinjati sa:
+   - `FACTORY.md` — arhitektura seat-ova, dizajn odluke, troškovi/tokeni iz `usage.json` / `llm-usage.jsonl`, tabela izmerenih `metrics.json` rezultata (Run #1 vs #2 vs #3), preuzeti moduli iz `Agent 2.0` i `Palimpsest` (MIT) i primer stvarnog baga uhvaćenog pre pečaćenja.
+   - `mandates/<seat>.md` — **na engleskom jeziku**, po jedan fajl nazvan po imenu seat-a u sobi (`_slug()` u `check.py` ignoriše velika/mala slova i crtice), počinje sa:
      ```text
      Harness: OpenCode
      Model: <exact-model-id>
      ```
-     *(opciono `Effort: <level>`).*
-   - `room.json` (ili `room-1.json`..`room-4.json` ako soba udari u limit od 50.000 događaja) — **neizmenjen** fajl skinut preko Band Web konzole (`⋮ → Open in Band → ⋮ → Download → Download full session`). Mora sadržati najmanje 3 seat-a i dvosmernu razmenu `@[[seat_id]]` poruka (`A → @B` i `B → @A`) kroz `mentions` argument alata (`jam_send` / `jam_reply_to_message`).
+   - `room.json` (ili `room-1.json`..`room-4.json` ako soba udari u limit od 50.000 događaja) — **neizmenjen** fajl skinut preko Band Web konzole (`⋮ → Open in Band → ⋮ → Download → Download full session`). Mora sadržati najmanje 3 seat-a i dvosmernu razmenu `@[[seat_id]]` poruka (`A → @B` i `B → @A`).
    - `usage.json` — izveštaj potrošnje tokena po modelu.
    - `stage-1/` .. `stage-4/` — kompletan samostalan servis po fazi (`Dockerfile`, `RUN.md` i izvorni kod), **bez `.git` podfoldera unutra**, bez symlinkova i bez *overshoot*-a (folder `stage-N/` mora proći testove `1..N`, ali ne sme proći ceo test suite faze `N+1`).
 3. **Čista Git istorija bez prekrajanja:**
-   - Strogo su zabranjeni `git rebase`, `git commit --amend` i `git squash` nad commit-ovima koje su napravili seat-ovi — sudije porede SHA heševe iz `room.json` sa `git log`-om!
-   - Pred početak zvaničnog run-a obavezni su: nova čista BAND soba, nov prazan `result` repo, prazan `MEMORY.md` i **Reset/Unbind** svih `OpenCode` seat-ova u BAND Desktop-u (workaround za poznati Linux reattach bug).
-   - Posle prvog dispatch-a: **nulta ljudska intervencija** (bez poruka, odobravanja ili ručnih popravki koda).
+   - Strogo su zabranjeni `git rebase`, `git commit --amend` i `git squash` nad commit-ovima seat-ova — sudije porede SHA heševe iz `room.json` sa `git log`-om.
+   - Pred zvanični run obavezni su: nova čista BAND soba, nov prazan `runs/official-run-N/result/` repo, prazan `MEMORY.md` i **Reset/Unbind** svih `OpenCode` seat-ova u BAND Desktop-u (workaround za Linux reattach bug).
+   - Posle prvog dispatch-a: **nulta ljudska intervencija**.
 4. **Docker & Mrežna izolacija (`harness/docker_driver.py`):**
-   - `docker build` **ima pristup mreži** za instalaciju zavisnosti (`npm ci`, `pip install`).
+   - `docker build` **ima pristup mreži** za instalaciju zavisnosti.
    - Runtime (`--mode isolated`) startuje na `--internal` Docker mreži **bez izlaza na internet** (`--cpus 2`, `--memory 2g` ili `3g`, `-e PORT=8080`) i mora vratiti **`GET /health` → `200 {"status": "ok"}`** u roku od 60s.
 
 ### Diskvalifikatori (nulta tolerancija)
 
-- **Mandat sa task-specifičnim detaljima:** `harness/vocabulary.py` skenira `mandates/*.md` i automatski obara svaki `/endpoint`, `snake_case` ili `kebab-case` identifikator iz zadatka (čak i opšte poput `not_found`, `malformed_request`, `validation_failed`). Mandati moraju proći „test tuđeg projekta“ i koristiti isključivo čistu opštu prozu.
-- **Kod pisan samo za javne testove (ili ručno pisan kod):** Javni testovi čine samo 5%–16% sudijinog suite-a; implementacija mora pratiti kompletnu specifikaciju `stage-N.md`.
-- **Video bez snimka BAND Desktop sobe:** Zvanična predaja zahteva direktan upload MP4/WebM fajla (≤ 5 min, < 300 MB) sa snimkom BAND sobe u radu i walkthrough-om.
+- **Mandat sa task-specifičnim detaljima:** `harness/vocabulary.py` skenira `mandates/*.md` i obara svaki `/endpoint`, `snake_case` ili `kebab-case` identifikator iz zadatka (čak i opšte poput `not_found`, `malformed_request`, `validation_failed`). Mandati moraju proći „test tuđeg projekta“ i *post-reveal lint* odmah po objavi zadatka (12. dec).
+- **Kod pisan samo za javne testove (ili ručno pisan kod).**
+- **Video bez snimka BAND Desktop sobe** (direktan upload MP4/WebM ≤ 5 min, < 300 MB).
 - **Servis koji ne startuje iz čistog kontejnera (`stage-1/`).**
 
 ---
 
-## 4. Arhitektura 4 Seat-a i Fizička Izolacija (`OpenCode v2.4.5` + `dark-factory-mcp`)
+## 4. Arhitektura 4 Seat-a, Fizička Izolacija i `dfmcp_*` Kapije
 
-Svi seat-ovi komuniciraju isključivo preko BAND Desktop sobe (`jam_send` do 512 KiB pre završnog `jam_reply_to_message` od max 16k karaktera / `jam_no_reply`, uz eksplicitno navođenje `"mentions"` niza). Dugačke specifikacije se čitaju direktno sa diska, ne lepe se u poruke.
+Tokom Day 1 Spike-a u `Band 0.5.2` + `OpenCode v2.4.5` potvrđeno je da `opencode acp` **nema poseban `jam_send` MCP alat** — umesto toga, `OpenCode` šalje `@mention` poruke vršnjacima preko `band send` iz shell-a. Zato `Coordinator` i `Verifier` umesto potpunog `bash: deny` dobijaju selektivno shell pravilo `"bash": { "*": "deny", "band *": "allow" }`, dok sve ostale shell komande ostaju zabranjene.
 
 | Seat | `cwd` (Radni direktorijum) | Model / GPU | `OpenCode` dozvole (`opencode.json`) | Odgovornost |
 | --- | --- | --- | --- | --- |
-| **1. `Coordinator`** | `runs/<id>/scratch/seats/coordinator/` | Familija #1 (`L4-A`) | `edit: deny`, `bash: deny`, `question: deny` | Vodi faze `1 → 4` strogo redom (otvara `stage-(N+1).md` tek po pečaćenju `stage-N`); priprema folder preko MCP-a; rešava eskalacije posle 3 pada. |
-| **2. `Builder`** | `runs/<id>/result/` *(jedini u predajnom Git stablu)* | Familija #1 (`L4-A`) | `question: deny`, `doom_loop: deny` | Implementira kod, `Dockerfile` i `RUN.md` u `stage-N/`; predaje čist commit SHA preko `factory_commit_candidate` (sprečava `.git/index.lock` i curenje scratch fajlova). |
-| **3. `Spec-Auditor`** | `runs/<id>/scratch/seats/spec-auditor/` | Familija #2 (`L4-B`) | `external_directory: deny`, `question: deny` | **Fizički slep** za `Builder`-ov kod (`factory_prepare_stage` mu kopira samo `spec/stage-N.md`); piše nezavisne *black-box* HTTP + concurrency testove (25+ paralelnih zahteva) za pokrivanje skrivenih 85%–95% testova sudija. |
-| **4. `Verifier`** | `runs/<id>/scratch/seats/verifier/` | Familija #2 (`L4-B`) | `edit: deny`, `bash: deny`, `question: deny` | Pokreće deterministički `factory_verify_stage` nad zamrznutim `commit SHA` (Docker `--internal` + javni testovi + slepi `Spec-Auditor` testovi), sprovodi **3-strike Anti-Loop**, destiliše greške (≤ 25 linija) i upisuje dokazane konvencije u `MEMORY.md`. |
+| **1. `Coordinator`** | `runs/<id>/scratch/seats/coordinator/` | Familija #1 (`L4-A`) | `edit: deny`, `question: deny`, `doom_loop: deny`, `bash: { "*": "deny", "band *": "allow" }` | Vodi faze `1 → 4` strogo redom (otvara `stage-(N+1).md` tek po pečaćenju `stage-N`); priprema faze preko `dfmcp_prepare`; rešava eskalacije posle 3 pada. |
+| **2. `Builder`** | `runs/<id>/result/` *(jedini u predajnom Git stablu)* | Familija #1 (`L4-A`) | `question: deny`, `doom_loop: deny` | Implementira kod, `Dockerfile` i `RUN.md` u `stage-N/`; navodi pokrivene klauzule i predaje čist commit SHA preko `dfmcp_commit`. |
+| **3. `Spec-Auditor`** | `runs/<id>/scratch/seats/spec-auditor/` | Familija #2 (`L4-B`) | `external_directory: deny`, `question: deny`, `doom_loop: deny` | **Fizički slep** za kod `Builder`-a; pretvara `spec/stage-N.md` u numerisanu listu klauzula i piše *black-box* HTTP + invarijantne concurrency testove (i Playwright UI smoke check za UI faze), pa ih zaključava kroz `dfmcp_register_tests`. |
+| **4. `Verifier`** | `runs/<id>/scratch/seats/verifier/` | Familija #2 (`L4-B`) | `edit: deny`, `question: deny`, `doom_loop: deny`, `bash: { "*": "deny", "band *": "allow" }` | Pokreće `dfmcp_verify` nad parom `(commit_sha, spec_tests_sha256)` (Docker `--internal` + javni testovi + slepi testovi + UI smoke), sprovodi **3-strike Anti-Loop**, destiliše greške (≤ 25 linija) i pečati fazu preko `dfmcp_seal`. |
 
-### MCP Pravila (`dark-factory-mcp`)
+### MCP Pravila (`dark-factory-mcp` sa nekonfliktnim `dfmcp_*` prefiksom)
 
-- **Plitke šeme:** Svaki alat prima najviše 1–3 primitivna skalarna argumenta (`stage: integer`, `commit_sha: string`, `summary: string`) — bez ugnježdenih objekata radi 100% stabilnosti na malim modelima.
-- **Timeout zaštita:** Podrazumevani MCP timeout u `OpenCode v2.4.5` je samo **5000 ms (5s)**! Svi profili postavljaju `mcp.timeout.execution: 600000` (10 min), uz opciju *long-polling* obrasca (`verify_start` / `verify_wait`) ako BAND `jamd` daemon nameće kraći limit.
+- **Plitke šeme i `vocabulary.py` bezbednost:** Svi alati koriste unikatni `dfmcp_*` prefiks i najviše 1–3 skalarna argumenta:
+  1. `dfmcp_prepare(stage)` — klonira `stage-(N-1)/` u `stage-N/` bez `.git`, kopira `spec/stage-N.md` slepom `Spec-Auditor`-u, čuva starije faze.
+  2. `dfmcp_commit(stage, summary)` — stejdžuje samo `stage-N/`, pravi čist commit bez `rebase`/`amend`/`squash` i vraća `commit_sha`.
+  3. `dfmcp_register_tests(stage, clauses_count)` — proverava da postoje numerisane klauzule i ≥ 1 auditorov test u `scratch/checks/`, i zaključava `spec_tests_sha256`.
+  4. `dfmcp_verify(stage, commit_sha)` — **odbija rad (`PRECONDITION_FAILED`) ako `spec_tests_sha256` ne postoji ili ima 0 testova**; izvršava izolovani Docker `--internal` `/health` + javne testove `1..N` + slepe `Spec-Auditor` testove (+ UI smoke check) i zapisuje ishod za tačan par `(commit_sha, spec_tests_sha256)`.
+  5. `dfmcp_seal(stage, commit_sha, spec_tests_sha256)` — pečati fazu i upisuje konvencije u `MEMORY.md` **isključivo ako tačan par `(commit_sha, spec_tests_sha256)` ima zeleni `verify` zapis**.
+- **Timeout zaštita:** Svi `opencode.json` profili postavljaju `mcp.timeout.execution: 600000` (10 min naspram podrazumevanih 5s), uz opciju *long-polling* obrasca ako `jamd` daemon nameće kraći limit.
 
 ---
 
@@ -103,7 +126,7 @@ Svi seat-ovi komuniciraju isključivo preko BAND Desktop sobe (`jam_send` do 512
 
 ```text
 Dark-Factory/
-  manifest.md               # Ovaj operativni plan i čekliste (u git-u)
+  manifest.md               # Ovaj operativni plan i čekliste (u git-u; ne kopira se u result/)
   .gitignore                # Isključuje bin/*.AppImage, arena/, runs/, logs/, tajne
   bin/                      # jam-amd64.AppImage (gitignored)
   scripts/
@@ -111,98 +134,98 @@ Dark-Factory/
   factory/
     package.json            # Node ESM (>=22), 0 spoljnih zavisnosti za jezgro
     spike/                  # Day 1 spike-mcp.mjs za testiranje timeouta i alata
-    src/                    # llm-proxy, stage-workspace, attest-runner, memory, docker-gate, distiller, mcp
+    src/                    # llm-proxy, stage-workspace, docker-offline-gate, attest-runner, log-distiller, memory-channel, dark-factory-mcp
     tests/                  # node --test jedinice i integracioni testovi
-    mandates/               # Master generički mandati (coordinator, builder, spec-auditor, verifier)
-  colab/                    # Dual-L4 vLLM + cloudflared notebook skripte
+    mandates/               # Master generički mandati na engleskom (coordinator, builder, spec-auditor, verifier)
+  colab/                    # Dual-L4 vLLM + cloudflared + Google Drive keš + runtime.unassign()
   arena/                    # Klonirani band-ai/tlv-buildathon-2026 + .venv (gitignored)
-  runs/                     # Izolovani run-ovi: runs/<id>/result/ i runs/<id>/scratch/ (gitignored)
-  logs/                     # llm-usage.jsonl i dijagnostika (gitignored)
+  runs/                     # runs/<id>/result/ i runs/<id>/scratch/ (checks/, MEMORY.md, metrics.json) (gitignored)
+  logs/                     # cu-ledger.md, llm-usage.jsonl i dijagnostika (gitignored)
 ```
 
 ---
 
 ## 6. Detaljan Plan po Danima (6. – 21. decembar 2026)
 
-### FAZA I — Postavljanje temelja i dokaznog MCP motora (`0 CU`)
+### FAZA I — Postavljanje temelja, P0 motor i rani vertikalni isečak (`~5 CU` Nalog #1)
 
-#### Dan 1 — Nedelja, 6. decembar: BAND Desktop + `OpenCode` Spike i Zvanični Poligon
+#### Dan 1 — Nedelja, 6. decembar: BAND Desktop + `OpenCode` Spike i Zvanični Poligon (`0 CU`)
 - [x] Kreiranje strukture `/home/gru/Projects/Dark-Factory`, `manifest.md` i `.gitignore`
 - [x] Preuzimanje `jam-amd64.AppImage` i `scripts/start-band-desktop.sh` (`WEBKIT_DISABLE_DMABUF_RENDERER=1`)
-- [x] Kloniranje `band-ai/tlv-buildathon-2026` u `arena/`, podešavanje `.venv` + Chromium + provera `harness check` i `harness run --track toy --stage 1 --mode isolated`
-- [x] Izrada i unit testiranje `factory/spike/spike-mcp.mjs` (`spike_ping`, `spike_sleep`) + verifikacija per-seat `opencode.json` profila (`opencode mcp list` sa `execution: 600000` i `permissions`)
-- [ ] *(Interaktivno — korisnik)* Pokretanje `./scripts/start-band-desktop.sh`, prijava na BAND nalog, paljenje OpenCode integracije, testiranje dvosmernog `@handle` handoff-a i 90s MCP poziva u sobi, kao i postavljanje pitanja o Small Models granici na Discordu
+- [x] Kloniranje `band-ai/tlv-buildathon-2026` u `arena/`, podešavanje `.venv` + Chromium + provera `harness check` i `harness run --track toy --stage 1 --mode isolated` (`2/8` na scaffold-u)
+- [x] Izrada i unit testiranje `factory/spike/spike-mcp.mjs` + verifikacija per-seat `opencode.json` profila (`opencode mcp list` `✓ factory connected`, `execution: 600000`)
+- [x] Pokretanje BAND Desktop `v0.5.2` na Hyprlandu, prijava naloga, kreiranje sobe `Dark Factory — Day 1 Spike` sa prikačenim manifestom i potvrda `spike_ping` MCP poziva iz izolovanog `cwd`-a `Spike Coordinator`-a
+- [ ] Rešavanje `jamd` permisije za `band send` iz `opencode-pty` procesa + potvrda dvosmernog `@handle` odgovora i `spike_sleep(12+)` poziva u sobi + kreiranje `logs/cu-ledger.md` + slanje 5 pitanja na Discord
 
-#### Dan 2 — Ponedeljak, 7. decembar: `llm-proxy.mjs` i Adaptacija Modula iz `Palimpsest` / `Agent 2.0`
-- [ ] `factory/src/llm-proxy.mjs` (`127.0.0.1:8080/v1`): Dual-L4 rutiranje po modelu, `upstreams.json` hot-reload, FIFO red (`maxConcurrency = 1` + `Retry-After`) za small-model API fallback, beleženje u `logs/llm-usage.jsonl`
-- [ ] `factory/src/stage-workspace.mjs`: bezbedno kopiranje `stage-(N-1)/` → `stage-N/`, uklanjanje `.git`, zaštita starijih faza i `Builder`-ov commit bez `rebase`/`amend`/`squash`, uz strogo razdvajanje `result/` i `scratch/`
-- [ ] `factory/src/attest-runner.mjs`: izolovana atestacija nad zamrznutim `commit SHA` (exit kod `0`, bez SHA-256 poređenja stdout-a)
-- [ ] `factory/src/memory-channel.mjs`: lagani atomski (`tmp + renameSync`) `MEMORY.md` kanal (≤ 150 linija) + `reset` pred zvanični run
-- [ ] Unit testovi (`node --test`) za sve nove module
+#### Dan 2 — Ponedeljak, 7. decembar: `P0` Osnovni Moduli + Prva Colab Tunel Proba (`~2 CU` Nalog #1)
+- [ ] **[P0]** `factory/src/stage-workspace.mjs`: bezbedno kopiranje `stage-(N-1)/` → `stage-N/`, uklanjanje `.git`, zaštita starijih faza, čist commit bez `rebase`/`amend`/`squash`, strogo razdvajanje `result/` i `scratch/` + unit testovi
+- [ ] **[P0]** `factory/src/docker-offline-gate.mjs`: `Dockerfile`/`RUN.md` provera, `docker build`, start na `--internal` mreži (`--cpus 2 --memory 2g -e PORT=8080`), `GET /health` check (≤ 60s), kumulativni testovi `1..N` + cleanup
+- [ ] **[P0]** `factory/src/llm-proxy.mjs` v1 (`127.0.0.1:8080/v1`): rutiranje po modelu, osnovni retry, beleženje u `logs/llm-usage.jsonl` + generator `usage.json`
+- [ ] **[RT-02]** Kratki 30–45 min test `vLLM` + `cloudflared` tunela na Colab Nalogu #1 sa kešom težina na Google Drive-u i zapisom u `logs/cu-ledger.md`
 
-#### Dan 3 — Utorak, 8. decembar: `docker-offline-gate.mjs`, `log-distiller.mjs` i `dark-factory-mcp.mjs`
-- [ ] `factory/src/docker-offline-gate.mjs`: `Dockerfile`/`RUN.md` provera, `docker build`, start na `--internal` mreži (`--cpus 2 --memory 2g -e PORT=8080`), `GET /health` check (≤ 60s), kumulativni testovi `1..N` + cleanup
-- [ ] `factory/src/log-distiller.mjs`: destilacija grešaka na ≤ 25 relevantnih linija + istorija neuspelih pokušaja
-- [ ] `factory/src/dark-factory-mcp.mjs`: 5 plitkih alata (`factory_prepare_stage`, `factory_commit_candidate`, `factory_register_spec_tests`, `factory_verify_stage` sa 3-strike Anti-Loop-om, `factory_seal_stage`) + integracioni test sa `OpenCode`
+#### Dan 3 — Utorak, 8. decembar: `P0` `dark-factory-mcp` + Rani Vertikalni Isečak u BAND Sobi (`~3 CU` Nalog #1)
+- [ ] **[P0]** `factory/src/log-distiller.mjs` v1 (poslednjih ≤ 25 linija pada) + `factory/src/dark-factory-mcp.mjs` (`dfmcp_prepare`, `dfmcp_commit`, `dfmcp_register_tests`, `dfmcp_verify` sa `PRECONDITION_FAILED` bez registrovanih auditor testova, `dfmcp_seal` nad tačnim parom `(commit_sha, spec_tests_sha256)`) + unit/integracioni testovi
+- [ ] **[RT-03 Vertikalni isečak]** Autonomni prolaz **Stage 1 zadatka `toy`** u BAND sobi iz 1 početne poruke sa 4 seat-a i jednim malim modelom (uključujući probu odbijanja kada nedostaju auditorovi testovi i eksport probnog `room.json`)
 
 ---
 
-### FAZA II — 4 Seat-a, Dual-L4 Colab vLLM i Stres-Test (`~30 CU`)
+### FAZA II — P1/P2 Poliranje, 4/4 `toy`, Soak Test i Stres-Test (`~25 CU` → ~85/85 CU pred 14. dec)
 
-#### Dan 4 — Sreda, 9. decembar: Postava 4 Seat-a i Generički Mandati (`0–5 CU`)
-- [ ] Pisanje generičkih mandata (`coordinator.md`, `builder.md`, `spec-auditor.md`, `verifier.md`) sa `Harness: OpenCode` i `Model:` zaglavljima i pravilima za `jam_send` / `jam_reply_to_message`
-- [ ] Podešavanje zaključanih per-seat `opencode.json` profila i odvojenih `Working directory` putanja u BAND Desktop-u
-- [ ] Prolazak `mandates/*.md` kroz `vocabulary.py` / `harness check` (0 prekršaja)
+#### Dan 4 — Sreda, 9. decembar: `P1/P2` Moduli, Engleski Mandati i Odluka o Modelu (`0–5 CU`)
+- [ ] **[P1/P2]** `factory/src/attest-runner.mjs` (detached worktree nad `commit_sha`, bez SHA-256 poređenja stdout-a), FIFO `maxConcurrency = 1` + `Retry-After` + `upstreams.json` u `llm-proxy.mjs`, atomski `factory/src/memory-channel.mjs` (`tmp + renameSync`) i `metrics.json` kolektor
+- [ ] Pisanje engleskih generičkih mandata (`coordinator.md`, `builder.md`, `spec-auditor.md`, `verifier.md`) sa `Harness: OpenCode`, `Model:`, `dfmcp_*`, invarijantnim concurrency i UI pravilima
+- [ ] Lint mandata protiv svih `vocabulary.py` rečnika (`toy` i `dispatch`, 0 prekršaja) + zaključavanje izbora malih modela prema odgovoru sa Discorda (ili datirane konzervativne pretpostavke)
 
-#### Dan 5 — Četvrtak, 10. decembar: Colab Pro L4 `vLLM` i Autonomni 4/4 Run na `toy` Poligonu (`~15 CU`)
-- [ ] Priprema `colab/` notebooka (`vLLM` + `cloudflared` tunel + `upstreams.json` šablon) za najjači dozvoljeni mali coding model
-- [ ] Potpuno autonomni 4/4 run na `toy` zadatku iz jedne početne poruke
-- [ ] Eksport `room.json` i prolaz `harness check` + `harness run --track toy --all --mode isolated`
+#### Dan 5 — Četvrtak, 10. decembar: Kompletan 4/4 `toy` Run + 60-min Soak Test (`~10 CU` Nalog #1)
+- [ ] Potpuno autonomni 4/4 run na `toy` zadatku iz jedne početne poruke + eksport `room.json` + prolaz `harness check` i `harness run --track toy --all --mode isolated`
+- [ ] **[RT-10]** 60-minutni *soak test* sa BAND Desktopom, 4 seat-a, Docker-om, oba Colab browser profila i `gpu-screen-recorder` pod `systemd-inhibit` (merenje RAM-a, swap-a, diska i integriteta snimka)
 
-#### Dan 6 — Petak, 11. decembar: Chaos / Stres-Test i Zamrzavanje Mandata (`~15 CU`)
-- [ ] Kratki Dual-L4 test + simulacija pucanja tunela (proxy hot-reload / FIFO fallback), pokušaja izmene stare faze, `.git` podfoldera i 3-strike eskalacije
-- [ ] Probni Stage 1 na istorijskom `dispatch` zadatku iz `arena/tlv-buildathon-2026` radi kalibracije konteksta i brzine
+#### Dan 6 — Petak, 11. decembar: Dual-L4 Stres-Test, `dispatch` Stage 1 i Zamrzavanje Mandata (`~15 CU`, pretežno Nalog #2 radi izjednačavanja salda na ~85/85 CU)
+- [ ] Dual-L4 test sa automatskim gašenjem jednog tunela u letu (bez ručnog diranja `upstreams.json`!), proverom FIFO API fallbacka na identičnom modelu i 3-strike eskalacijom
+- [ ] Probni Stage 1 na istorijskom `dispatch` zadatku radi kalibracije 32k konteksta i tokena
 - [ ] Zamrzavanje mandata git tagom `mandates-frozen-pre-reveal` pre objave zvaničnog zadatka
 
 ---
 
-### FAZA III — Otkrivanje Zadatka i Priprema Okruženja (`0–4 CU`)
+### FAZA III — Otkrivanje Zadatka, `harness` Diff i Keširanje (`0–4 CU` iz rezerve)
 
-#### Dan 7–8 — Subota–Nedelja, 12.–13. decembar: Analiza Zadatka i Keširanje (`0–4 CU`)
+#### Dan 7–8 — Subota–Nedelja, 12.–13. decembar: Analiza Zadatka i Post-Reveal Lint
 - [ ] Čitanje objavljenog zadatka (~12. dec) **bez dodavanja task-specifičnih detalja u mandate**
-- [ ] Provera nejasnoća na javnom Discord-u, `docker pull` baznih slika i proba `gpu-screen-recorder` snimanja BAND Desktop prozora
+- [ ] **[RT-08]** `diff` zvaničnog `harness/` paketa naspram `arena/tlv-buildathon-2026/harness/` i provera svih pravila u tabeli izvora
+- [ ] **[RT-11]** *Post-reveal lint* mandata protiv rečnika novog zadatka (dozvoljene samo generičke izmene uz novi git tag)
+- [ ] `docker pull` baznih slika i proba snimanja BAND Desktop prozora
 
 ---
 
-### FAZA IV — Zvanični Build Window (`~140 CU` Dual-L4)
+### FAZA IV — Zvanični Build Window: 3 Glavna + 1 Rezervni Dual-L4 Run (`~140 CU`)
 
 #### Dan 9 — Ponedeljak, 14. decembar (od 18:00 CET): Kick-off i Zvanični Run #1 (`~35 CU`)
-- [ ] Kick-off stream: preuzimanje zvaničnih faza/testova, unos BAND Pro promo koda, potvrda modela i težina
-- [ ] Pre-Run Checklist: odvojeni browser profili za `L4-A` i `L4-B`, **Reset/Unbind OpenCode seat-ova**, nova prazna soba, prazan `result` repo, prazan `MEMORY.md`, uključen `gpu-screen-recorder`
-- [ ] Pokretanje i završetak Zvaničnog Run-a #1 (sigurnosna baza prvog dana)
+- [ ] Kick-off stream: preuzimanje zvaničnih faza/testova, unos BAND Pro promo koda, usklađivanje težina bodovanja (stages / app quality / collaboration)
+- [ ] Pre-Run Checklist: odvojeni browser profili za `L4-A` i `L4-B`, zaključan `upstreams.json`, **Reset/Unbind OpenCode seat-ova**, nova prazna soba, izolovan `runs/official-run-1/result/` repo (nedostupan pomoćnim agentima), prazan `MEMORY.md`, `systemd-inhibit` + `gpu-screen-recorder`
+- [ ] Pokretanje i završetak Zvaničnog Run-a #1 + čuvanje `metrics.json` i `cu-ledger.md`
 
-#### Dan 10–11 — Utorak–Sreda, 15.–16. decembar: Forenzika i Zvanični Run #2 (`~55 CU`)
-- [ ] Analiza padova iz Run-a #1 i isključivo **generička** unapređenja fabrike (`log-distiller`, MCP provere, proxy stabilnost) uz obavezni `harness check`
-- [ ] Čist Zvanični Run #2 od nule (nova soba, nov repo, prazan `MEMORY.md`, snimanje)
+#### Dan 10–11 — Utorak–Sreda, 15.–16. decembar: Forenzika i Zvanični Run #2 (`~35 CU`)
+- [ ] Analiza padova iz Run-a #1 i isključivo **generička** unapređenja fabrike uz obavezni `harness check`
+- [ ] Čist Zvanični Run #2 od nule (`runs/official-run-2/`, nova soba, prazan `MEMORY.md`, `systemd-inhibit`, snimanje)
 
-#### Dan 12–13 — Četvrtak–Petak, 17.–18. decembar: Optimizacija Brzine i Šampionski Run #3 (`~50 CU`)
+#### Dan 12–13 — Četvrtak–Petak, 17.–18. decembar: Optimizacija Brzine, Run #3 i Rezervni Slot (`~35–70 CU`)
 - [ ] Fino podešavanje paralelizma (`Builder` na `L4-A` || `Spec-Auditor` na `L4-B`) radi kraćeg *delivery time*-a u `room.json`
-- [ ] Čist Zvanični Run #3 od nule i izbor najboljeg kompletnog run-a (njegov repo sa neizmenjenom git istorijom + njegov `room.json` + njegov video)
+- [ ] Čist Zvanični Run #3 (i po potrebi Run #4 iz rezervnog slota od ~35 CU) + izbor jednog najboljeg kompletnog run-a (njegov repo sa neizmenjenom git istorijom + njegov `room.json` + njegov video)
 
 ---
 
 ### FAZA V — Verifikacija iz Čistog Klona, Video, PDF i Predaja (`0 CU`)
 
 #### Dan 14 — Subota, 19. decembar: `FACTORY.md` i „Judge Simulation“ nad Čistim Klonom
-- [ ] Pisanje `README.md`, `FACTORY.md` (arhitektura, troškovi iz `llm-usage.jsonl` + `usage.json`, poreklo modula iz `Agent 2.0` i `Palimpsest`, primeri uhvaćenih bagova)
-- [ ] Čist klon sa GitHub-a u `/tmp/judge-clean-clone`:
+- [ ] Pisanje `README.md`, `FACTORY.md` (arhitektura, tabela `metrics.json` Run #1 vs #2 vs #3, troškovi iz `llm-usage.jsonl` + `usage.json`, poreklo modula iz `Agent 2.0` i `Palimpsest`, dokazani primeri klauzula → auditorov test → uhvaćeni bag → zelen commit)
+- [ ] Čist klon sa GitHub-a u `/tmp/judge-clean-clone` (provera da `manifest.md` nije u predajnom repou):
   - `harness check` → `0 problem(s)`
   - `docker build --no-cache --pull` za svaki `stage-N/Dockerfile`
   - `harness run --all --mode isolated` + ručni UI/API test prema `stage-N/RUN.md`
 
 #### Dan 15 — Nedelja, 20. decembar: Demo Video i PDF Prezentacija
-- [ ] Montaža `demo.mp4` (≤ 5 min, < 300 MB) sa obaveznim snimkom BAND Desktop sobe u radu + demonstracijom izolovanog servisa
+- [ ] Montaža `demo.mp4` (≤ 5 min, < 300 MB) sa obaveznim snimkom BAND Desktop sobe u radu + demonstracijom izolovanog servisa i uhvaćenog baga
 - [ ] Izrada kratke PDF prezentacije (8–10 slajdova, < 50 MB)
 
 #### Dan 16 — Ponedeljak, 21. decembar (do 12:00 CET — 6h pre roka u 18:00 CET)
-- [ ] Finalna kontrola svih diskvalifikatora i predaja na Starfield Labs portalu najkasnije do podneva
+- [ ] Finalna kontrola svih diskvalifikatora i upload predaje na Starfield Labs portalu najkasnije do podneva
