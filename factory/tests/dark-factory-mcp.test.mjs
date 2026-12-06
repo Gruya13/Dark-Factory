@@ -1,0 +1,363 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SERVER_PATH = path.resolve(__dirname, '../src/dark-factory-mcp.mjs');
+
+function createMcpClient({ env = {}, args = [], framing = 'ndjson' } = {}) {
+  const child = spawn(process.execPath, [SERVER_PATH, ...args], {
+    env: { ...process.env, ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let stderrBuf = '';
+  child.stderr.on('data', (chunk) => {
+    stderrBuf += chunk.toString('utf8');
+  });
+
+  let stdoutBuf = Buffer.alloc(0);
+  const pending = new Map();
+
+  function handleIncoming(msg) {
+    const resolver = pending.get(msg.id);
+    if (resolver) {
+      pending.delete(msg.id);
+      resolver(msg);
+    }
+  }
+
+  child.stdout.on('data', (chunk) => {
+    stdoutBuf = Buffer.concat([stdoutBuf, chunk]);
+    while (stdoutBuf.length > 0) {
+      if (framing === 'content-length') {
+        const headerEnd = stdoutBuf.indexOf('\r\n\r\n');
+        if (headerEnd === -1) break;
+        const header = stdoutBuf.subarray(0, headerEnd).toString('ascii');
+        const match = /Content-Length:\s*(\d+)/i.exec(header);
+        if (!match) break;
+        const len = Number(match[1]);
+        const bodyStart = headerEnd + 4;
+        if (stdoutBuf.length < bodyStart + len) break;
+        const body = stdoutBuf.subarray(bodyStart, bodyStart + len).toString('utf8');
+        stdoutBuf = stdoutBuf.subarray(bodyStart + len);
+        handleIncoming(JSON.parse(body));
+      } else {
+        const nl = stdoutBuf.indexOf('\n');
+        if (nl === -1) break;
+        const line = stdoutBuf.subarray(0, nl).toString('utf8').trim();
+        stdoutBuf = stdoutBuf.subarray(nl + 1);
+        if (!line) continue;
+        handleIncoming(JSON.parse(line));
+      }
+    }
+  });
+
+  function writeRaw(obj) {
+    const json = JSON.stringify(obj);
+    if (framing === 'content-length') {
+      const body = Buffer.from(json, 'utf8');
+      const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, 'ascii');
+      child.stdin.write(Buffer.concat([header, body]));
+    } else {
+      child.stdin.write(`${json}\n`);
+    }
+  }
+
+  let nextId = 1;
+  function request(method, params = {}, timeoutMs = 120_000) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Timeout waiting for ${method} (stderr=${stderrBuf})`));
+      }, timeoutMs);
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      writeRaw({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  function notify(method, params = {}) {
+    writeRaw({ jsonrpc: '2.0', method, params });
+  }
+
+  async function callTool(name, toolArgs = {}, timeoutMs = 120_000) {
+    const res = await request('tools/call', { name, arguments: toolArgs }, timeoutMs);
+    assert.ok(res.result, `Expected result for ${name}, got ${JSON.stringify(res)}`);
+    const payload = JSON.parse(res.result.content[0].text);
+    return { raw: res.result, payload };
+  }
+
+  async function close() {
+    child.stdin.end();
+    await new Promise((resolve) => child.once('exit', resolve));
+  }
+
+  return { request, notify, callTool, close, getStderr: () => stderrBuf };
+}
+
+function writeMinimalService(stageDir, { items = [1, 2], bootMarker = 'MCP_SVC_OK' } = {}) {
+  fs.mkdirSync(stageDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(stageDir, 'Dockerfile'),
+    [
+      'FROM python:3.12-alpine',
+      'WORKDIR /app',
+      'COPY server.py ./',
+      'ENV PORT=8080',
+      'EXPOSE 8080',
+      'CMD ["python", "-u", "server.py"]',
+      '',
+    ].join('\n'),
+  );
+  fs.writeFileSync(path.join(stageDir, 'RUN.md'), '# Run\n`python -u server.py` on `$PORT`\n');
+  fs.writeFileSync(
+    path.join(stageDir, 'server.py'),
+    [
+      'import json, os',
+      'from http.server import BaseHTTPRequestHandler, HTTPServer',
+      'class H(BaseHTTPRequestHandler):',
+      '    def do_GET(self):',
+      '        if self.path == "/health":',
+      '            body = json.dumps({"status": "ok"}).encode()',
+      '        elif self.path == "/items":',
+      `            body = json.dumps({"items": ${JSON.stringify(items)}}).encode()`,
+      '        else:',
+      '            self.send_response(404); self.end_headers(); return',
+      '        self.send_response(200)',
+      '        self.send_header("Content-Type", "application/json")',
+      '        self.end_headers()',
+      '        self.wfile.write(body)',
+      'if __name__ == "__main__":',
+      `    print(${JSON.stringify(bootMarker)}, flush=True)`,
+      '    port = int(os.environ.get("PORT", "8080"))',
+      '    HTTPServer(("0.0.0.0", port), H).serve_forever()',
+      '',
+    ].join('\n'),
+  );
+}
+
+function assertNoLeakedGateDockerResources() {
+  const containers = execFileSync('docker', ['ps', '-a', '--filter', 'name=df-svc-', '--format', '{{.Names}}'], {
+    encoding: 'utf8',
+  }).trim();
+  const networks = execFileSync('docker', ['network', 'ls', '--filter', 'name=df-gate-', '--format', '{{.Name}}'], {
+    encoding: 'utf8',
+  }).trim();
+  assert.equal(containers, '', `Leaked containers: ${containers}`);
+  assert.equal(networks, '', `Leaked networks: ${networks}`);
+}
+
+test('dark-factory-mcp supports Content-Length framing and exposes exactly 5 shallow-schema tools', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-mcp-cl-'));
+  const client = createMcpClient({
+    args: ['--run-root', tmpDir],
+    framing: 'content-length',
+  });
+  try {
+    const init = await client.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-cl', version: '1.0.0' },
+    });
+    assert.equal(init.result.protocolVersion, '2024-11-05');
+    assert.equal(init.result.serverInfo.name, 'dark-factory-mcp');
+    client.notify('notifications/initialized');
+
+    const list = await client.request('tools/list');
+    const tools = list.result.tools;
+    assert.deepEqual(
+      tools.map((t) => t.name),
+      ['dfmcp_prepare', 'dfmcp_commit', 'dfmcp_register_tests', 'dfmcp_verify', 'dfmcp_seal'],
+    );
+    for (const tool of tools) {
+      assert.equal(tool.inputSchema.type, 'object');
+      assert.equal(tool.inputSchema.additionalProperties, false);
+      const props = Object.values(tool.inputSchema.properties);
+      assert.ok(props.length >= 1 && props.length <= 3, `Expected 1..3 properties for ${tool.name}`);
+      for (const prop of props) {
+        assert.ok(['integer', 'string', 'boolean', 'number'].includes(prop.type));
+      }
+    }
+  } finally {
+    await client.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('dark-factory-mcp enforces PRECONDITION_FAILED, PROOF_REQUIRED, and completes live prepare->commit->register->verify->seal roundtrip', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'df-mcp-e2e-'));
+  const runRoot = path.join(tmpRoot, 'run');
+  const specDir = path.join(tmpRoot, 'specs');
+  const scaffoldDir = path.join(tmpRoot, 'scaffold');
+  fs.mkdirSync(specDir, { recursive: true });
+  fs.mkdirSync(scaffoldDir, { recursive: true });
+  fs.writeFileSync(path.join(specDir, 'stage-1.md'), '# Stage 1 Spec\nGET /health -> 200\nGET /items -> [1, 2]\n');
+  fs.writeFileSync(path.join(scaffoldDir, 'README.md'), '# Scaffold\n');
+
+  const client = createMcpClient({
+    env: {
+      DF_RUN_ROOT: runRoot,
+      DF_SPEC_DIR: specDir,
+      DF_SCAFFOLD_DIR: scaffoldDir,
+    },
+    framing: 'ndjson',
+  });
+
+  try {
+    await client.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-e2e', version: '1.0.0' },
+    });
+    client.notify('notifications/initialized');
+
+    // 1. Prepare Stage 1
+    const prep = await client.callTool('dfmcp_prepare', { stage: 1 });
+    assert.equal(prep.payload.ok, true);
+    assert.equal(prep.payload.stage, 1);
+    assert.ok(fs.existsSync(path.join(prep.payload.stageDir, 'README.md')));
+    assert.ok(fs.existsSync(path.join(prep.payload.auditorDir, 'spec', 'stage-1.md')));
+
+    // 2. Write service in builder worktree and commit
+    writeMinimalService(prep.payload.stageDir, { items: [1, 2], bootMarker: 'MCP_ROUNDTRIP_OK' });
+    const commitRes = await client.callTool('dfmcp_commit', {
+      stage: 1,
+      summary: 'Implement stage 1 minimal service',
+    });
+    assert.equal(commitRes.payload.ok, true);
+    assert.equal(commitRes.payload.stage, 1);
+    assert.equal(commitRes.payload.branch, 'builder/stage-1');
+    assert.match(commitRes.payload.commit_sha, /^[0-9a-f]{40}$/);
+    const commitSha = commitRes.payload.commit_sha;
+
+    // 3. Verify BEFORE registering tests must return PRECONDITION_FAILED
+    const verifyNoTests = await client.callTool('dfmcp_verify', { stage: 1, commit_sha: commitSha });
+    assert.equal(verifyNoTests.payload.ok, false);
+    assert.equal(verifyNoTests.payload.code, 'PRECONDITION_FAILED');
+
+    // 4. Register tests rejects invalid clauses_count and files without "def test_"
+    const badClauses = await client.callTool('dfmcp_register_tests', { stage: 1, clauses_count: 0 });
+    assert.equal(badClauses.payload.ok, false);
+    assert.equal(badClauses.payload.code, 'PRECONDITION_FAILED');
+
+    const auditorChecks = path.join(prep.payload.auditorDir, 'checks');
+    fs.writeFileSync(path.join(auditorChecks, 'test_empty.py'), '# no test functions here\nX = 1\n');
+    const noDefTest = await client.callTool('dfmcp_register_tests', { stage: 1, clauses_count: 1 });
+    assert.equal(noDefTest.payload.ok, false);
+    assert.equal(noDefTest.payload.code, 'PRECONDITION_FAILED');
+    fs.rmSync(path.join(auditorChecks, 'test_empty.py'));
+
+    // 5. Register a failing test, run verify -> fails with <=25-line distilled logs -> seal must return PROOF_REQUIRED
+    fs.writeFileSync(
+      path.join(auditorChecks, 'test_stage1.py'),
+      [
+        'import httpx',
+        'def test_items_mismatch(base_url):',
+        '    r = httpx.get(f"{base_url}/items", timeout=2.0)',
+        '    assert r.json()["items"] == [999]',
+        '',
+      ].join('\n'),
+    );
+    const regFail = await client.callTool('dfmcp_register_tests', { stage: 1, clauses_count: 2 });
+    assert.equal(regFail.payload.ok, true);
+    assert.deepEqual(regFail.payload.test_files, ['test_stage1.py']);
+    assert.match(regFail.payload.spec_tests_sha256, /^[0-9a-f]{64}$/);
+
+    const verifyFail = await client.callTool('dfmcp_verify', { stage: 1, commit_sha: commitSha });
+    assert.equal(verifyFail.payload.ok, false);
+    assert.equal(verifyFail.payload.failure_phase, 'suites');
+    assert.ok(verifyFail.payload.distilled_logs.length > 0);
+    const failLogLines = verifyFail.payload.distilled_logs.split('\n').filter((l) => l.trim().length > 0);
+    assert.ok(failLogLines.length <= 25, `Expected <=25 distilled lines, got ${failLogLines.length}`);
+
+    const sealAfterFail = await client.callTool('dfmcp_seal', {
+      stage: 1,
+      commit_sha: commitSha,
+      spec_tests_sha256: regFail.payload.spec_tests_sha256,
+    });
+    assert.equal(sealAfterFail.payload.ok, false);
+    assert.equal(sealAfterFail.payload.code, 'PROOF_REQUIRED');
+
+    // 6. Register passing tests -> deterministic SHA-256
+    fs.writeFileSync(
+      path.join(auditorChecks, 'test_stage1.py'),
+      [
+        'import httpx',
+        'def test_health(base_url):',
+        '    r = httpx.get(f"{base_url}/health", timeout=2.0)',
+        '    assert r.status_code == 200 and r.json() == {"status": "ok"}',
+        'def test_items(base_url):',
+        '    r = httpx.get(f"{base_url}/items", timeout=2.0)',
+        '    assert r.status_code == 200 and r.json() == {"items": [1, 2]}',
+        '',
+      ].join('\n'),
+    );
+    const regPass1 = await client.callTool('dfmcp_register_tests', { stage: 1, clauses_count: 2 });
+    const regPass2 = await client.callTool('dfmcp_register_tests', { stage: 1, clauses_count: 2 });
+    assert.equal(regPass1.payload.ok, true);
+    assert.equal(regPass1.payload.spec_tests_sha256, regPass2.payload.spec_tests_sha256);
+    assert.notEqual(regPass1.payload.spec_tests_sha256, regFail.payload.spec_tests_sha256);
+    const passSha256 = regPass1.payload.spec_tests_sha256;
+
+    // Break working tree without committing to prove verify checks out exact frozen commit_sha.
+    fs.writeFileSync(path.join(prep.payload.stageDir, 'server.py'), 'raise SyntaxError("uncommitted breakage")\n');
+
+    // 7. Verify frozen commit_sha -> passes!
+    const verifyPass = await client.callTool('dfmcp_verify', { stage: 1, commit_sha: commitSha });
+    assert.equal(verifyPass.payload.ok, true, `Expected verify pass, got ${JSON.stringify(verifyPass.payload)}`);
+    assert.equal(verifyPass.payload.network_isolated, true);
+    assert.equal(verifyPass.payload.suites.length, 1);
+    assert.equal(verifyPass.payload.suites[0].passed, true);
+
+    // 8. Seal with mismatched spec_tests_sha256 or mismatched commit_sha must return PROOF_REQUIRED
+    const sealBadHash = await client.callTool('dfmcp_seal', {
+      stage: 1,
+      commit_sha: commitSha,
+      spec_tests_sha256: regFail.payload.spec_tests_sha256,
+    });
+    assert.equal(sealBadHash.payload.ok, false);
+    assert.equal(sealBadHash.payload.code, 'PROOF_REQUIRED');
+
+    const sealBadCommit = await client.callTool('dfmcp_seal', {
+      stage: 1,
+      commit_sha: prep.payload.baseCommitSha,
+      spec_tests_sha256: passSha256,
+    });
+    assert.equal(sealBadCommit.payload.ok, false);
+    assert.equal(sealBadCommit.payload.code, 'PROOF_REQUIRED');
+
+    // 9. Seal exact verified (commit_sha, spec_tests_sha256) pair -> succeeds!
+    const sealOk = await client.callTool('dfmcp_seal', {
+      stage: 1,
+      commit_sha: commitSha,
+      spec_tests_sha256: passSha256,
+    });
+    assert.equal(sealOk.payload.ok, true);
+    assert.equal(sealOk.payload.stage, 1);
+    assert.equal(sealOk.payload.candidate_commit_sha, commitSha);
+    assert.equal(sealOk.payload.tag, 'stage-1-green');
+    assert.match(sealOk.payload.main_commit_sha, /^[0-9a-f]{40}$/);
+
+    // Verify MEMORY.md updated atomically and result/stage-1 exists on main
+    const memoryPath = path.join(runRoot, 'scratch', 'MEMORY.md');
+    assert.ok(fs.existsSync(memoryPath));
+    const memoryText = fs.readFileSync(memoryPath, 'utf8');
+    assert.match(memoryText, /Stage 1 sealed/);
+    assert.match(memoryText, new RegExp(sealOk.payload.tag));
+    assert.ok(fs.existsSync(path.join(runRoot, 'result', 'stage-1', 'server.py')));
+
+    // Verify zero leaked Docker containers or networks
+    assertNoLeakedGateDockerResources();
+  } finally {
+    await client.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,843 @@
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  commitStageCandidate,
+  initRunDirectories,
+  prepareStageWorkspace,
+  sealStageToMain,
+} from './stage-workspace.mjs';
+import {
+  runIsolatedServiceGate,
+  runOfficialHarnessGate,
+} from './docker-offline-gate.mjs';
+import { distillFailureLogs } from './log-distiller.mjs';
+
+const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
+const SERVER_INFO = { name: 'dark-factory-mcp', version: '0.1.0' };
+
+export const TOOLS = [
+  {
+    name: 'dfmcp_prepare',
+    description: 'Initialize run directories and prepare isolated Builder worktree and blind Spec-Auditor workspace for Stage N.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        stage: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 4,
+          description: 'Stage number (1..4).',
+        },
+      },
+      required: ['stage'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dfmcp_commit',
+    description: 'Validate hygiene and commit Builder changes exclusively inside stage-<N>/ on the stage branch.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        stage: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 4,
+          description: 'Stage number (1..4).',
+        },
+        summary: {
+          type: 'string',
+          minLength: 1,
+          description: 'Concise commit summary message.',
+        },
+      },
+      required: ['stage', 'summary'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dfmcp_register_tests',
+    description: 'Validate and register Stage N spec pytest files into scratch/checks/stage-<N>/ and record deterministic SHA-256.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        stage: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 4,
+          description: 'Stage number (1..4).',
+        },
+        clauses_count: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Number of specification clauses covered (>= 1).',
+        },
+      },
+      required: ['stage', 'clauses_count'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dfmcp_verify',
+    description: 'Verify a frozen commit_sha in an isolated offline Docker gate with cumulative stage-1..N suites and record the verdict.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        stage: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 4,
+          description: 'Stage number (1..4).',
+        },
+        commit_sha: {
+          type: 'string',
+          minLength: 4,
+          description: 'Git commit SHA to verify.',
+        },
+      },
+      required: ['stage', 'commit_sha'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dfmcp_seal',
+    description: 'Seal a verified (commit_sha, spec_tests_sha256) pair onto main, tag stage-N-green, and append to scratch/MEMORY.md.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        stage: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 4,
+          description: 'Stage number (1..4).',
+        },
+        commit_sha: {
+          type: 'string',
+          minLength: 4,
+          description: 'Verified candidate commit SHA.',
+        },
+        spec_tests_sha256: {
+          type: 'string',
+          minLength: 1,
+          description: 'Registered SHA-256 digest of the Stage N spec test suite.',
+        },
+      },
+      required: ['stage', 'commit_sha', 'spec_tests_sha256'],
+      additionalProperties: false,
+    },
+  },
+];
+
+export function parseConfig(argv = process.argv.slice(2), env = process.env) {
+  const cfg = {
+    runRoot: env.DF_RUN_ROOT || '',
+    scaffoldDir: env.DF_SCAFFOLD_DIR || '',
+    specDir: env.DF_SPEC_DIR || '',
+    track: env.DF_TRACK || '',
+    harnessRoot: env.DF_HARNESS_ROOT || '',
+    harnessPython: env.DF_HARNESS_PYTHON || 'python3',
+  };
+
+  const flagMap = {
+    '--run-root': 'runRoot',
+    '--scaffold-dir': 'scaffoldDir',
+    '--spec-dir': 'specDir',
+    '--track': 'track',
+    '--harness-root': 'harnessRoot',
+    '--harness-python': 'harnessPython',
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    const eqIdx = arg.indexOf('=');
+    if (eqIdx !== -1) {
+      const flag = arg.slice(0, eqIdx);
+      const val = arg.slice(eqIdx + 1);
+      if (flag in flagMap) {
+        cfg[flagMap[flag]] = val;
+      }
+    } else if (arg in flagMap && i + 1 < argv.length) {
+      cfg[flagMap[arg]] = argv[i + 1];
+      i += 1;
+    }
+  }
+
+  return cfg;
+}
+
+function atomicWriteFileSync(targetPath, content) {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.tmp.${process.pid}.${crypto.randomUUID().slice(0, 8)}`,
+  );
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  fs.renameSync(tmpPath, targetPath);
+}
+
+function git(repoDir, args, { allowFail = false } = {}) {
+  try {
+    return execFileSync('git', ['-C', repoDir, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trimEnd();
+  } catch (err) {
+    if (allowFail) return null;
+    const stderr = err.stderr ? String(err.stderr).trim() : err.message;
+    throw new Error(`git ${args.join(' ')} failed in ${repoDir}: ${stderr}`);
+  }
+}
+
+function chmodRecursiveWritable(targetPath) {
+  if (!fs.existsSync(targetPath)) return;
+  const stat = fs.lstatSync(targetPath);
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    fs.chmodSync(targetPath, 0o755);
+    for (const entry of fs.readdirSync(targetPath)) {
+      chmodRecursiveWritable(path.join(targetPath, entry));
+    }
+  } else if (stat.isFile()) {
+    const isExec = (stat.mode & 0o111) !== 0;
+    fs.chmodSync(targetPath, isExec ? 0o755 : 0o644);
+  }
+}
+
+function assertAllowedKeys(args, allowedKeys, toolName) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw new Error(`${toolName}: arguments must be an object`);
+  }
+  const allowed = new Set(allowedKeys);
+  for (const key of Object.keys(args)) {
+    if (!allowed.has(key)) {
+      throw new Error(`${toolName}: unexpected argument "${key}"`);
+    }
+  }
+}
+
+function assertStage(stage, toolName) {
+  if (!Number.isInteger(stage) || stage < 1 || stage > 4) {
+    throw new Error(`${toolName}: stage must be an integer between 1 and 4`);
+  }
+}
+
+function assertNonEmptyString(value, fieldName, toolName) {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new Error(`${toolName}: ${fieldName} must be a non-empty string`);
+  }
+}
+
+function stageStatePath(scratchDir, stage) {
+  return path.join(scratchDir, `stage-${stage}-state.json`);
+}
+
+function readStageState(scratchDir, stage) {
+  const p = stageStatePath(scratchDir, stage);
+  if (!fs.existsSync(p)) return null;
+  return JSON.parse(fs.readFileSync(p, 'utf8'));
+}
+
+function writeStageState(scratchDir, stage, state) {
+  atomicWriteFileSync(stageStatePath(scratchDir, stage), JSON.stringify(state, null, 2) + '\n');
+}
+
+function codePointSort(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function listPythonFilesRelative(rootDir) {
+  if (!fs.existsSync(rootDir) || !fs.statSync(rootDir).isDirectory()) return [];
+  const results = [];
+  const walk = (dir, relPrefix) => {
+    for (const entry of fs.readdirSync(dir)) {
+      if (entry === '__pycache__' || entry === '.pytest_cache' || entry === '.git') continue;
+      const fullPath = path.join(dir, entry);
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isSymbolicLink()) continue;
+      const relPath = relPrefix ? `${relPrefix}/${entry}` : entry;
+      if (stat.isDirectory()) {
+        walk(fullPath, relPath);
+      } else if (stat.isFile() && entry.endsWith('.py')) {
+        results.push(relPath);
+      }
+    }
+  };
+  walk(rootDir, '');
+  results.sort(codePointSort);
+  return results;
+}
+
+function filterTestPyFiles(relFiles) {
+  return relFiles.filter((rel) => /^test_.*\.py$/.test(path.posix.basename(rel)));
+}
+
+function hasDefTest(rootDir, testRelFiles) {
+  for (const rel of testRelFiles) {
+    const content = fs.readFileSync(path.join(rootDir, rel), 'utf8');
+    if (content.includes('def test_')) return true;
+  }
+  return false;
+}
+
+function computeFilesSha256(rootDir, sortedRelFiles) {
+  const hash = crypto.createHash('sha256');
+  for (const rel of sortedRelFiles) {
+    hash.update(`${rel}\0`, 'utf8');
+    hash.update(fs.readFileSync(path.join(rootDir, rel)));
+    hash.update('\0', 'utf8');
+  }
+  return hash.digest('hex');
+}
+
+function syncPyFiles(srcDir, destDir, relFiles) {
+  fs.rmSync(destDir, { recursive: true, force: true });
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const rel of relFiles) {
+    const srcPath = path.join(srcDir, rel);
+    const destPath = path.join(destDir, rel);
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    fs.copyFileSync(srcPath, destPath);
+  }
+}
+
+function verdictKey(commitSha, specTestsSha256) {
+  return `${commitSha}::${specTestsSha256}`;
+}
+
+function toolJsonResult(payload) {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    ...(payload.ok === false ? { isError: true } : {}),
+  };
+}
+
+function requireRunRoot(config, toolName) {
+  if (!config.runRoot || !String(config.runRoot).trim()) {
+    throw new Error(`${toolName}: DF_RUN_ROOT / --run-root is required`);
+  }
+  return path.resolve(config.runRoot);
+}
+
+async function handlePrepare(args, config) {
+  assertAllowedKeys(args, ['stage'], 'dfmcp_prepare');
+  assertStage(args.stage, 'dfmcp_prepare');
+
+  const runRoot = requireRunRoot(config, 'dfmcp_prepare');
+  const dirs = initRunDirectories({ runRoot });
+  const prepared = prepareStageWorkspace({
+    resultDir: dirs.resultDir,
+    scratchDir: dirs.scratchDir,
+    stage: args.stage,
+    scaffoldDir: config.scaffoldDir || undefined,
+  });
+
+  if (config.specDir) {
+    const specSource = path.join(path.resolve(config.specDir), `stage-${args.stage}.md`);
+    if (fs.existsSync(specSource) && fs.statSync(specSource).isFile()) {
+      const specDestDir = path.join(prepared.auditorDir, 'spec');
+      fs.mkdirSync(specDestDir, { recursive: true });
+      fs.copyFileSync(specSource, path.join(specDestDir, `stage-${args.stage}.md`));
+    }
+  }
+
+  return toolJsonResult({
+    ok: true,
+    stage: prepared.stage,
+    builderWorktreeDir: prepared.builderWorktreeDir,
+    stageDir: prepared.stageDir,
+    auditorDir: prepared.auditorDir,
+    baseCommitSha: prepared.baseCommitSha,
+  });
+}
+
+async function handleCommit(args, config) {
+  assertAllowedKeys(args, ['stage', 'summary'], 'dfmcp_commit');
+  assertStage(args.stage, 'dfmcp_commit');
+  assertNonEmptyString(args.summary, 'summary', 'dfmcp_commit');
+
+  const runRoot = requireRunRoot(config, 'dfmcp_commit');
+  const dirs = initRunDirectories({ runRoot });
+  const committed = commitStageCandidate({
+    resultDir: dirs.resultDir,
+    scratchDir: dirs.scratchDir,
+    stage: args.stage,
+    message: args.summary,
+  });
+
+  return toolJsonResult({
+    ok: true,
+    stage: args.stage,
+    commit_sha: committed.commitSha,
+    branch: committed.branch,
+    changed_files: committed.changedFiles,
+  });
+}
+
+async function handleRegisterTests(args, config) {
+  assertAllowedKeys(args, ['stage', 'clauses_count'], 'dfmcp_register_tests');
+  assertStage(args.stage, 'dfmcp_register_tests');
+  if (!Number.isInteger(args.clauses_count) || args.clauses_count < 1) {
+    return toolJsonResult({
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      stage: args.stage,
+      error: 'clauses_count must be an integer >= 1',
+    });
+  }
+
+  const runRoot = requireRunRoot(config, 'dfmcp_register_tests');
+  const dirs = initRunDirectories({ runRoot });
+  const auditorChecksDir = path.join(dirs.auditorRootDir, `stage-${args.stage}`, 'checks');
+  const targetChecksDir = path.join(dirs.checksDir, `stage-${args.stage}`);
+
+  const auditorPyFiles = listPythonFilesRelative(auditorChecksDir);
+  const auditorTestFiles = filterTestPyFiles(auditorPyFiles);
+
+  let sourceDir = null;
+  let sourcePyFiles = [];
+  let sourceTestFiles = [];
+
+  if (auditorTestFiles.length > 0) {
+    sourceDir = auditorChecksDir;
+    sourcePyFiles = auditorPyFiles;
+    sourceTestFiles = auditorTestFiles;
+  } else {
+    const existingPyFiles = listPythonFilesRelative(targetChecksDir);
+    const existingTestFiles = filterTestPyFiles(existingPyFiles);
+    if (existingTestFiles.length > 0) {
+      sourceDir = targetChecksDir;
+      sourcePyFiles = existingPyFiles;
+      sourceTestFiles = existingTestFiles;
+    }
+  }
+
+  if (!sourceDir || sourceTestFiles.length === 0) {
+    return toolJsonResult({
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      stage: args.stage,
+      error: `No test_*.py files found in ${auditorChecksDir} or ${targetChecksDir}`,
+    });
+  }
+
+  if (!hasDefTest(sourceDir, sourceTestFiles)) {
+    return toolJsonResult({
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      stage: args.stage,
+      error: `Test files in ${sourceDir} must contain at least one "def test_" definition`,
+    });
+  }
+
+  if (path.resolve(sourceDir) !== path.resolve(targetChecksDir)) {
+    syncPyFiles(sourceDir, targetChecksDir, sourcePyFiles);
+  }
+
+  const registeredPyFiles = listPythonFilesRelative(targetChecksDir);
+  const registeredTestFiles = filterTestPyFiles(registeredPyFiles);
+  const specTestsSha256 = computeFilesSha256(targetChecksDir, registeredPyFiles);
+
+  const prevState = readStageState(dirs.scratchDir, args.stage) || {};
+  const nextState = {
+    ...prevState,
+    stage: args.stage,
+    clauses_count: args.clauses_count,
+    test_files: registeredTestFiles,
+    spec_tests_sha256: specTestsSha256,
+    registered_at: new Date().toISOString(),
+    verifications: prevState.verifications && typeof prevState.verifications === 'object'
+      ? prevState.verifications
+      : {},
+  };
+  writeStageState(dirs.scratchDir, args.stage, nextState);
+
+  return toolJsonResult({
+    ok: true,
+    stage: args.stage,
+    clauses_count: args.clauses_count,
+    test_files: registeredTestFiles,
+    spec_tests_sha256: specTestsSha256,
+  });
+}
+
+async function handleVerify(args, config) {
+  assertAllowedKeys(args, ['stage', 'commit_sha'], 'dfmcp_verify');
+  assertStage(args.stage, 'dfmcp_verify');
+  assertNonEmptyString(args.commit_sha, 'commit_sha', 'dfmcp_verify');
+
+  const runRoot = requireRunRoot(config, 'dfmcp_verify');
+  const dirs = initRunDirectories({ runRoot });
+  const state = readStageState(dirs.scratchDir, args.stage);
+
+  if (
+    !state
+    || typeof state.spec_tests_sha256 !== 'string'
+    || state.spec_tests_sha256.length === 0
+    || !Array.isArray(state.test_files)
+    || state.test_files.length === 0
+  ) {
+    return toolJsonResult({
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      stage: args.stage,
+      commit_sha: args.commit_sha,
+      error: `Stage ${args.stage} has no registered spec tests. Call dfmcp_register_tests first.`,
+    });
+  }
+
+  const stageChecksDir = path.join(dirs.checksDir, `stage-${args.stage}`);
+  const onDiskTestFiles = filterTestPyFiles(listPythonFilesRelative(stageChecksDir));
+  if (onDiskTestFiles.length === 0) {
+    return toolJsonResult({
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      stage: args.stage,
+      commit_sha: args.commit_sha,
+      error: `Registered test files are missing from ${stageChecksDir}.`,
+    });
+  }
+
+  const resolvedSha = git(dirs.resultDir, ['rev-parse', '--verify', `${args.commit_sha}^{commit}`], {
+    allowFail: true,
+  });
+  if (!resolvedSha) {
+    return toolJsonResult({
+      ok: false,
+      code: 'INVALID_COMMIT',
+      stage: args.stage,
+      commit_sha: args.commit_sha,
+      error: `Commit ${args.commit_sha} does not exist in ${dirs.resultDir}`,
+    });
+  }
+
+  const specTestsSha256 = state.spec_tests_sha256;
+  const tmpWorktree = fs.mkdtempSync(path.join(os.tmpdir(), `df-verify-s${args.stage}-`));
+  let isolatedRes = null;
+  let officialRes = null;
+
+  try {
+    git(dirs.resultDir, ['worktree', 'add', '--detach', tmpWorktree, resolvedSha]);
+    const stageDir = path.join(tmpWorktree, `stage-${args.stage}`);
+
+    isolatedRes = await runIsolatedServiceGate({
+      stageDir,
+      stage: args.stage,
+      checksRootDir: dirs.checksDir,
+    });
+
+    if (isolatedRes.ok && config.track && config.harnessRoot) {
+      const outDir = path.join(
+        dirs.logsDir,
+        `harness-stage-${args.stage}-${resolvedSha.slice(0, 12)}-${Date.now()}`,
+      );
+      officialRes = await runOfficialHarnessGate({
+        harnessRoot: config.harnessRoot,
+        pythonBin: config.harnessPython || 'python3',
+        track: config.track,
+        resultDir: tmpWorktree,
+        stage: args.stage,
+        outDir,
+      });
+    }
+  } finally {
+    chmodRecursiveWritable(tmpWorktree);
+    git(dirs.resultDir, ['worktree', 'remove', '--force', tmpWorktree], { allowFail: true });
+    fs.rmSync(tmpWorktree, { recursive: true, force: true });
+    git(dirs.resultDir, ['worktree', 'prune'], { allowFail: true });
+  }
+
+  const ok = Boolean(isolatedRes?.ok) && (officialRes ? Boolean(officialRes.ok) : true);
+  let failurePhase = isolatedRes?.failurePhase || null;
+  if (isolatedRes?.ok && officialRes && !officialRes.ok) {
+    failurePhase = 'official_harness';
+  }
+
+  let distilledLogs = '';
+  if (!ok) {
+    const textParts = [];
+    if (isolatedRes?.error) textParts.push(isolatedRes.error);
+    for (const suite of isolatedRes?.suites || []) {
+      if (!suite.passed) {
+        if (suite.stdout) textParts.push(suite.stdout);
+        if (suite.stderr) textParts.push(suite.stderr);
+      }
+    }
+    if (officialRes && !officialRes.ok) {
+      for (const stageLog of Object.values(officialRes.logsByStage || {})) {
+        if (stageLog) textParts.push(stageLog);
+      }
+      if (officialRes.stdout) textParts.push(officialRes.stdout);
+      if (officialRes.stderr) textParts.push(officialRes.stderr);
+    }
+    distilledLogs = distillFailureLogs({
+      text: textParts.join('\n'),
+      containerLogs: isolatedRes?.containerLogs || '',
+      maxLines: 25,
+    });
+  }
+
+  const suitesSummary = (isolatedRes?.suites || []).map((s) => ({
+    stage: s.stage,
+    passed: s.passed,
+    exit_code: s.exitCode,
+    duration_ms: s.durationMs,
+  }));
+
+  const officialSummary = officialRes
+    ? {
+      ok: officialRes.ok,
+      exit_code: officialRes.exitCode,
+      claimed_stage: officialRes.claimedStage,
+      overshoot: officialRes.overshoot,
+      report_path: officialRes.reportPath,
+    }
+    : null;
+
+  const verdictRecord = {
+    ok,
+    stage: args.stage,
+    commit_sha: resolvedSha,
+    spec_tests_sha256: specTestsSha256,
+    verified_at: new Date().toISOString(),
+    network_isolated: Boolean(isolatedRes?.networkIsolated),
+    health_ready_ms: isolatedRes?.healthReadyMs ?? null,
+    failure_phase: failurePhase,
+    suites: suitesSummary,
+    official_harness: officialSummary,
+    distilled_logs: distilledLogs,
+  };
+
+  const latestState = readStageState(dirs.scratchDir, args.stage) || state;
+  const verifications = latestState.verifications && typeof latestState.verifications === 'object'
+    ? { ...latestState.verifications }
+    : {};
+  verifications[verdictKey(resolvedSha, specTestsSha256)] = verdictRecord;
+  writeStageState(dirs.scratchDir, args.stage, {
+    ...latestState,
+    verifications,
+  });
+
+  return toolJsonResult(verdictRecord);
+}
+
+async function handleSeal(args, config) {
+  assertAllowedKeys(args, ['stage', 'commit_sha', 'spec_tests_sha256'], 'dfmcp_seal');
+  assertStage(args.stage, 'dfmcp_seal');
+  assertNonEmptyString(args.commit_sha, 'commit_sha', 'dfmcp_seal');
+  assertNonEmptyString(args.spec_tests_sha256, 'spec_tests_sha256', 'dfmcp_seal');
+
+  const runRoot = requireRunRoot(config, 'dfmcp_seal');
+  const dirs = initRunDirectories({ runRoot });
+
+  const resolvedSha = git(dirs.resultDir, ['rev-parse', '--verify', `${args.commit_sha}^{commit}`], {
+    allowFail: true,
+  });
+  if (!resolvedSha) {
+    return toolJsonResult({
+      ok: false,
+      code: 'PROOF_REQUIRED',
+      stage: args.stage,
+      commit_sha: args.commit_sha,
+      spec_tests_sha256: args.spec_tests_sha256,
+      error: `Commit ${args.commit_sha} does not exist or has no passing verification record.`,
+    });
+  }
+
+  const state = readStageState(dirs.scratchDir, args.stage);
+  const record = state?.verifications?.[verdictKey(resolvedSha, args.spec_tests_sha256)];
+  if (!record || record.ok !== true) {
+    return toolJsonResult({
+      ok: false,
+      code: 'PROOF_REQUIRED',
+      stage: args.stage,
+      commit_sha: resolvedSha,
+      spec_tests_sha256: args.spec_tests_sha256,
+      error: `No passing dfmcp_verify record for exact pair (${resolvedSha}, ${args.spec_tests_sha256}).`,
+    });
+  }
+
+  const sealed = sealStageToMain({
+    resultDir: dirs.resultDir,
+    scratchDir: dirs.scratchDir,
+    stage: args.stage,
+    commitSha: resolvedSha,
+  });
+
+  const memoryPath = path.join(dirs.scratchDir, 'MEMORY.md');
+  const existingMemory = fs.existsSync(memoryPath)
+    ? fs.readFileSync(memoryPath, 'utf8')
+    : '# Dark Factory Memory\n\n';
+  const entry = `- Stage ${args.stage} sealed: main=${sealed.mainCommitSha.slice(0, 12)} candidate=${sealed.candidateCommitSha.slice(0, 12)} tag=${sealed.tag} tests=${args.spec_tests_sha256.slice(0, 12)} (${new Date().toISOString()})\n`;
+  const separator = existingMemory.endsWith('\n') || existingMemory.length === 0 ? '' : '\n';
+  atomicWriteFileSync(memoryPath, `${existingMemory}${separator}${entry}`);
+
+  return toolJsonResult({
+    ok: true,
+    stage: args.stage,
+    main_commit_sha: sealed.mainCommitSha,
+    candidate_commit_sha: sealed.candidateCommitSha,
+    tag: sealed.tag,
+  });
+}
+
+export async function handleToolCall(params, config) {
+  const name = params?.name;
+  const args = params?.arguments ?? {};
+  switch (name) {
+    case 'dfmcp_prepare':
+      return handlePrepare(args, config);
+    case 'dfmcp_commit':
+      return handleCommit(args, config);
+    case 'dfmcp_register_tests':
+      return handleRegisterTests(args, config);
+    case 'dfmcp_verify':
+      return handleVerify(args, config);
+    case 'dfmcp_seal':
+      return handleSeal(args, config);
+    default:
+      throw new Error(`Unknown tool: ${String(name)}`);
+  }
+}
+
+function startStdioServer() {
+  const config = parseConfig(process.argv.slice(2), process.env);
+  let useContentLength = false;
+  let buffer = Buffer.alloc(0);
+  let inFlight = 0;
+  let stdinEnded = false;
+
+  function maybeExit() {
+    if (stdinEnded && inFlight === 0) {
+      process.exit(0);
+    }
+  }
+
+  function send(payload) {
+    const json = JSON.stringify(payload);
+    if (useContentLength) {
+      const body = Buffer.from(json, 'utf8');
+      const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, 'ascii');
+      process.stdout.write(Buffer.concat([header, body]));
+    } else {
+      process.stdout.write(`${json}\n`);
+    }
+  }
+
+  function sendResult(id, result) {
+    send({ jsonrpc: '2.0', id, result });
+  }
+
+  function sendError(id, code, message) {
+    send({ jsonrpc: '2.0', id, error: { code, message } });
+  }
+
+  async function dispatchMessage(rawText) {
+    inFlight += 1;
+    try {
+      let msg;
+      try {
+        msg = JSON.parse(rawText);
+      } catch (err) {
+        process.stderr.write(`[dark-factory-mcp] JSON parse error: ${err.message}\n`);
+        return;
+      }
+
+      if (msg.id === undefined || msg.id === null) {
+        return;
+      }
+
+      try {
+        switch (msg.method) {
+          case 'initialize': {
+            const protocolVersion = msg.params?.protocolVersion || DEFAULT_PROTOCOL_VERSION;
+            sendResult(msg.id, {
+              protocolVersion,
+              capabilities: { tools: {} },
+              serverInfo: SERVER_INFO,
+            });
+            break;
+          }
+          case 'ping': {
+            sendResult(msg.id, {});
+            break;
+          }
+          case 'tools/list': {
+            sendResult(msg.id, { tools: TOOLS });
+            break;
+          }
+          case 'tools/call': {
+            const result = await handleToolCall(msg.params, config);
+            sendResult(msg.id, result);
+            break;
+          }
+          default: {
+            sendError(msg.id, -32601, `Method not found: ${String(msg.method)}`);
+          }
+        }
+      } catch (err) {
+        if (msg.method === 'tools/call') {
+          sendResult(msg.id, {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: err.message }) }],
+          });
+        } else {
+          sendError(msg.id, -32603, err.message);
+        }
+      }
+    } finally {
+      inFlight -= 1;
+      maybeExit();
+    }
+  }
+
+  function drainBuffer() {
+    while (buffer.length > 0) {
+      const preview = buffer.subarray(0, 64).toString('ascii');
+      if (/^Content-Length:/i.test(preview)) {
+        useContentLength = true;
+        const headerEnd = buffer.indexOf('\r\n\r\n');
+        if (headerEnd === -1) return;
+        const headerStr = buffer.subarray(0, headerEnd).toString('ascii');
+        const match = /Content-Length:\s*(\d+)/i.exec(headerStr);
+        if (!match) {
+          buffer = buffer.subarray(headerEnd + 4);
+          continue;
+        }
+        const length = Number(match[1]);
+        const bodyStart = headerEnd + 4;
+        if (buffer.length < bodyStart + length) return;
+        const body = buffer.subarray(bodyStart, bodyStart + length).toString('utf8');
+        buffer = buffer.subarray(bodyStart + length);
+        void dispatchMessage(body);
+      } else {
+        const nlIndex = buffer.indexOf('\n');
+        if (nlIndex === -1) return;
+        const line = buffer.subarray(0, nlIndex).toString('utf8').trim();
+        buffer = buffer.subarray(nlIndex + 1);
+        if (line.length > 0) {
+          void dispatchMessage(line);
+        }
+      }
+    }
+  }
+
+  process.stdin.on('data', (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    drainBuffer();
+  });
+
+  process.stdin.on('end', () => {
+    stdinEnded = true;
+    maybeExit();
+  });
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  startStdioServer();
+}
