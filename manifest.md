@@ -122,6 +122,9 @@ Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski p
   4. `dfmcp_verify(stage, commit_sha)` — **odbija rad (`PRECONDITION_FAILED`) ako `spec_tests_sha256` ne postoji ili ima 0 testova**; izvršava izolovani Docker `--internal` `/health` + javne testove `1..N` + slepe `Spec-Auditor` testove (+ UI smoke check) i zapisuje ishod za tačan par `(commit_sha, spec_tests_sha256)`.
   5. `dfmcp_seal(stage, commit_sha, spec_tests_sha256)` — pečati fazu i upisuje konvencije u `MEMORY.md` **isključivo ako tačan par `(commit_sha, spec_tests_sha256)` ima zeleni `verify` zapis**.
 - **Timeout i auto-approval zaštita:** Svaki `Codex` seat dobija `mcp_servers.factory={..., startup_timeout_sec=30, tool_timeout_sec=600, default_tools_approval_mode="approve"}` kako bi MCP alati radili autonomno pod `--runtime-approval never` do 10 minuta bez 5s prekida.
+- **`[RT-12]` Izolovani `CODEX_HOME` i `namespace` MCP prevod (`Codex CLI 0.174.0`):**
+  1. Seat-ovi koriste izolovani `CODEX_HOME=~/.codex-dark-factory` (koji `harness/usage.py` dalje automatski pronalazi preko `~/.codex*` globa) sa eksplicitnim `[projects."<dir>"] trust_level = "trusted"`, kako globalne desktop veštine (~3k tokena) i globalna korisnička uputstva (`agents_gpt.md`) ne bi trošili kontekst malih modela niti potiskivali generičke mandate.
+  2. `Codex CLI 0.174.0` pakuje MCP alate unutar `type: "namespace"` objekata (`mcp__factory`), očekuje `namespace` polje u `function_call` SSE događajima i vraća MCP izlaze kao niz `input_text` delova; `llm-proxy.mjs` automatski prevodi ovaj format (`___` separator) i opciono izbacuje ugrađeni `multi_agent_v1` namespace (`excludeToolNamespaces`).
 
 ---
 
@@ -158,13 +161,14 @@ Dark-Factory/
 - [x] Kloniranje `band-ai/tlv-buildathon-2026` u `arena/`, podešavanje `.venv` + Chromium + provera `harness check` i `harness run --track toy --stage 1 --mode isolated` (`2/8` na scaffold-u)
 - [x] Izrada i unit testiranje `factory/spike/spike-mcp.mjs` + provera `codex app-server --print-startup-config` sa `wire_api="responses"` i `mcp_servers.factory`
 - [x] Živi end-to-end test u BAND Desktop `v0.5.2` sobi `Dark Factory — Day 1 Spike` (`8edb2e5f-b4dc-4b89-bcf3-667c9c8b71ba`): prikačen `manifest.md`, prelazak na `codex-app-server`, dvosmerna razmena preko `jam_send`, odvojeni `cwd`-ovi (`spike_ping`) i potvrđen `spike_sleep(12)` bez 5s timeouta uz `default_tools_approval_mode="approve"`
-- [ ] Kreiranje `logs/cu-ledger.md` i slanje 5 pitanja na Discord (ako organizatori ne odgovore sami; Small Models prag ostaje praćen u Sekciji 1)
+- [x] Kreiranje `logs/cu-ledger.md` i praćenje Discord kanala (pitanja je već postavila zajednica, čekamo zvanične odgovore bez dupliranja)
 
 #### Dan 2 — Ponedeljak, 7. decembar: `P0` Osnovni Moduli + Prva Colab Tunel Proba (`~2 CU` Nalog #1)
-- [ ] **[P0]** `factory/src/stage-workspace.mjs`: bezbedno kopiranje `stage-(N-1)/` → `stage-N/`, uklanjanje `.git`, zaštita starijih faza, čist commit bez `rebase`/`amend`/`squash`, strogo razdvajanje `result/` i `scratch/` + unit testovi
-- [ ] **[P0]** `factory/src/docker-offline-gate.mjs`: `Dockerfile`/`RUN.md` provera, `docker build`, start na `--internal` mreži (`--cpus 2 --memory 2g -e PORT=8080`), `GET /health` check (≤ 60s), kumulativni testovi `1..N` + cleanup
-- [ ] **[P0]** `factory/src/llm-proxy.mjs` v1 (`127.0.0.1:8080/v1`): `/v1/responses` + `/v1/chat/completions` podrška za `Codex` `wire_api="responses"`, rutiranje po modelu, osnovni retry, beleženje u `logs/llm-usage.jsonl` + generator `usage.json`
-- [ ] **[RT-02]** Kratki 30–45 min test `vLLM` + `cloudflared` tunela na Colab Nalogu #1 sa kešom težina na Google Drive-u i zapisom u `logs/cu-ledger.md`
+- [x] **[P0]** `factory/src/stage-workspace.mjs`: bezbedno kopiranje `stage-(N-1)/` → `stage-N/`, uklanjanje `.git`, zaštita starijih faza (`0o555`/`mode & 0o555` uz očuvanje `+x` bita bez `git diff` šuma), čist commit bez `rebase`/`amend`/`squash`, strogo razdvajanje `result/` i `scratch/` + 4/4 unit testa
+- [x] **[P0]** `factory/src/docker-offline-gate.mjs`: `Dockerfile`/`RUN.md` provera, `docker build`, start na `--internal` mreži (`--cpus 2 --memory 3g -e PORT=8080`), `GET /health` check (≤ 60s), provera odsustva interneta, kumulativni testovi `1..N` + garantovan cleanup + 4/4 integraciona testa (uključujući zvanični `harness run --track toy --stage 1 --mode isolated`)
+- [x] **[P0]** `factory/src/llm-proxy.mjs` v1 (`127.0.0.1:8080/v1`): `/v1/responses` + `/v1/chat/completions` podrška za `Codex` `wire_api="responses"` uključujući `type: "namespace"` MCP prevod i `multi_agent_v1` filtriranje, hot-reload `upstreams.json`, failover + retry, beleženje u `logs/llm-usage.jsonl` + generator `usage.json` + 3/3 testa (uključujući živi `Codex CLI 0.174.0` + `spike-mcp.mjs` E2E krug)
+- [x] Pripremljen gotov notebook `colab/dark_factory_vllm.ipynb` (Google Drive keš, `vLLM` tool-calling, `cloudflared`, `runtime.unassign()` osigurač) i `factory/upstreams.example.json`
+- [ ] **[RT-02 — klik korisnika kad odgovara]** Pokrenuti `colab/dark_factory_vllm.ipynb` na Colab Nalogu #1 (`~2 CU`, 30–45 min) i propustiti živ poziv kroz `llm-proxy.mjs` uz upis u `logs/cu-ledger.md`
 
 #### Dan 3 — Utorak, 8. decembar: `P0` `dark-factory-mcp` + Rani Vertikalni Isečak u BAND Sobi (`~3 CU` Nalog #1)
 - [ ] **[P0]** `factory/src/log-distiller.mjs` v1 (poslednjih ≤ 25 linija pada) + `factory/src/dark-factory-mcp.mjs` (`dfmcp_prepare`, `dfmcp_commit`, `dfmcp_register_tests`, `dfmcp_verify` sa `PRECONDITION_FAILED` bez registrovanih auditor testova, `dfmcp_seal` nad tačnim parom `(commit_sha, spec_tests_sha256)`) + unit/integracioni testovi

@@ -1,0 +1,384 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  translateResponsesRequestToChat,
+  translateChatCompletionToResponsesObject,
+  formatResponsesSseStream,
+  createLlmProxyServer,
+  buildUsageJsonFromLogs,
+} from '../src/llm-proxy.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SPIKE_MCP_PATH = path.resolve(__dirname, '../spike/spike-mcp.mjs');
+const HARNESS_ROOT = '/home/gru/Projects/Dark-Factory/arena/tlv-buildathon-2026';
+const HARNESS_PYTHON = path.join(HARNESS_ROOT, '.venv', 'bin', 'python');
+
+function startMockServer(handler) {
+  const server = http.createServer(handler);
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve({
+        server,
+        url: `http://127.0.0.1:${server.address().port}/v1`,
+        close: () => new Promise((r) => {
+          server.close(() => r());
+          if (typeof server.closeAllConnections === 'function') {
+            server.closeAllConnections();
+          }
+        }),
+      });
+    });
+  });
+}
+
+function readReqJson(req) {
+  return new Promise((resolve) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => resolve(JSON.parse(body || '{}')));
+  });
+}
+
+test('translateResponsesRequestToChat converts developer->system, flattens namespaces, groups tool calls, and restores namespaces', () => {
+  const chatReq = translateResponsesRequestToChat(
+    {
+      model: 'qwen2.5-coder-14b',
+      instructions: 'Be concise.',
+      input: [
+        { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'System policy' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Inspect files' }] },
+        { type: 'reasoning', id: 'rs_1', summary: [] },
+        { type: 'function_call', call_id: 'c1', name: 'read_a', arguments: '{"p":"a"}' },
+        { type: 'function_call', call_id: 'c2', namespace: 'mcp__factory', name: 'spike_ping', arguments: '{"message":"hi"}' },
+        { type: 'function_call_output', call_id: 'c1', output: 'A' },
+        { type: 'function_call_output', call_id: 'c2', output: [{ type: 'input_text', text: '{"ok":true}' }] },
+      ],
+      tools: [
+        { type: 'local_shell' },
+        { type: 'function', name: 'read_a', description: 'Read A', strict: true, parameters: { type: 'object' } },
+        {
+          type: 'namespace',
+          name: 'multi_agent_v1',
+          tools: [{ type: 'function', name: 'spawn_agent', parameters: { type: 'object' } }],
+        },
+        {
+          type: 'namespace',
+          name: 'mcp__factory',
+          tools: [{ type: 'function', name: 'spike_ping', description: 'Ping', strict: false, parameters: { type: 'object' } }],
+        },
+      ],
+      max_output_tokens: 512,
+    },
+    'Qwen/Qwen2.5-Coder-14B-Instruct-AWQ',
+    { excludeToolNamespaces: ['multi_agent_v1'] },
+  );
+
+  assert.equal(chatReq.model, 'Qwen/Qwen2.5-Coder-14B-Instruct-AWQ');
+  assert.equal(chatReq.max_tokens, 512);
+  assert.equal(chatReq.messages[0].role, 'system');
+  assert.equal(chatReq.messages[0].content, 'Be concise.');
+  assert.equal(chatReq.messages[1].role, 'system');
+  assert.equal(chatReq.messages[1].content, 'System policy');
+  assert.equal(chatReq.messages[2].role, 'user');
+  // Parallel function_call items grouped into one assistant message with flattened namespace.
+  assert.equal(chatReq.messages[3].role, 'assistant');
+  assert.equal(chatReq.messages[3].tool_calls.length, 2);
+  assert.equal(chatReq.messages[3].tool_calls[1].function.name, 'mcp__factory___spike_ping');
+  assert.equal(chatReq.messages[4].role, 'tool');
+  assert.equal(chatReq.messages[5].role, 'tool');
+  assert.equal(chatReq.messages[5].content, '{"ok":true}');
+  // Non-function tool, excluded namespace & `strict` removed; mcp__factory flattened.
+  assert.deepEqual(chatReq.tools.map((t) => t.function.name), ['read_a', 'mcp__factory___spike_ping']);
+  assert.equal('strict' in chatReq.tools[0], false);
+
+  const respObj = translateChatCompletionToResponsesObject(
+    {
+      id: 'chatcmpl-1',
+      model: 'Qwen/Qwen2.5-Coder-14B-Instruct-AWQ',
+      choices: [{
+        message: {
+          role: 'assistant',
+          content: 'Done',
+          tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'mcp__factory___spike_ping', arguments: '{"message":"ok"}' } }],
+        },
+      }],
+      usage: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 20 }, completion_tokens: 15, total_tokens: 115 },
+    },
+    'qwen2.5-coder-14b',
+  );
+  assert.equal(respObj.model, 'qwen2.5-coder-14b');
+  assert.equal(respObj.usage.input_tokens_details.cached_tokens, 20);
+  assert.equal(respObj.output[1].namespace, 'mcp__factory');
+  assert.equal(respObj.output[1].name, 'spike_ping');
+  const sse = formatResponsesSseStream(respObj);
+  assert.match(sse, /event: response\.created/);
+  assert.match(sse, /"namespace":"mcp__factory"/);
+  assert.match(sse, /event: response\.completed/);
+});
+
+test('proxy retries 503, fails over to fallback, supports hot-reloaded upstreams.json, and passes harness usage.review', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-proxy-failover-'));
+  const usageLogPath = path.join(tmpDir, 'llm-usage.jsonl');
+  const configPath = path.join(tmpDir, 'upstreams.json');
+  const usageJsonPath = path.join(tmpDir, 'usage.json');
+
+  let primaryHits = 0;
+  let hotPrimaryHits = 0;
+
+  const deadPrimary = await startMockServer((_req, res) => {
+    primaryHits += 1;
+    res.writeHead(503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'temporary overload' }));
+  });
+
+  const fallbackSrv = await startMockServer(async (req, res) => {
+    const reqJson = await readReqJson(req);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'fb-1',
+      model: reqJson.model,
+      choices: [{ message: { role: 'assistant', content: 'FROM_FALLBACK' } }],
+      usage: { prompt_tokens: 50, prompt_tokens_details: { cached_tokens: 10 }, completion_tokens: 8, total_tokens: 58 },
+    }));
+  });
+
+  const hotPrimary = await startMockServer(async (req, res) => {
+    hotPrimaryHits += 1;
+    const reqJson = await readReqJson(req);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'hot-1',
+      model: reqJson.model,
+      choices: [{ message: { role: 'assistant', content: 'FROM_HOT_PRIMARY' } }],
+      usage: { prompt_tokens: 30, completion_tokens: 5, total_tokens: 35 },
+    }));
+  });
+
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      models: {
+        'qwen2.5-coder-14b': {
+          primary: { baseUrl: deadPrimary.url, model: 'Qwen/Primary-14B', wire: 'chat', maxRetries: 1, retryBaseMs: 10 },
+          fallback: { baseUrl: fallbackSrv.url, model: 'qwen/fallback-14b', wire: 'chat', maxRetries: 0 },
+        },
+      },
+    }),
+  );
+
+  const proxy = createLlmProxyServer({ configPath, usageLogPath, port: 0 });
+  const proxyPort = await proxy.start();
+
+  try {
+    const r1 = await fetch(`http://127.0.0.1:${proxyPort}/v1/responses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'qwen2.5-coder-14b', stream: false, input: 'hi' }),
+    });
+    assert.equal(r1.status, 200);
+    const body1 = await r1.json();
+    assert.equal(body1.model, 'qwen2.5-coder-14b');
+    assert.equal(body1.output[0].content[0].text, 'FROM_FALLBACK');
+    assert.equal(primaryHits, 2);
+
+    // Hot-reload config without restarting proxy.
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        models: {
+          'qwen2.5-coder-14b': {
+            primary: { baseUrl: hotPrimary.url, model: 'Qwen/Primary-14B', wire: 'chat', maxRetries: 0 },
+          },
+        },
+      }),
+    );
+
+    const r2 = await fetch(`http://127.0.0.1:${proxyPort}/v1/responses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'qwen2.5-coder-14b', stream: false, input: 'hi again' }),
+    });
+    assert.equal(r2.status, 200);
+    const body2 = await r2.json();
+    assert.equal(body2.output[0].content[0].text, 'FROM_HOT_PRIMARY');
+    assert.equal(hotPrimaryHits, 1);
+
+    const lines = fs.readFileSync(usageLogPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0].fallbackUsed, true);
+    assert.equal(lines[0].routeRole, 'fallback');
+    assert.equal(lines[1].routeRole, 'primary');
+
+    buildUsageJsonFromLogs({ usageLogPath, workspacePath: tmpDir, outPath: usageJsonPath });
+    const pyCheck = execFileSync(
+      HARNESS_PYTHON,
+      [
+        '-c',
+        [
+          'import json, sys, pathlib',
+          `sys.path.insert(0, ${JSON.stringify(HARNESS_ROOT)})`,
+          'from harness import usage',
+          `doc = json.loads(pathlib.Path(${JSON.stringify(usageJsonPath)}).read_text())`,
+          "rev = usage.review(doc, ['qwen2.5-coder-14b'], ())",
+          'print(json.dumps(rev))',
+        ].join('; '),
+      ],
+      { encoding: 'utf8' },
+    );
+    const review = JSON.parse(pyCheck.trim());
+    assert.equal(review.model_flags, '');
+    assert.equal(review.models_used, 'qwen2.5-coder-14b');
+  } finally {
+    await proxy.stop();
+    await Promise.all([deadPrimary.close(), fallbackSrv.close(), hotPrimary.close()]);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('live Codex CLI 0.174.0 completes MCP spike_ping tool roundtrip through llm-proxy.mjs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-proxy-codex-e2e-'));
+  const codexHome = path.join(tmpDir, 'codex-home');
+  const workDir = path.join(tmpDir, 'work');
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  const usageLogPath = path.join(tmpDir, 'llm-usage.jsonl');
+
+  let turn = 0;
+  let verifiedToolOutput = null;
+
+  const mockVllm = await startMockServer(async (req, res) => {
+    const reqJson = await readReqJson(req);
+    turn += 1;
+
+    if (turn === 1) {
+      const spikeTool = (reqJson.tools || []).find((t) => t.function?.name === 'mcp__factory___spike_ping');
+      assert.ok(spikeTool, `Expected mcp__factory___spike_ping tool in Codex request, got ${(reqJson.tools || []).map((t) => t.function?.name).join(',')}`);
+      assert.equal(
+        (reqJson.tools || []).some((t) => t.function?.name?.startsWith('multi_agent_v1')),
+        false,
+        'Expected multi_agent_v1 namespace excluded',
+      );
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'chatcmpl-turn1',
+        model: reqJson.model,
+        choices: [{
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{
+              id: 'call_e2e_1',
+              type: 'function',
+              function: {
+                name: spikeTool.function.name,
+                arguments: JSON.stringify({ message: 'day2-e2e' }),
+              },
+            }],
+          },
+        }],
+        usage: { prompt_tokens: 120, completion_tokens: 18, total_tokens: 138 },
+      }));
+      return;
+    }
+
+    const toolMsg = (reqJson.messages || []).find((m) => m.role === 'tool' && m.tool_call_id === 'call_e2e_1');
+    verifiedToolOutput = toolMsg ? toolMsg.content : null;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'chatcmpl-turn2',
+      model: reqJson.model,
+      choices: [{
+        message: { role: 'assistant', content: 'DAY2_PROXY_E2E_OK' },
+      }],
+      usage: { prompt_tokens: 150, completion_tokens: 8, total_tokens: 158 },
+    }));
+  });
+
+  const proxy = createLlmProxyServer({
+    config: {
+      models: {
+        'qwen2.5-coder-14b': {
+          primary: {
+            baseUrl: mockVllm.url,
+            model: 'Qwen/Qwen2.5-Coder-14B-Instruct-AWQ',
+            wire: 'chat',
+            excludeToolNamespaces: ['multi_agent_v1'],
+          },
+        },
+      },
+    },
+    usageLogPath,
+    port: 0,
+  });
+  const proxyPort = await proxy.start();
+
+  fs.writeFileSync(
+    path.join(codexHome, 'config.toml'),
+    [
+      'model_provider = "dfproxy"',
+      'model = "qwen2.5-coder-14b"',
+      'approval_policy = "never"',
+      '',
+      `[projects.${JSON.stringify(workDir)}]`,
+      'trust_level = "trusted"',
+      '',
+      '[model_providers.dfproxy]',
+      'name = "DFProxy"',
+      `base_url = "http://127.0.0.1:${proxyPort}/v1"`,
+      'wire_api = "responses"',
+      '',
+      '[mcp_servers.factory]',
+      'command = "node"',
+      `args = [${JSON.stringify(SPIKE_MCP_PATH)}]`,
+      'tool_timeout_sec = 60',
+      'default_tools_approval_mode = "approve"',
+      '',
+    ].join('\n'),
+  );
+
+  try {
+    const codexResult = await new Promise((resolve, reject) => {
+      const child = spawn(
+        'codex',
+        [
+          'exec',
+          '--skip-git-repo-check',
+          '-C', workDir,
+          'Call spike_ping with day2-e2e and report result.',
+        ],
+        {
+          env: { ...process.env, CODEX_HOME: codexHome },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error(`codex exec timed out\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`));
+      }, 15_000);
+      child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+      child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({ code, stdout, stderr });
+      });
+    });
+
+    assert.equal(codexResult.code, 0, `Codex failed: ${codexResult.stderr}`);
+    assert.match(codexResult.stdout, /DAY2_PROXY_E2E_OK/);
+    assert.ok(verifiedToolOutput && verifiedToolOutput.includes('"echo":"day2-e2e"'), `Unexpected tool output: ${verifiedToolOutput}`);
+    assert.ok(fs.existsSync(usageLogPath));
+  } finally {
+    await proxy.stop();
+    await mockVllm.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

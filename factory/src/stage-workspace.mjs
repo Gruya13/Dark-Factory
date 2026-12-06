@@ -1,0 +1,540 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const FORBIDDEN_INTERNAL_NAMES = new Set([
+  'MEMORY.md',
+  'manifest.md',
+  'llm-usage.jsonl',
+  'upstreams.json',
+  'metrics.json',
+  'checks',
+]);
+
+const SKIP_SCAN_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '__pycache__',
+  '.venv',
+  'venv',
+  'target',
+  'dist',
+]);
+
+const TEXT_SUFFIXES = new Set([
+  '.md', '.py', '.txt', '.json', '.jsonl', '.yml', '.yaml', '.toml',
+  '.env', '.cfg', '.ini', '.js', '.ts', '.sh', '.go', '.rb', '.rs', '.java',
+]);
+
+const TEXT_NAMES = new Set(['Dockerfile', '.env', '.envrc', 'Makefile']);
+const CONFIG_SUFFIXES = new Set(['.env', '.yml', '.yaml', '.toml', '.cfg', '.ini']);
+
+// Mirrors arena/tlv-buildathon-2026/harness/check.py SECRETS patterns.
+const SECRETS = [
+  ['bearer-token', /\bbearer\s+(?=[A-Za-z0-9._\-]*\d)[A-Za-z0-9._\-]{20,}/i, false],
+  ['api-key', /\bsk-[A-Za-z0-9._\-]{16,}/, false],
+  ['aws-access-key', /\bAKIA[0-9A-Z]{16}\b/, false],
+  ['github-token', /\bgh[pousr]_[A-Za-z0-9]{20,}\b/, false],
+  ['env-assignment', /\b[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)\s*=\s*\S+/i, true],
+  ['url-credentials', /(?<=:\/\/)[^/\s:@"'\\]+:(?!\[redacted\]@)[^/\s@"'\\]+(?=@)/, false],
+];
+
+function git(repoDir, args, { allowFail = false } = {}) {
+  try {
+    return execFileSync('git', ['-C', repoDir, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trimEnd();
+  } catch (err) {
+    if (allowFail) {
+      return null;
+    }
+    const stderr = err.stderr ? String(err.stderr).trim() : err.message;
+    const error = new Error(`git ${args.join(' ')} failed in ${repoDir}: ${stderr}`);
+    error.stderr = stderr;
+    throw error;
+  }
+}
+
+function validateStageNumber(stage) {
+  if (!Number.isInteger(stage) || stage < 1 || stage > 4) {
+    throw new Error(`Invalid stage ${String(stage)}: expected integer 1..4`);
+  }
+}
+
+function chmodRecursiveReadOnlyPreserveExec(targetPath) {
+  if (!fs.existsSync(targetPath)) return;
+  const stat = fs.lstatSync(targetPath);
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    // Recurse children before locking the directory itself.
+    for (const entry of fs.readdirSync(targetPath)) {
+      chmodRecursiveReadOnlyPreserveExec(path.join(targetPath, entry));
+    }
+    fs.chmodSync(targetPath, 0o555);
+  } else if (stat.isFile()) {
+    fs.chmodSync(targetPath, stat.mode & 0o555);
+  }
+}
+
+function chmodRecursiveWritablePreserveExec(targetPath) {
+  if (!fs.existsSync(targetPath)) return;
+  const stat = fs.lstatSync(targetPath);
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    fs.chmodSync(targetPath, 0o755);
+    for (const entry of fs.readdirSync(targetPath)) {
+      chmodRecursiveWritablePreserveExec(path.join(targetPath, entry));
+    }
+  } else if (stat.isFile()) {
+    const isExec = (stat.mode & 0o111) !== 0;
+    fs.chmodSync(targetPath, isExec ? 0o755 : 0o644);
+  }
+}
+
+function copyDirectoryWithLstatCheck(srcDir, destDir) {
+  const srcStat = fs.lstatSync(srcDir);
+  if (srcStat.isSymbolicLink()) {
+    throw new Error(`Symlink not permitted in source directory: ${srcDir}`);
+  }
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir)) {
+    if (entry === '.git') continue;
+    const srcPath = path.join(srcDir, entry);
+    const destPath = path.join(destDir, entry);
+    const stat = fs.lstatSync(srcPath);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Symlink not permitted in submission stage folder: ${srcPath}`);
+    }
+    if (stat.isDirectory()) {
+      copyDirectoryWithLstatCheck(srcPath, destPath);
+    } else if (stat.isFile()) {
+      fs.copyFileSync(srcPath, destPath);
+      fs.chmodSync(destPath, (stat.mode & 0o111) !== 0 ? 0o755 : 0o644);
+    }
+  }
+}
+
+/**
+ * Strip nested `.git` entries and reject any symlink inside a stage directory.
+ */
+export function sanitizeStageFolder(stageDir) {
+  if (!fs.existsSync(stageDir)) {
+    throw new Error(`Stage directory does not exist: ${stageDir}`);
+  }
+  const stack = [stageDir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    const curStat = fs.lstatSync(current);
+    if (curStat.isSymbolicLink()) {
+      throw new Error(`Symlink not permitted in submission stage folder: ${path.relative(stageDir, current)}`);
+    }
+    if (!curStat.isDirectory()) continue;
+
+    for (const entry of fs.readdirSync(current)) {
+      const fullPath = path.join(current, entry);
+      const stat = fs.lstatSync(fullPath);
+      if (entry === '.git') {
+        if (stat.isDirectory()) {
+          chmodRecursiveWritablePreserveExec(fullPath);
+        }
+        fs.rmSync(fullPath, { recursive: true, force: true });
+        continue;
+      }
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Symlink not permitted in submission stage folder: ${path.relative(stageDir, fullPath)}`);
+      }
+      if (stat.isDirectory()) {
+        stack.push(fullPath);
+      }
+    }
+  }
+}
+
+/**
+ * Create isolated `result/` submission git repo and `scratch/` internal factory workspace.
+ */
+export function initRunDirectories({ runRoot }) {
+  const absRoot = path.resolve(runRoot);
+  const resultDir = path.join(absRoot, 'result');
+  const scratchDir = path.join(absRoot, 'scratch');
+  const checksDir = path.join(scratchDir, 'checks');
+  const logsDir = path.join(scratchDir, 'logs');
+  const worktreesDir = path.join(scratchDir, 'worktrees');
+  const auditorRootDir = path.join(scratchDir, 'auditor');
+
+  for (const dir of [resultDir, scratchDir, checksDir, logsDir, worktreesDir, auditorRootDir]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  if (!fs.existsSync(path.join(resultDir, '.git'))) {
+    git(resultDir, ['init', '-b', 'main']);
+    git(resultDir, ['config', 'user.name', 'dark-factory']);
+    git(resultDir, ['config', 'user.email', 'factory@dark-factory.local']);
+    git(resultDir, ['config', 'commit.gpgsign', 'false']);
+  }
+
+  return {
+    runRoot: absRoot,
+    resultDir,
+    scratchDir,
+    checksDir,
+    logsDir,
+    worktreesDir,
+    auditorRootDir,
+  };
+}
+
+function ensureInitialCommitOnMain(resultDir) {
+  const head = git(resultDir, ['rev-parse', '--verify', 'HEAD'], { allowFail: true });
+  if (head) {
+    const branch = git(resultDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    if (branch !== 'main') {
+      git(resultDir, ['checkout', 'main']);
+    }
+    return head;
+  }
+
+  const untrackedOrStaged = fs.readdirSync(resultDir).filter((name) => name !== '.git');
+  if (untrackedOrStaged.length > 0) {
+    git(resultDir, ['add', '--all']);
+    git(resultDir, ['commit', '-m', 'Initialize submission repository']);
+  } else {
+    git(resultDir, ['commit', '--allow-empty', '-m', 'Initialize submission repository']);
+  }
+  return git(resultDir, ['rev-parse', 'HEAD']);
+}
+
+/**
+ * Prepare an isolated Builder git worktree and a physically blind Spec-Auditor directory for Stage N.
+ */
+export function prepareStageWorkspace({ resultDir, scratchDir, stage, scaffoldDir }) {
+  validateStageNumber(stage);
+  const absResult = path.resolve(resultDir);
+  const absScratch = path.resolve(scratchDir);
+  const baseCommitSha = ensureInitialCommitOnMain(absResult);
+
+  if (stage >= 2) {
+    const prevStageDir = path.join(absResult, `stage-${stage - 1}`);
+    if (!fs.existsSync(prevStageDir)) {
+      throw new Error(`PRECONDITION_FAILED: previous stage folder stage-${stage - 1} does not exist on main`);
+    }
+  }
+
+  const worktreesDir = path.join(absScratch, 'worktrees');
+  fs.mkdirSync(worktreesDir, { recursive: true });
+  const builderWorktreeDir = path.join(worktreesDir, `stage-${stage}-builder`);
+  const branchName = `builder/stage-${stage}`;
+
+  if (fs.existsSync(builderWorktreeDir)) {
+    chmodRecursiveWritablePreserveExec(builderWorktreeDir);
+    git(absResult, ['worktree', 'remove', '--force', builderWorktreeDir], { allowFail: true });
+    if (fs.existsSync(builderWorktreeDir)) {
+      fs.rmSync(builderWorktreeDir, { recursive: true, force: true });
+    }
+  }
+  git(absResult, ['worktree', 'prune'], { allowFail: true });
+  git(absResult, ['branch', '-D', branchName], { allowFail: true });
+
+  git(absResult, ['worktree', 'add', '-b', branchName, builderWorktreeDir, 'main']);
+
+  const stageDir = path.join(builderWorktreeDir, `stage-${stage}`);
+  if (stage === 1) {
+    if (!fs.existsSync(stageDir) && scaffoldDir) {
+      copyDirectoryWithLstatCheck(path.resolve(scaffoldDir), stageDir);
+    } else if (!fs.existsSync(stageDir)) {
+      fs.mkdirSync(stageDir, { recursive: true });
+    }
+  } else {
+    const prevInWorktree = path.join(builderWorktreeDir, `stage-${stage - 1}`);
+    if (!fs.existsSync(stageDir)) {
+      copyDirectoryWithLstatCheck(prevInWorktree, stageDir);
+    }
+  }
+
+  sanitizeStageFolder(stageDir);
+
+  // Lock older stage folders read-only while preserving file execute bits so git sees 0 mode diffs.
+  for (let prev = 1; prev < stage; prev += 1) {
+    const olderDir = path.join(builderWorktreeDir, `stage-${prev}`);
+    if (fs.existsSync(olderDir)) {
+      chmodRecursiveReadOnlyPreserveExec(olderDir);
+    }
+  }
+
+  // Physically blind Spec-Auditor workspace containing only checks/ (zero Builder code).
+  const auditorDir = path.join(absScratch, 'auditor', `stage-${stage}`);
+  const auditorChecksDir = path.join(auditorDir, 'checks');
+  fs.mkdirSync(auditorChecksDir, { recursive: true });
+
+  const metaPath = path.join(absScratch, `stage-${stage}-workspace.json`);
+  fs.writeFileSync(
+    metaPath,
+    JSON.stringify({ stage, baseCommitSha, builderWorktreeDir, auditorDir, branch: branchName }, null, 2) + '\n',
+    'utf8',
+  );
+
+  return { stage, baseCommitSha, builderWorktreeDir, stageDir, auditorDir };
+}
+
+function walkFilesAndLinks(dir, callback, relPrefix = '') {
+  for (const entry of fs.readdirSync(dir)) {
+    const fullPath = path.join(dir, entry);
+    const relPath = relPrefix ? `${relPrefix}/${entry}` : entry;
+    const stat = fs.lstatSync(fullPath);
+    callback(fullPath, relPath, stat, entry);
+    if (stat.isDirectory() && !stat.isSymbolicLink() && entry !== '.git') {
+      walkFilesAndLinks(fullPath, callback, relPath);
+    }
+  }
+}
+
+function parseNullDelimitedGitPaths(raw) {
+  if (!raw) return [];
+  return raw.split('\0').filter(Boolean);
+}
+
+function parsePorcelainStatusZ(raw) {
+  if (!raw) return [];
+  const tokens = raw.split('\0').filter((t) => t.length > 0);
+  const paths = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.length < 4) continue;
+    const xy = token.slice(0, 2);
+    const firstPath = token.slice(3);
+    paths.push(firstPath);
+    if (xy.includes('R') || xy.includes('C')) {
+      i += 1;
+      if (i < tokens.length) paths.push(tokens[i]);
+    }
+  }
+  return paths;
+}
+
+/**
+ * Validate submission hygiene, path isolation, absence of nested .git/symlinks, and secret scan.
+ */
+export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha }) {
+  validateStageNumber(stage);
+  const absWorktree = path.resolve(worktreeDir);
+  const problems = [];
+  const stagePrefix = `stage-${stage}`;
+  const stageDir = path.join(absWorktree, stagePrefix);
+
+  if (!fs.existsSync(stageDir) || !fs.statSync(stageDir).isDirectory()) {
+    problems.push(`${stagePrefix}/ directory is missing`);
+  } else {
+    for (const required of ['Dockerfile', 'RUN.md']) {
+      const target = path.join(stageDir, required);
+      if (!fs.existsSync(target) || fs.lstatSync(target).isSymbolicLink() || !fs.statSync(target).isFile()) {
+        problems.push(`${stagePrefix}/${required} is missing or not a regular file`);
+      }
+    }
+  }
+
+  // Check nested .git, symlinks inside stage-*, and forbidden internal factory artifacts.
+  walkFilesAndLinks(absWorktree, (fullPath, relPath, stat, baseName) => {
+    const parts = relPath.split('/');
+    if (parts[0] === '.git') return;
+
+    if (FORBIDDEN_INTERNAL_NAMES.has(baseName)) {
+      problems.push(`Forbidden internal factory artifact present in submission tree: ${relPath}`);
+    }
+
+    if (/^stage-[1-4]$/.test(parts[0]) && parts.length > 1) {
+      if (baseName === '.git') {
+        problems.push(`Nested .git entry is forbidden inside ${parts[0]}/: ${relPath}`);
+      }
+      if (parts[0] === stagePrefix && stat.isSymbolicLink()) {
+        problems.push(`Symlink is forbidden inside ${stagePrefix}/: ${relPath}`);
+      }
+    }
+  });
+
+  // Verify no edits/untracked files outside stage-<N>/ compared to baseCommitSha.
+  if (fs.existsSync(path.join(absWorktree, '.git'))) {
+    const statusRaw = execFileSync('git', ['-C', absWorktree, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], {
+      encoding: 'utf8',
+    });
+    for (const relPath of parsePorcelainStatusZ(statusRaw)) {
+      if (relPath !== stagePrefix && !relPath.startsWith(`${stagePrefix}/`)) {
+        problems.push(`Uncommitted modification outside ${stagePrefix}/: ${relPath}`);
+      }
+    }
+
+    if (baseCommitSha) {
+      const diffRaw = execFileSync('git', ['-C', absWorktree, 'diff', '--name-only', '-z', baseCommitSha], {
+        encoding: 'utf8',
+      });
+      for (const relPath of parseNullDelimitedGitPaths(diffRaw)) {
+        if (relPath !== stagePrefix && !relPath.startsWith(`${stagePrefix}/`)) {
+          problems.push(`Committed modification outside ${stagePrefix}/ since base commit: ${relPath}`);
+        }
+      }
+    }
+  }
+
+  // Secret scan on text/config files inside stage-<N>/ mirroring harness/check.py.
+  if (fs.existsSync(stageDir) && fs.statSync(stageDir).isDirectory()) {
+    walkFilesAndLinks(stageDir, (fullPath, relPath, stat, baseName) => {
+      if (!stat.isFile() || stat.isSymbolicLink()) return;
+      const parts = relPath.split('/');
+      if (parts.some((p) => SKIP_SCAN_DIRS.has(p))) return;
+      const ext = path.extname(baseName).toLowerCase();
+      if (!TEXT_SUFFIXES.has(ext) && !TEXT_NAMES.has(baseName)) return;
+      const isConfig = CONFIG_SUFFIXES.has(ext) || TEXT_NAMES.has(baseName);
+
+      let text;
+      try {
+        text = fs.readFileSync(fullPath, 'utf8');
+      } catch {
+        return;
+      }
+      for (const [kind, regex, configOnly] of SECRETS) {
+        if (configOnly && !isConfig) continue;
+        if (regex.test(text)) {
+          problems.push(`${stagePrefix}/${relPath} matches secret pattern (${kind})`);
+          break;
+        }
+      }
+    });
+  }
+
+  return { ok: problems.length === 0, problems };
+}
+
+/**
+ * Commit a clean Stage N candidate exclusively inside stage-<N>/ (no amend/rebase/squash).
+ */
+export function commitStageCandidate({
+  resultDir,
+  scratchDir,
+  stage,
+  message,
+  authorName = 'dark-factory-builder',
+  authorEmail = 'builder@dark-factory.local',
+}) {
+  validateStageNumber(stage);
+  if (!message || !String(message).trim()) {
+    throw new Error('Commit message must be non-empty');
+  }
+
+  const absScratch = path.resolve(scratchDir);
+  const metaPath = path.join(absScratch, `stage-${stage}-workspace.json`);
+  if (!fs.existsSync(metaPath)) {
+    throw new Error(`Stage workspace metadata missing for stage-${stage}: ${metaPath}`);
+  }
+  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+  const { baseCommitSha, builderWorktreeDir, branch } = meta;
+  const stagePrefix = `stage-${stage}`;
+
+  const statusRaw = execFileSync(
+    'git',
+    ['-C', builderWorktreeDir, 'status', '--porcelain=v1', '-z', '--untracked-files=all'],
+    { encoding: 'utf8' },
+  );
+  const outOfStage = parsePorcelainStatusZ(statusRaw).filter(
+    (p) => p !== stagePrefix && !p.startsWith(`${stagePrefix}/`),
+  );
+  if (outOfStage.length > 0) {
+    throw new Error(`FORBIDDEN_PATH_MODIFICATION: paths outside ${stagePrefix}/ changed: ${outOfStage.join(', ')}`);
+  }
+
+  const hygiene = validateSubmissionHygiene({ worktreeDir: builderWorktreeDir, stage, baseCommitSha });
+  if (!hygiene.ok) {
+    throw new Error(`SUBMISSION_HYGIENE_FAILED: ${hygiene.problems.join(' | ')}`);
+  }
+
+  git(builderWorktreeDir, ['add', '--all', '--', stagePrefix]);
+
+  const stagedRaw = execFileSync(
+    'git',
+    ['-C', builderWorktreeDir, 'diff', '--cached', '--name-only', '-z'],
+    { encoding: 'utf8' },
+  );
+  const changedFiles = parseNullDelimitedGitPaths(stagedRaw);
+  const stageExistsInHead = git(builderWorktreeDir, ['cat-file', '-e', `HEAD:${stagePrefix}`], { allowFail: true }) !== null;
+  if (changedFiles.length === 0 && stageExistsInHead) {
+    throw new Error(`NO_CHANGES: no changes to commit in ${stagePrefix}/`);
+  }
+
+  git(builderWorktreeDir, [
+    '-c', `user.name=${authorName}`,
+    '-c', `user.email=${authorEmail}`,
+    '-c', 'commit.gpgsign=false',
+    'commit',
+    '-m', message,
+  ]);
+
+  const commitSha = git(builderWorktreeDir, ['rev-parse', 'HEAD']);
+  const treeLines = git(builderWorktreeDir, ['ls-tree', '-r', 'HEAD', '--', stagePrefix]);
+  for (const line of treeLines.split('\n').filter(Boolean)) {
+    if (line.startsWith('160000 ')) {
+      throw new Error(`GITLINK_DETECTED: submodule gitlink committed in ${stagePrefix}: ${line}`);
+    }
+  }
+
+  return { commitSha, branch, changedFiles };
+}
+
+/**
+ * Seal a verified candidate commit onto main via merge --no-ff and tag stage-N-green.
+ */
+export function sealStageToMain({ resultDir, scratchDir, stage, commitSha }) {
+  validateStageNumber(stage);
+  const absResult = path.resolve(resultDir);
+  const absScratch = path.resolve(scratchDir);
+  const metaPath = path.join(absScratch, `stage-${stage}-workspace.json`);
+  const meta = fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, 'utf8')) : {};
+  const builderWorktreeDir = meta.builderWorktreeDir || path.join(absScratch, 'worktrees', `stage-${stage}-builder`);
+  const baseCommitSha = meta.baseCommitSha || ensureInitialCommitOnMain(absResult);
+
+  const verifiedSha = git(absResult, ['rev-parse', '--verify', `${commitSha}^{commit}`]);
+
+  // Verify the exact candidate snapshot in a temporary detached worktree before merging.
+  const verifyWorktree = fs.mkdtempSync(path.join(os.tmpdir(), `df-seal-verify-s${stage}-`));
+  try {
+    git(absResult, ['worktree', 'add', '--detach', verifyWorktree, verifiedSha]);
+    const hygiene = validateSubmissionHygiene({ worktreeDir: verifyWorktree, stage, baseCommitSha });
+    if (!hygiene.ok) {
+      throw new Error(`SEAL_HYGIENE_FAILED: ${hygiene.problems.join(' | ')}`);
+    }
+  } finally {
+    chmodRecursiveWritablePreserveExec(verifyWorktree);
+    git(absResult, ['worktree', 'remove', '--force', verifyWorktree], { allowFail: true });
+    fs.rmSync(verifyWorktree, { recursive: true, force: true });
+  }
+
+  // Restore write permissions before removing builder worktree so read-only older stages never block cleanup.
+  if (fs.existsSync(builderWorktreeDir)) {
+    chmodRecursiveWritablePreserveExec(builderWorktreeDir);
+    git(absResult, ['worktree', 'remove', '--force', builderWorktreeDir], { allowFail: true });
+    if (fs.existsSync(builderWorktreeDir)) {
+      fs.rmSync(builderWorktreeDir, { recursive: true, force: true });
+    }
+  }
+  git(absResult, ['worktree', 'prune'], { allowFail: true });
+
+  const currentBranch = git(absResult, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (currentBranch !== 'main') {
+    git(absResult, ['checkout', 'main']);
+  }
+
+  git(absResult, [
+    '-c', 'user.name=dark-factory-verifier',
+    '-c', 'user.email=verifier@dark-factory.local',
+    '-c', 'commit.gpgsign=false',
+    'merge',
+    '--no-ff',
+    '-m', `Seal stage-${stage} (${verifiedSha.slice(0, 12)})`,
+    verifiedSha,
+  ]);
+
+  const mainCommitSha = git(absResult, ['rev-parse', 'HEAD']);
+  const tag = `stage-${stage}-green`;
+  git(absResult, ['tag', '-f', tag, mainCommitSha]);
+
+  return { mainCommitSha, candidateCommitSha: verifiedSha, tag };
+}

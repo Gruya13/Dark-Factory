@@ -1,0 +1,191 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  checkStageDockerPrerequisites,
+  runIsolatedServiceGate,
+  runOfficialHarnessGate,
+} from '../src/docker-offline-gate.mjs';
+
+function makeMinimalServiceDir(rootDir, serverLogLine = 'SERVER_BOOT_OK') {
+  const stageDir = path.join(rootDir, 'stage-2');
+  fs.mkdirSync(stageDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(stageDir, 'Dockerfile'),
+    [
+      'FROM python:3.12-alpine',
+      'WORKDIR /app',
+      'COPY server.py ./',
+      'ENV PORT=8080',
+      'EXPOSE 8080',
+      'CMD ["python", "-u", "server.py"]',
+      '',
+    ].join('\n'),
+  );
+  fs.writeFileSync(path.join(stageDir, 'RUN.md'), '# Run\n`python -u server.py` on `$PORT`\n');
+  fs.writeFileSync(
+    path.join(stageDir, 'server.py'),
+    [
+      'import json, os',
+      'from http.server import BaseHTTPRequestHandler, HTTPServer',
+      'class H(BaseHTTPRequestHandler):',
+      '    def do_GET(self):',
+      '        if self.path == "/health":',
+      '            body = json.dumps({"status": "ok"}).encode()',
+      '        elif self.path == "/items":',
+      '            body = json.dumps({"items": [1, 2]}).encode()',
+      '        else:',
+      '            self.send_response(404); self.end_headers(); return',
+      '        self.send_response(200)',
+      '        self.send_header("Content-Type", "application/json")',
+      '        self.end_headers()',
+      '        self.wfile.write(body)',
+      'if __name__ == "__main__":',
+      `    print(${JSON.stringify(serverLogLine)}, flush=True)`,
+      '    port = int(os.environ.get("PORT", "8080"))',
+      '    HTTPServer(("0.0.0.0", port), H).serve_forever()',
+      '',
+    ].join('\n'),
+  );
+  return stageDir;
+}
+
+function assertNoLeakedGateDockerResources() {
+  const containers = execFileSync('docker', ['ps', '-a', '--filter', 'name=df-svc-', '--format', '{{.Names}}'], {
+    encoding: 'utf8',
+  }).trim();
+  const networks = execFileSync('docker', ['network', 'ls', '--filter', 'name=df-gate-', '--format', '{{.Name}}'], {
+    encoding: 'utf8',
+  }).trim();
+  assert.equal(containers, '');
+  assert.equal(networks, '');
+}
+
+test('checkStageDockerPrerequisites catches missing Dockerfile, RUN.md, and nested .git', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-gate-prereq-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, '.git'));
+    const res = checkStageDockerPrerequisites(tmpDir);
+    assert.equal(res.ok, false);
+    const joined = res.problems.join('\n');
+    assert.match(joined, /Dockerfile/);
+    assert.match(joined, /RUN\.md/);
+    assert.match(joined, /\.git/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runIsolatedServiceGate enforces --internal offline network, cumulative pytest suites, and cleanup', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-gate-ok-'));
+  try {
+    const stageDir = makeMinimalServiceDir(tmpDir, 'BOOT_MARKER_PASS');
+    const checksRoot = path.join(tmpDir, 'checks');
+    fs.mkdirSync(path.join(checksRoot, 'stage-1'), { recursive: true });
+    fs.mkdirSync(path.join(checksRoot, 'stage-2'), { recursive: true });
+
+    // stage-1 suite uses os.environ["BASE_URL"]
+    fs.writeFileSync(
+      path.join(checksRoot, 'stage-1', 'test_s1.py'),
+      [
+        'import os, httpx',
+        'def test_health():',
+        '    r = httpx.get(f"{os.environ[\'BASE_URL\']}/health", timeout=2.0)',
+        '    assert r.status_code == 200 and r.json() == {"status": "ok"}',
+        '',
+      ].join('\n'),
+    );
+    // stage-2 suite uses injected base_url fixture
+    fs.writeFileSync(
+      path.join(checksRoot, 'stage-2', 'test_s2.py'),
+      [
+        'import httpx',
+        'def test_items(base_url):',
+        '    r = httpx.get(f"{base_url}/items", timeout=2.0)',
+        '    assert r.status_code == 200 and r.json() == {"items": [1, 2]}',
+        '',
+      ].join('\n'),
+    );
+
+    const res = await runIsolatedServiceGate({
+      stageDir,
+      stage: 2,
+      checksRootDir: checksRoot,
+      healthTimeoutSec: 30,
+    });
+
+    assert.equal(res.ok, true, `Expected gate pass, got error=${res.error} logs=${res.containerLogs}`);
+    assert.equal(res.networkIsolated, true);
+    assert.equal(res.suites.length, 2);
+    assert.equal(res.suites[0].passed, true);
+    assert.equal(res.suites[1].passed, true);
+    assert.match(res.containerLogs, /BOOT_MARKER_PASS/);
+    assertNoLeakedGateDockerResources();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runIsolatedServiceGate reports failurePhase=suites with containerLogs and cleans up resources', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-gate-fail-'));
+  try {
+    const stageDir = makeMinimalServiceDir(tmpDir, 'BOOT_MARKER_FAIL_TEST');
+    const checksRoot = path.join(tmpDir, 'checks');
+    fs.mkdirSync(path.join(checksRoot, 'stage-1'), { recursive: true });
+    fs.writeFileSync(
+      path.join(checksRoot, 'stage-1', 'test_fail.py'),
+      [
+        'import httpx',
+        'def test_failing_contract(base_url):',
+        '    r = httpx.get(f"{base_url}/items", timeout=2.0)',
+        '    assert r.json()["items"] == [999]',
+        '',
+      ].join('\n'),
+    );
+
+    const res = await runIsolatedServiceGate({
+      stageDir,
+      stage: 1,
+      checksRootDir: checksRoot,
+      healthTimeoutSec: 30,
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.failurePhase, 'suites');
+    assert.equal(res.suites.length, 1);
+    assert.equal(res.suites[0].passed, false);
+    assert.match(res.containerLogs, /BOOT_MARKER_FAIL_TEST/);
+    assertNoLeakedGateDockerResources();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runOfficialHarnessGate wraps official harness run --track toy --stage 1 --mode isolated', async () => {
+  const outRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'df-official-harness-'));
+  const outDir = path.join(outRoot, 'run-out');
+  try {
+    const res = await runOfficialHarnessGate({
+      harnessRoot: '/home/gru/Projects/Dark-Factory/arena/tlv-buildathon-2026',
+      pythonBin: '/home/gru/Projects/Dark-Factory/arena/tlv-buildathon-2026/.venv/bin/python',
+      track: 'toy',
+      resultDir: '/home/gru/Projects/Dark-Factory/runs/toy-spike/result',
+      stage: 1,
+      outDir,
+      healthTimeoutSec: 60,
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.checks['1'].collected, 8);
+    assert.equal(res.checks['1'].passed, 2);
+    assert.equal(res.checks['1'].failed, 6);
+    assert.ok(fs.existsSync(res.reportPath));
+    assert.ok(typeof res.logsByStage['1'] === 'string' && res.logsByStage['1'].length > 0);
+  } finally {
+    fs.rmSync(outRoot, { recursive: true, force: true });
+  }
+});

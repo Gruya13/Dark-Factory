@@ -1,0 +1,754 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const NAMESPACE_SEP = '___';
+
+function extractContentText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const parts = [];
+  for (const part of content) {
+    if (typeof part === 'string') {
+      parts.push(part);
+    } else if (part && typeof part === 'object') {
+      if (typeof part.text === 'string') {
+        parts.push(part.text);
+      } else if (typeof part.input_text === 'string') {
+        parts.push(part.input_text);
+      } else if (typeof part.output_text === 'string') {
+        parts.push(part.output_text);
+      }
+    }
+  }
+  return parts.join('\n');
+}
+
+/**
+ * Convert an OpenAI Responses API request body (`/v1/responses`, used by Codex CLI)
+ * into a standard OpenAI Chat Completions payload (`/v1/chat/completions`, used by vLLM/open-weight APIs).
+ */
+export function translateResponsesRequestToChat(
+  reqBody,
+  upstreamModelOverride,
+  { excludeToolNamespaces = [] } = {},
+) {
+  const messages = [];
+  const excludedSet = new Set(excludeToolNamespaces);
+
+  if (typeof reqBody?.instructions === 'string' && reqBody.instructions.trim().length > 0) {
+    messages.push({ role: 'system', content: reqBody.instructions });
+  }
+
+  const input = reqBody?.input;
+  if (typeof input === 'string') {
+    messages.push({ role: 'user', content: input });
+  } else if (Array.isArray(input)) {
+    for (const item of input) {
+      if (!item || typeof item !== 'object') continue;
+      const itemType = item.type;
+
+      if (itemType === 'reasoning') {
+        continue;
+      }
+
+      if (itemType === 'function_call') {
+        const flatName = item.namespace
+          ? `${item.namespace}${NAMESPACE_SEP}${item.name || ''}`
+          : (item.name || '');
+        const toolCall = {
+          id: item.call_id || item.id || `call_${crypto.randomUUID().slice(0, 8)}`,
+          type: 'function',
+          function: {
+            name: flatName,
+            arguments: typeof item.arguments === 'string'
+              ? item.arguments
+              : JSON.stringify(item.arguments ?? {}),
+          },
+        };
+        const prev = messages[messages.length - 1];
+        if (prev && prev.role === 'assistant') {
+          if (!Array.isArray(prev.tool_calls)) {
+            prev.tool_calls = [];
+          }
+          if (prev.content === '') {
+            prev.content = null;
+          }
+          prev.tool_calls.push(toolCall);
+        } else {
+          messages.push({ role: 'assistant', content: null, tool_calls: [toolCall] });
+        }
+        continue;
+      }
+
+      if (itemType === 'function_call_output') {
+        const outStr = Array.isArray(item.output)
+          ? extractContentText(item.output)
+          : (typeof item.output === 'string' ? item.output : JSON.stringify(item.output ?? ''));
+        messages.push({
+          role: 'tool',
+          tool_call_id: item.call_id || '',
+          content: outStr,
+        });
+        continue;
+      }
+
+      if (itemType === 'message' || (!itemType && item.role)) {
+        const role = item.role === 'developer' ? 'system' : (item.role || 'user');
+        const text = extractContentText(item.content);
+        messages.push({ role, content: text });
+      }
+    }
+  }
+
+  const chatPayload = {
+    model: upstreamModelOverride || reqBody?.model || 'default',
+    messages,
+    stream: false,
+  };
+
+  if (Array.isArray(reqBody?.tools)) {
+    const fnTools = [];
+    for (const tool of reqBody.tools) {
+      if (!tool || typeof tool !== 'object') continue;
+      if (tool.type === 'function') {
+        const fn = tool.function && typeof tool.function === 'object' ? tool.function : tool;
+        if (!fn?.name) continue;
+        fnTools.push({
+          type: 'function',
+          function: {
+            name: fn.name,
+            ...(fn.description ? { description: fn.description } : {}),
+            parameters: fn.parameters ?? { type: 'object', properties: {} },
+          },
+        });
+      } else if (tool.type === 'namespace' && tool.name && !excludedSet.has(tool.name)) {
+        for (const subTool of tool.tools || []) {
+          if (!subTool || subTool.type !== 'function' || !subTool.name) continue;
+          fnTools.push({
+            type: 'function',
+            function: {
+              name: `${tool.name}${NAMESPACE_SEP}${subTool.name}`,
+              ...(subTool.description ? { description: subTool.description } : {}),
+              parameters: subTool.parameters ?? { type: 'object', properties: {} },
+            },
+          });
+        }
+      }
+    }
+    if (fnTools.length > 0) {
+      chatPayload.tools = fnTools;
+      if (reqBody.tool_choice !== undefined) {
+        chatPayload.tool_choice = reqBody.tool_choice;
+      }
+    }
+  }
+
+  if (typeof reqBody?.temperature === 'number') {
+    chatPayload.temperature = reqBody.temperature;
+  }
+  if (typeof reqBody?.max_output_tokens === 'number') {
+    chatPayload.max_tokens = reqBody.max_output_tokens;
+  } else if (typeof reqBody?.max_tokens === 'number') {
+    chatPayload.max_tokens = reqBody.max_tokens;
+  }
+
+  return chatPayload;
+}
+
+/**
+ * Convert an OpenAI Chat Completions JSON response into an OpenAI Responses object,
+ * always preserving `requestedModel` so `harness/usage.py` records the declared mandate model.
+ */
+export function translateChatCompletionToResponsesObject(
+  chatJson,
+  requestedModel,
+  { stripThinkTags = false } = {},
+) {
+  const choice = chatJson?.choices?.[0] || {};
+  const msg = choice.message || {};
+  let text = typeof msg.content === 'string' ? msg.content : '';
+  if (stripThinkTags && text) {
+    text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  }
+
+  const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  const output = [];
+
+  if (text.length > 0 || toolCalls.length === 0) {
+    output.push({
+      id: `msg_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`,
+      type: 'message',
+      status: 'completed',
+      role: 'assistant',
+      content: [{ type: 'output_text', text }],
+    });
+  }
+
+  for (const tc of toolCalls) {
+    const argsStr = typeof tc?.function?.arguments === 'string'
+      ? tc.function.arguments
+      : JSON.stringify(tc?.function?.arguments ?? {});
+    const rawName = tc?.function?.name || '';
+    const sepIdx = rawName.indexOf(NAMESPACE_SEP);
+    const namespace = sepIdx !== -1 ? rawName.slice(0, sepIdx) : null;
+    const name = sepIdx !== -1 ? rawName.slice(sepIdx + NAMESPACE_SEP.length) : rawName;
+    output.push({
+      id: `fc_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`,
+      type: 'function_call',
+      status: 'completed',
+      call_id: tc.id || `call_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`,
+      ...(namespace ? { namespace } : {}),
+      name,
+      arguments: argsStr,
+    });
+  }
+
+  const u = chatJson?.usage || {};
+  const inputTokens = Number(u.prompt_tokens ?? u.input_tokens ?? 0);
+  const cachedTokens = Number(
+    u.prompt_tokens_details?.cached_tokens
+    ?? u.input_tokens_details?.cached_tokens
+    ?? 0,
+  );
+  const outputTokens = Number(u.completion_tokens ?? u.output_tokens ?? 0);
+  const totalTokens = Number(u.total_tokens ?? (inputTokens + outputTokens));
+
+  return {
+    id: chatJson?.id || `resp_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`,
+    object: 'response',
+    status: 'completed',
+    model: requestedModel || chatJson?.model || 'default',
+    output,
+    usage: {
+      input_tokens: inputTokens,
+      input_tokens_details: { cached_tokens: cachedTokens },
+      output_tokens: outputTokens,
+      output_tokens_details: { reasoning_tokens: 0 },
+      total_tokens: totalTokens,
+    },
+  };
+}
+
+/**
+ * Format an OpenAI Responses object as SSE frames compatible with Codex CLI `wire_api = "responses"`.
+ */
+export function formatResponsesSseStream(responseObj) {
+  const events = [];
+  let seq = 0;
+
+  const push = (ev) => {
+    events.push({ ...ev, sequence_number: seq });
+    seq += 1;
+  };
+
+  push({
+    type: 'response.created',
+    response: {
+      id: responseObj.id,
+      object: 'response',
+      status: 'in_progress',
+      model: responseObj.model,
+      output: [],
+    },
+  });
+
+  const outputs = Array.isArray(responseObj.output) ? responseObj.output : [];
+  outputs.forEach((item, outputIndex) => {
+    if (item.type === 'message') {
+      const text = item.content?.[0]?.text ?? '';
+      push({
+        type: 'response.output_item.added',
+        output_index: outputIndex,
+        item: {
+          id: item.id,
+          type: 'message',
+          status: 'in_progress',
+          role: item.role || 'assistant',
+          content: [],
+        },
+      });
+      push({
+        type: 'response.content_part.added',
+        item_id: item.id,
+        output_index: outputIndex,
+        content_index: 0,
+        part: { type: 'output_text', text: '' },
+      });
+      if (text.length > 0) {
+        push({
+          type: 'response.output_text.delta',
+          item_id: item.id,
+          output_index: outputIndex,
+          content_index: 0,
+          delta: text,
+        });
+      }
+      push({
+        type: 'response.output_text.done',
+        item_id: item.id,
+        output_index: outputIndex,
+        content_index: 0,
+        text,
+      });
+      push({
+        type: 'response.content_part.done',
+        item_id: item.id,
+        output_index: outputIndex,
+        content_index: 0,
+        part: { type: 'output_text', text },
+      });
+      push({
+        type: 'response.output_item.done',
+        output_index: outputIndex,
+        item,
+      });
+    } else if (item.type === 'function_call') {
+      const args = item.arguments ?? '{}';
+      push({
+        type: 'response.output_item.added',
+        output_index: outputIndex,
+        item: {
+          id: item.id,
+          type: 'function_call',
+          status: 'in_progress',
+          call_id: item.call_id,
+          ...(item.namespace ? { namespace: item.namespace } : {}),
+          name: item.name,
+          arguments: '',
+        },
+      });
+      if (args.length > 0) {
+        push({
+          type: 'response.function_call_arguments.delta',
+          item_id: item.id,
+          output_index: outputIndex,
+          delta: args,
+        });
+      }
+      push({
+        type: 'response.function_call_arguments.done',
+        item_id: item.id,
+        output_index: outputIndex,
+        arguments: args,
+      });
+      push({
+        type: 'response.output_item.done',
+        output_index: outputIndex,
+        item,
+      });
+    }
+  });
+
+  push({
+    type: 'response.completed',
+    response: responseObj,
+  });
+
+  return events.map((ev) => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join('');
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw.trim()) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch (err) {
+        reject(new Error(`Invalid JSON request body: ${err.message}`));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function resolveApiKey(endpoint) {
+  if (typeof endpoint?.apiKey === 'string' && endpoint.apiKey.length > 0) {
+    return endpoint.apiKey;
+  }
+  if (typeof endpoint?.apiKeyEnv === 'string' && endpoint.apiKeyEnv.length > 0) {
+    return process.env[endpoint.apiKeyEnv] || '';
+  }
+  return '';
+}
+
+function parseRetryAfterMs(headerVal, fallbackMs, maxRetryAfterMs) {
+  if (!headerVal) return fallbackMs;
+  const seconds = Number(headerVal);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(seconds * 1000, maxRetryAfterMs);
+  }
+  return fallbackMs;
+}
+
+async function fetchJsonWithRetries(url, payload, endpoint) {
+  const maxRetries = Number.isInteger(endpoint.maxRetries) ? endpoint.maxRetries : 1;
+  const retryBaseMs = Number.isFinite(endpoint.retryBaseMs) ? endpoint.retryBaseMs : 200;
+  const maxRetryAfterMs = Number.isFinite(endpoint.maxRetryAfterMs) ? endpoint.maxRetryAfterMs : 2000;
+  const timeoutMs = Number.isFinite(endpoint.timeoutMs) ? endpoint.timeoutMs : 120_000;
+  const apiKey = resolveApiKey(endpoint);
+
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (apiKey) {
+        headers.Authorization = `Bearer ${apiKey}`;
+      }
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      if (resp.ok) {
+        const text = await resp.text();
+        return JSON.parse(text);
+      }
+
+      const errText = await resp.text().catch(() => '');
+      const err = new Error(`Upstream HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+      err.status = resp.status;
+      lastErr = err;
+
+      if (!RETRYABLE_STATUSES.has(resp.status) || attempt === maxRetries) {
+        throw err;
+      }
+      const waitMs = parseRetryAfterMs(resp.headers.get('retry-after'), retryBaseMs * (attempt + 1), maxRetryAfterMs);
+      await new Promise((r) => setTimeout(r, waitMs));
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err;
+      const isRetryableHttp = err.status !== undefined ? RETRYABLE_STATUSES.has(err.status) : true;
+      if (!isRetryableHttp || attempt === maxRetries) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, retryBaseMs * (attempt + 1)));
+    }
+  }
+  throw lastErr || new Error('Upstream request failed');
+}
+
+function appendUsageRecord(usageLogPath, record) {
+  if (!usageLogPath) return;
+  fs.mkdirSync(path.dirname(path.resolve(usageLogPath)), { recursive: true });
+  fs.appendFileSync(usageLogPath, JSON.stringify(record) + '\n', 'utf8');
+}
+
+function extractUsageSummary(responseOrChatJson) {
+  const u = responseOrChatJson?.usage || {};
+  const inputTokens = Number(u.input_tokens ?? u.prompt_tokens ?? 0);
+  const cachedInputTokens = Number(
+    u.input_tokens_details?.cached_tokens
+    ?? u.prompt_tokens_details?.cached_tokens
+    ?? 0,
+  );
+  const outputTokens = Number(u.output_tokens ?? u.completion_tokens ?? 0);
+  return { inputTokens, cachedInputTokens, outputTokens };
+}
+
+/**
+ * Create a local OpenAI-compatible proxy (`127.0.0.1:8080/v1`) supporting Codex `/v1/responses`,
+ * `/v1/chat/completions`, hot-reloaded `upstreams.json`, primary->fallback failover, and JSONL telemetry.
+ */
+export function createLlmProxyServer({
+  config = { models: {} },
+  configPath = null,
+  usageLogPath = null,
+  host = '127.0.0.1',
+  port = 8080,
+} = {}) {
+  let latestConfig = config;
+
+  function loadCurrentConfig() {
+    if (configPath && fs.existsSync(configPath)) {
+      latestConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    }
+    return latestConfig || { models: {} };
+  }
+
+  function resolveModelRoute(cfg, requestedModel) {
+    const modelsMap = cfg?.models || {};
+    return modelsMap[requestedModel] || modelsMap['*'] || null;
+  }
+
+  async function invokeWithFailover(route, requestedModel, body, incomingMode) {
+    const candidates = [];
+    if (route?.primary) candidates.push({ role: 'primary', endpoint: route.primary });
+    if (route?.fallback) candidates.push({ role: 'fallback', endpoint: route.fallback });
+    if (candidates.length === 0) {
+      const err = new Error(`No primary/fallback upstream configured for model: ${requestedModel}`);
+      err.status = 404;
+      throw err;
+    }
+
+    let fallbackUsed = false;
+    let fallbackReason = null;
+
+    for (let i = 0; i < candidates.length; i += 1) {
+      const { role, endpoint } = candidates[i];
+      const baseUrl = String(endpoint.baseUrl || '').replace(/\/+$/, '');
+      const wire = endpoint.wire || 'chat';
+      const targetModel = endpoint.model || requestedModel;
+
+      try {
+        if (incomingMode === 'responses') {
+          if (wire === 'responses') {
+            const upstreamPayload = { ...body, model: targetModel, stream: false };
+            const rawResp = await fetchJsonWithRetries(`${baseUrl}/responses`, upstreamPayload, endpoint);
+            const normalizedResp = { ...rawResp, model: requestedModel };
+            return { payload: normalizedResp, routeRole: role, baseUrl, fallbackUsed, fallbackReason };
+          }
+          const chatReq = translateResponsesRequestToChat(body, targetModel, {
+            excludeToolNamespaces: endpoint.excludeToolNamespaces || [],
+          });
+          const chatJson = await fetchJsonWithRetries(`${baseUrl}/chat/completions`, chatReq, endpoint);
+          const respObj = translateChatCompletionToResponsesObject(chatJson, requestedModel, {
+            stripThinkTags: Boolean(endpoint.stripThinkTags),
+          });
+          return { payload: respObj, routeRole: role, baseUrl, fallbackUsed, fallbackReason };
+        }
+
+        // incomingMode === 'chat'
+        const chatReq = { ...body, model: targetModel, stream: false };
+        const chatJson = await fetchJsonWithRetries(`${baseUrl}/chat/completions`, chatReq, endpoint);
+        return {
+          payload: { ...chatJson, model: requestedModel },
+          routeRole: role,
+          baseUrl,
+          fallbackUsed,
+          fallbackReason,
+        };
+      } catch (err) {
+        if (i === 0 && candidates.length > 1) {
+          fallbackUsed = true;
+          fallbackReason = err.message;
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('All upstream candidates exhausted');
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const cfg = loadCurrentConfig();
+
+    if (req.method === 'GET' && reqUrl.pathname === '/health') {
+      const models = Object.keys(cfg?.models || {}).filter((k) => k !== '*');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', models }));
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl.pathname === '/v1/models') {
+      const ids = Object.keys(cfg?.models || {}).filter((k) => k !== '*');
+      const data = ids.map((id) => ({ id, object: 'model', created: 0, owned_by: 'dark-factory' }));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ object: 'list', data }));
+      return;
+    }
+
+    if (
+      req.method === 'POST'
+      && (reqUrl.pathname === '/v1/responses' || reqUrl.pathname === '/v1/chat/completions')
+    ) {
+      const requestId = `req_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
+      const startedAt = Date.now();
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: err.message, type: 'invalid_request_error' } }));
+        return;
+      }
+
+      const requestedModel = body.model || 'default';
+      const route = resolveModelRoute(cfg, requestedModel);
+      const incomingMode = reqUrl.pathname === '/v1/responses' ? 'responses' : 'chat';
+
+      if (!route) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: `Unknown model: ${requestedModel}`, type: 'invalid_request_error' } }));
+        return;
+      }
+
+      try {
+        const result = await invokeWithFailover(route, requestedModel, body, incomingMode);
+        const usage = extractUsageSummary(result.payload);
+        appendUsageRecord(usageLogPath, {
+          timestamp: new Date().toISOString(),
+          requestId,
+          requestedModel,
+          routeRole: result.routeRole,
+          upstreamBaseUrl: result.baseUrl,
+          fallbackUsed: result.fallbackUsed,
+          fallbackReason: result.fallbackReason,
+          status: 200,
+          latencyMs: Date.now() - startedAt,
+          ...usage,
+        });
+
+        if (incomingMode === 'responses' && body.stream !== false) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+          });
+          res.end(formatResponsesSseStream(result.payload));
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result.payload));
+      } catch (err) {
+        const status = err.status || 502;
+        appendUsageRecord(usageLogPath, {
+          timestamp: new Date().toISOString(),
+          requestId,
+          requestedModel,
+          routeRole: 'none',
+          upstreamBaseUrl: '',
+          fallbackUsed: true,
+          fallbackReason: err.message,
+          status,
+          latencyMs: Date.now() - startedAt,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+        });
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: err.message, type: 'upstream_error' } }));
+      }
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: `Not found: ${req.method} ${reqUrl.pathname}` } }));
+  });
+
+  return {
+    server,
+    start() {
+      return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => {
+          server.off('error', reject);
+          resolve(server.address().port);
+        });
+      });
+    },
+    stop() {
+      return new Promise((resolve) => {
+        server.close(() => resolve());
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
+      });
+    },
+    getPort() {
+      return server.address()?.port ?? port;
+    },
+  };
+}
+
+/**
+ * Aggregate `llm-usage.jsonl` into the exact `usage.json` schema expected by `harness/usage.py`.
+ */
+export function buildUsageJsonFromLogs({ usageLogPath, workspacePath, outPath } = {}) {
+  const models = {};
+  let totalOkRequests = 0;
+
+  if (usageLogPath && fs.existsSync(usageLogPath)) {
+    const lines = fs.readFileSync(usageLogPath, 'utf8').split('\n').filter((l) => l.trim().length > 0);
+    for (const line of lines) {
+      const rec = JSON.parse(line);
+      if (rec.status !== 200 || !rec.requestedModel) continue;
+      totalOkRequests += 1;
+      const model = rec.requestedModel;
+      const ts = rec.timestamp || new Date().toISOString();
+      const input = Math.max(0, Number(rec.inputTokens || 0) - Number(rec.cachedInputTokens || 0));
+      const cached = Math.max(0, Number(rec.cachedInputTokens || 0));
+      const output = Math.max(0, Number(rec.outputTokens || 0));
+
+      if (!models[model]) {
+        models[model] = {
+          input: 0,
+          cache_write: 0,
+          cache_read: 0,
+          output: 0,
+          first: ts,
+          last: ts,
+          sessions: 1,
+        };
+      }
+      const entry = models[model];
+      entry.input += input;
+      entry.cache_read += cached;
+      entry.output += output;
+      if (ts < entry.first) entry.first = ts;
+      if (ts > entry.last) entry.last = ts;
+    }
+  }
+
+  const doc = {
+    workspace: path.resolve(workspacePath || '.'),
+    sessions: totalOkRequests > 0 ? Object.keys(models).length : 0,
+    models,
+  };
+
+  if (outPath) {
+    fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+    fs.writeFileSync(outPath, JSON.stringify(doc, null, 2) + '\n', 'utf8');
+  }
+  return doc;
+}
+
+function parseCliArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const k = argv[i];
+    if (k.startsWith('--')) {
+      const name = k.slice(2);
+      const val = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : 'true';
+      out[name] = val;
+    }
+  }
+  return out;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  const args = parseCliArgs(process.argv.slice(2));
+  if (args['export-usage']) {
+    const doc = buildUsageJsonFromLogs({
+      usageLogPath: args['usage-log'] || '../logs/llm-usage.jsonl',
+      workspacePath: args.workspace || '.',
+      outPath: args['export-usage'],
+    });
+    process.stdout.write(`Wrote ${args['export-usage']} (${Object.keys(doc.models).length} models)\n`);
+  } else {
+    const proxy = createLlmProxyServer({
+      configPath: args.config || 'upstreams.example.json',
+      usageLogPath: args['usage-log'] || '../logs/llm-usage.jsonl',
+      host: args.host || '127.0.0.1',
+      port: Number(args.port || 8080),
+    });
+    const actualPort = await proxy.start();
+    process.stdout.write(`[llm-proxy] Listening on http://${args.host || '127.0.0.1'}:${actualPort}/v1\n`);
+  }
+}
