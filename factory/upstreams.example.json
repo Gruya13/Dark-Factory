@@ -11,6 +11,7 @@
         "excludeToolNamespaces": ["multi_agent_v1", "mcp__jam_tasks"],
         "excludeTools": [
           "jam_ask_user",
+          "jam_reply_to_message",
           "get_goal",
           "create_goal",
           "update_goal",
@@ -50,6 +51,7 @@
         "excludeToolNamespaces": ["multi_agent_v1", "mcp__jam_tasks"],
         "excludeTools": [
           "jam_ask_user",
+          "jam_reply_to_message",
           "get_goal",
           "create_goal",
           "update_goal",
