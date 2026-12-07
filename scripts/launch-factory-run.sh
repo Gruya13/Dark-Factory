@@ -176,7 +176,16 @@ create_or_update_seat() {
   local handle="${OWNER_HANDLE}/${name}"
 
   if "$BAND_BIN" list | grep -q "${handle} "; then
-    "$BAND_BIN" agent instructions set --as "$handle" --file "$mandate_file" >/dev/null 2>&1 || true
+    "$BAND_BIN" agent instructions set --as "$handle" --instructions-file "$mandate_file" >/dev/null
+    "$BAND_BIN" runtime template set \
+      --as "$handle" \
+      --spawn-cwd "$cwd" \
+      --spawn-command "$WRAPPER" \
+      --runtime-model "$model" \
+      --runtime-approval never \
+      --runtime-sandbox "$sandbox" \
+      --runtime-web-search false \
+      >/dev/null
   else
     "$BAND_BIN" agent create \
       --session "$name" \

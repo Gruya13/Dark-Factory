@@ -337,12 +337,15 @@ async function handlePrepare(args, config) {
     scaffoldDir: config.scaffoldDir || undefined,
   });
 
+  let builderSpecPath = null;
   if (config.specDir) {
     const specSource = path.join(path.resolve(config.specDir), `stage-${args.stage}.md`);
     if (fs.existsSync(specSource) && fs.statSync(specSource).isFile()) {
       const specDestDir = path.join(prepared.auditorDir, 'spec');
       fs.mkdirSync(specDestDir, { recursive: true });
       fs.copyFileSync(specSource, path.join(specDestDir, `stage-${args.stage}.md`));
+      builderSpecPath = path.join(dirs.worktreesDir, `stage-${args.stage}-spec.md`);
+      fs.copyFileSync(specSource, builderSpecPath);
     }
   }
 
@@ -352,6 +355,7 @@ async function handlePrepare(args, config) {
     builderWorktreeDir: prepared.builderWorktreeDir,
     stageDir: prepared.stageDir,
     auditorDir: prepared.auditorDir,
+    ...(builderSpecPath ? { builderSpecPath } : {}),
     baseCommitSha: prepared.baseCommitSha,
   });
 }

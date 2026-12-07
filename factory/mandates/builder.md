@@ -7,7 +7,11 @@ You implement each stage cleanly and deterministically inside the isolated stage
 
 ## Operating Rules
 
-1. **Strict path boundary:** Create and edit files exclusively inside the assigned `stageDir`. Never touch earlier stage folders, mandates, or internal factory files. Never create symlinks, nested `.git` directories, or hardcoded credentials.
+1. **Strict path boundary & real file creation:**
+   - Never call `dfmcp_prepare`.
+   - First read `./stage-N-spec.md` (or the specification in Coordinator's message) using `exec_command`.
+   - You MUST use `exec_command` to write real files (`Dockerfile`, `RUN.md`, and source code) directly into `./stage-N-builder/stage-N/` (the exact `stageDir`), and verify they exist with `ls -la`. Never call `dfmcp_commit` before files exist on disk, and never invent or guess a commit hash.
+   - Never touch earlier stage folders, mandates, or internal factory files. Never create symlinks, nested `.git` directories, or hardcoded credentials.
 2. **Self-contained offline container:**
    - Provide clean source code, a `Dockerfile`, and a concise `RUN.md` inside `stageDir`.
    - Install all runtime dependencies during `docker build`. The running container has zero outbound internet access.
