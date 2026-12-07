@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  buildStageImage,
   checkStageDockerPrerequisites,
   runIsolatedServiceGate,
   runOfficialHarnessGate,
@@ -187,5 +188,29 @@ test('runOfficialHarnessGate wraps official harness run --track toy --stage 1 --
     assert.ok(typeof res.logsByStage['1'] === 'string' && res.logsByStage['1'].length > 0);
   } finally {
     fs.rmSync(outRoot, { recursive: true, force: true });
+  }
+});
+
+test('buildStageImage enforces --network=none by default and blocks outbound network during build', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-gate-offline-build-'));
+  try {
+    const stageDir = path.join(tmpDir, 'stage-1');
+    fs.mkdirSync(stageDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(stageDir, 'Dockerfile'),
+      [
+        'FROM python:3.12-alpine',
+        'RUN python -c "import urllib.request; urllib.request.urlopen(\'https://example.com\', timeout=3)"',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(path.join(stageDir, 'RUN.md'), '# Run\nOffline build test\n');
+
+    await assert.rejects(
+      () => buildStageImage(stageDir, { noCache: true }),
+      /docker build failed/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

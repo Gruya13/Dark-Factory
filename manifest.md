@@ -14,23 +14,26 @@ Izgradnja determinističke, dokazno zaključane **Dark Factory** arhitekture unu
 
 Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski proizvodi `metrics.json` sa izmerenim ishodima na malim modelima (*stages passed*, *wall-clock* vreme po fazi, tokeni i CU po nalogu, broj grešaka koje je slepi `Spec-Auditor` uhvatio pre isporuke, broj 3-strike eskalacija). U `FACTORY.md` poredimo izmerene rezultate između Run #1, #2 i #3.
 
-### Konsolidovana pitanja za organizatore (`#starfield-dark-factory-hackathon` i `#darkfactory-participants-chat`)
+### Zvanični odgovori organizatora sa Discorda (7. decembar 2026 — zaključano)
 
-- [ ] **Pitanje 1 (Small Models prag & MoE):** Koji je tačan plafon parametara za *Small Models* kategoriju i kako se tretiraju MoE modeli (aktivni vs. ukupni parametri)?
-- [ ] **Pitanje 2 (Svi seat-ovi & mešanje familija):** Da li svi seat-ovi moraju koristiti mali model i da li je dozvoljeno mešati dve različite familije malih open-weight modela?
-- [ ] **Pitanje 3 (Hostovani API):** Da li se hostovani API koji poslužuje dozvoljeni mali open-weight model kvalifikuje jednako kao self-hosting?
-- [ ] **Pitanje 4 (Oba fonda):** Može li jedna prijava osvojiti nagradu i u BAND Overall i u Starfield Small Models fondu?
-- [ ] **Pitanje 5 (Automatski proxy failover):** Da li je 100% automatski prelazak lokalnog proxy-ja na rezervni endpoint **istog deklarisanog malog modela** (bez poruka u sobi i bez diranja koda) usklađen sa pravilom *no human steering*?
+- [x] **Pitanje 1 (Small Models prag & MoE):** **`<= 32B` ukupnih parametara** (za MoE se broje **ukupni** parametri, ne aktivni; npr. `gpt-oss-20b` se kvalifikuje).
+- [x] **Pitanje 2 (Svi seat-ovi & deklaracija):** **Svi** seat-ovi moraju koristiti mali model (`<= 32B`) za *Small Models* nagradu. Model svakog seat-a navodi se u `FACTORY.md` (i `mandates/*.md`), a sudije proveravaju poklapanje sa `room.json` eksportom.
+- [x] **Pitanje 3 (Self-hosting / API):** Nema model kredita u ovoj ediciji; self-hosted/lokalni modeli (uključujući naš Colab T4 `vLLM`) potpuno su validni za sve nagrade. Tokom razvoja agenti normalno pozivaju model API-je.
+- [x] **Pitanje 4 (Oba fonda):** **Da** — jedna prijava može osvojiti nagradu **i** u BAND Overall **i** u Starfield Small Models fondu.
+- [x] **Pitanje 5 (Restart & offline `docker build`):** Restart srušenog seat-a ili BAND daemona je dozvoljen dokle god niko ne šalje poruke i ne menja mandate. **KLJUČNO NOVO PRAVILO:** **`docker build` takođe radi BEZ MREŽE (`--network=none`)** — sve zavisnosti moraju biti spakovane unutra (ili čist stdlib bez `pip`/`npm` mreže tokom builda)!
 
-**Pravilo odlučivanja pre odgovora:** Unapred pripremamo **2 VRAM profila za Colab Tesla T4 (15.3 GB VRAM, SM75, `--dtype half --enforce-eager`)** — za prag ≤ 8B (`Qwen2.5-7B-Instruct-AWQ`, `16k–32k` kontekst) i ≤ 14B (`Qwen2.5-14B-Instruct-AWQ`, `--gpu-memory-utilization 0.94 --max-model-len 12288`). Ako zvanični odgovori ne stignu do **9. decembra**, zaključavamo najstrože razumno tumačenje uz eksplicitan datum i obrazloženje u `manifest.md` i `FACTORY.md`.
+**Zaključana strategija za `2 × Tesla T4 (15.3 GB VRAM)`:** `Qwen/Qwen2.5-Coder-14B-Instruct-AWQ` (`14B <= 32B`, `--dtype half --enforce-eager --gpu-memory-utilization 0.94 --max-model-len 12288`) + optional secondary `<= 14B` coding/audit model na **`Tehnokutak`** T4.
 
 ### Tabela izvora pravila i status provere
 
 | Pravilo / Referenca | Izvor | Status | Datum / Napomena |
 | --- | --- | --- | --- |
 | Datumi, nagrade ($3,500), 3 kriterijuma bodovanja, opšti diskvalifikatori | `starfieldlabs.ai/ai-hackathons/dark-factory-hackathon` | **[V]** Verifikovano | 6. dec 2026 |
-| Opšta pravila predaje (MP4/WebM ≤ 5 min, < 300 MB upload, PDF ≤ 50 MB) | `starfieldlabs.ai/hackathon-rules` | **[V]** Verifikovano | 6. dec 2026 |
-| Obavezni lokalni BAND Desktop agenti + MCP/skills umesto remote SDK-a; BAND Pro kod na kick-offu | Ofer Mendelevitch (`ofermend`), BAND Discord `#band-desktop` | **[V]** Verifikovano | 5. dec 2026 |
+| Opšta pravila predaje (MP4/WebM ≤ 5 min, editovan OK, mora pokazati BAND Desktop sobu, < 300 MB upload, PDF ≤ 50 MB) | `starfieldlabs.ai/hackathon-rules` + Discord | **[V]** Verifikovano | 7. dec 2026 |
+| Small Models prag `<= 32B` ukupnih parametara (MoE = total), svi seat-ovi mali, jedna prijava može osvojiti oba fonda, deklaracija u `FACTORY.md` vs `room.json` | Organizator, Discord | **[V]** Verifikovano | 7. dec 2026 |
+| **`docker build --network=none`** (i build i runtime bez mreže — spakovati sve zavisnosti ili čist stdlib) | Organizator, Discord | **[V]** Verifikovano | 7. dec 2026 — **kritična razlika u odnosu na `tlv-buildathon-2026`!** |
+| Restart srušenog seat-a/daemona dozvoljen bez slanja poruka i bez izmene mandata; BAND free plan bez kartice | Organizator, Discord | **[V]** Verifikovano | 7. dec 2026 |
+| Obavezni lokalni BAND Desktop agenti + MCP/skills umesto remote SDK-a | Ofer Mendelevitch (`ofermend`), BAND Discord `#band-desktop` | **[V]** Verifikovano | 5. dec 2026 |
 | Struktura `harness`-a (`check.py`, `docker_driver.py`, `vocabulary.py`, `usage.py`, `room.json`, 50k limit) | Sestrinski paket `band-ai/tlv-buildathon-2026` | **[M]** Sestrinska referenca | Obavezan `diff` čim zvanični paket izađe (~12./14. dec) |
 
 ---
@@ -86,8 +89,8 @@ Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski p
    - Strogo su zabranjeni `git rebase`, `git commit --amend` i `git squash` nad commit-ovima seat-ova — sudije porede SHA heševe iz `room.json` sa `git log`-om.
    - Pred zvanični run obavezni su: nova čista BAND soba, nov prazan `runs/official-run-N/result/` repo, prazan `MEMORY.md` i **Reset/Unbind** svih `OpenCode` seat-ova u BAND Desktop-u (workaround za Linux reattach bug).
    - Posle prvog dispatch-a: **nulta ljudska intervencija**.
-4. **Docker & Mrežna izolacija (`harness/docker_driver.py`):**
-   - `docker build` **ima pristup mreži** za instalaciju zavisnosti.
+4. **Docker & Mrežna izolacija (`harness/docker_driver.py` + zvanično pravilo 7. dec):**
+   - **`docker build` takođe radi bez mreže (`--network=none`)** — sve zavisnosti moraju biti spakovane u `stage-N/` (ili koristiti čist stdlib poput Python 3 `http.server`/`sqlite3` ili Node `node:http` nad keširanom baznom slikom).
    - Runtime (`--mode isolated`) startuje na `--internal` Docker mreži **bez izlaza na internet** (`--cpus 2`, `--memory 2g` ili `3g`, `-e PORT=8080`) i mora vratiti **`GET /health` → `200 {"status": "ok"}`** u roku od 60s.
 
 ### Diskvalifikatori (nulta tolerancija)

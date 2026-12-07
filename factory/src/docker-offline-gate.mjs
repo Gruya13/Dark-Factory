@@ -97,15 +97,16 @@ export function checkStageDockerPrerequisites(stageDir) {
 }
 
 /**
- * Build a stage Docker image (outbound network allowed during build per harness spec).
+ * Build a stage Docker image (`--network=none` by default per official Dark Factory hackathon offline build rule).
  */
 export async function buildStageImage(
   stageDir,
-  { tag, noCache = false, pull = false, timeoutSec = DEFAULT_BUILD_TIMEOUT_SEC } = {},
+  { tag, noCache = false, pull = false, offlineBuild = true, timeoutSec = DEFAULT_BUILD_TIMEOUT_SEC } = {},
 ) {
   const absDir = path.resolve(stageDir);
   const imageTag = tag || `df-stage/${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
   const args = ['build', '-t', imageTag];
+  if (offlineBuild) args.push('--network=none');
   if (noCache) args.push('--no-cache');
   if (pull) args.push('--pull');
   args.push('-f', path.join(absDir, 'Dockerfile'), absDir);

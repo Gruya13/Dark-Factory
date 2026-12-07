@@ -1,9 +1,9 @@
 {
   "models": {
-    "qwen2.5-14b": {
+    "qwen2.5-coder-14b": {
       "primary": {
         "baseUrl": "https://df-l4-a.ig-systems.rs/v1",
-        "model": "qwen2.5-14b",
+        "model": "qwen2.5-coder-14b",
         "wire": "chat",
         "stripSystemBlocks": true,
         "stripNamespacePrefix": true,
