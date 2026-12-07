@@ -444,11 +444,12 @@ async function handleRegisterTests(args, config) {
   }
 
   if (!sourceDir || sourceTestFiles.length === 0) {
+    const suggestedFile = path.join(auditorChecksDir, `test_stage_${args.stage}.py`);
     return toolJsonResult({
       ok: false,
       code: 'PRECONDITION_FAILED',
       stage: args.stage,
-      error: `No test_*.py files found in ${auditorChecksDir} or ${targetChecksDir}`,
+      error: `ACTION_REQUIRED: No test_*.py files found in ${auditorChecksDir} or ${targetChecksDir}. YOU (Spec-Auditor) must write pytest tests yourself using exec_command (e.g. cat <<'EOF' > ${suggestedFile}) using httpx and os.environ["BASE_URL"], then call dfmcp_register_tests again. Do not hand off until registration succeeds.`,
     });
   }
 
