@@ -22,7 +22,7 @@ Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski p
 - [ ] **Pitanje 4 (Oba fonda):** Može li jedna prijava osvojiti nagradu i u BAND Overall i u Starfield Small Models fondu?
 - [ ] **Pitanje 5 (Automatski proxy failover):** Da li je 100% automatski prelazak lokalnog proxy-ja na rezervni endpoint **istog deklarisanog malog modela** (bez poruka u sobi i bez diranja koda) usklađen sa pravilom *no human steering*?
 
-**Pravilo odlučivanja pre odgovora:** Unapred pripremamo **3 VRAM profila za Colab L4 (24 GB)** — za prag ≤ 8B, ≤ 14B i ≤ 32B (težine + KV cache za `32k` kontekst). Ako zvanični odgovori ne stignu do **9. decembra**, zaključavamo najstrože razumno tumačenje uz eksplicitan datum i obrazloženje u `manifest.md` i `FACTORY.md`.
+**Pravilo odlučivanja pre odgovora:** Unapred pripremamo **2 VRAM profila za Colab Tesla T4 (15.3 GB VRAM, SM75, `--dtype half --enforce-eager`)** — za prag ≤ 8B (`Qwen2.5-7B-Instruct-AWQ`, `16k–32k` kontekst) i ≤ 14B (`Qwen2.5-14B-Instruct-AWQ`, `--gpu-memory-utilization 0.94 --max-model-len 12288`). Ako zvanični odgovori ne stignu do **9. decembra**, zaključavamo najstrože razumno tumačenje uz eksplicitan datum i obrazloženje u `manifest.md` i `FACTORY.md`.
 
 ### Tabela izvora pravila i status provere
 
@@ -44,18 +44,17 @@ Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski p
 - **Zaštita od gašenja ekrana i OOM-a:** Svaki duži *hands-off* run i snimanje pokreću se pod **`systemd-inhibit --what=idle:sleep:handle-lid-switch`** kako Hyprland idle/lock ne bi prekinuo snimanje BAND prozora. Pre kick-offa radimo obavezan 60-minutni *soak test* pod punim opterećenjem (RAM, swap, disk, prozor snimka).
 - **Instalirani alati:** `Node v26.13.1`, `Docker 29.9.2`, `Codex CLI 0.174.0`, `OpenCode v2.4.5`, `Python 3.14` + `uv` (sa Python 3.12 `.venv` za `harness`), `cloudflared`, `gh`, `band 0.5.2`.
 
-### Dva Google Colab Pro naloga (200 CU ukupno — simetrična potrošnja)
+### Dva Google Colab Pro naloga (200 CU ukupno — `2 × Tesla T4 15.3 GB`, simetrična potrošnja)
 
-- **Izolacija browser profila i Colab ToS:** Nalog #1 (`100 CU`) i Nalog #2 (`100 CU`) uvek se drže u **strogo odvojenim browser profilima**. Svaki nalog koristi isključivo sopstveni plaćeni CU saldo za dodeljene seat-ove (bez preusmeravanja radi zaobilaženja limita), težine modela keširaju se na Google Drive-u radi brzog starta bez trošenja CU na skidanje, a skripta na kraju run-a automatski poziva `runtime.unassign()` da L4 ne ostane aktivan.
-- **Usaglašena CU matematika** (1× L4 ≈ `4.5–4.8 CU/h`; Dual-L4 ≈ `9.0–9.6 CU/h` ukupno):
-  - **Faza I (6.–8. dec):** `~5 CU` (kratki 30–45 min test `vLLM` + `cloudflared` tunela i rani vertikalni isečak na Nalogu #1).
-  - **Faza II (9.–11. dec):** `~25 CU` raspoređeno naizmenično (većinski Nalog #2 na kraju Faze II) tako da **oba naloga uđu u 14. decembar simetrično sa po ~85 CU** (`~170 CU` ukupno).
-  - **Faza IV (14.–18. dec):** **3 kompletna Dual-L4 zvanična run-a + 1 rezervni Dual-L4 run** (`4 × ~35 CU = ~140 CU` ukupno ≈ po `3.5–3.8h` Dual-L4 rada po run-u).
-  - **Rezerva (Faza III + vanredni troškovi):** `~30 CU` ukupno (`~15 CU` po nalogu; uključuje eventualnih `0–4 CU` u Fazi III).
+- **Izolacija browser profila i Colab ToS:** Nalog #1 (`100 CU`) i Nalog #2 (`100 CU`) uvek se drže u **strogo odvojenim browser profilima**. Svaki nalog koristi isključivo sopstveni plaćeni CU saldo za dodeljene seat-ove (bez preusmeravanja radi zaobilaženja limita), težine modela keširaju se na Google Drive-u radi brzog starta bez trošenja CU na skidanje, a skripta na kraju run-a automatski poziva `runtime.unassign()` da T4 ne ostane aktivan.
+- **Usaglašena CU matematika** (potvrđen hardver na oba naloga: **Tesla T4 15.3 GB VRAM**, `~1.9 CU/h` po T4; Dual-T4 ≈ `3.8 CU/h` ukupno → `~197.7 CU` preostalo = **~52 sata Dual-T4 rada**):
+  - **Faza I (6.–8. dec):** `~2.3 CU` potrošeno (verifikovani permanentni Cloudflare Named Tuneli `df-l4-a.ig-systems.rs` i `df-l4-b.ig-systems.rs` + T4 vLLM testovi).
+  - **Faza II (9.–11. dec):** `~15–20 CU` (4/4 `toy`, 60-min soak test, Dual-T4 failover i `dispatch` Stage 1), tako da **oba naloga uđu u 14. decembar sa po ~88–90 CU** (`~175+ CU` ukupno).
+  - **Faza IV (14.–18. dec):** **4+ kompletna Dual-T4 zvanična run-a** (`~15 CU` po 4h Dual-T4 run-u → ogroman bezbednosni jastuk od `> 100 CU`!).
   - **Obavezni `logs/cu-ledger.md`:** Beleži početno i završno stanje CU na oba naloga, trajanje i namenu za svako paljenje.
-- **Raspodela po GPU instancama tokom zvaničnih Dual-L4 run-ova:**
-  - **`Colab L4-A` (24 GB VRAM, Model Familija #1, `32k` kontekst, `vLLM` + `cloudflared`)** → opslužuje **`Builder`** i **`Coordinator`** seat-ove.
-  - **`Colab L4-B` (24 GB VRAM, Model Familija #2, `32k` kontekst, `vLLM` + `cloudflared`)** → opslužuje **`Spec-Auditor`** i **`Verifier`** seat-ove (druga familija modela hvata slepe tačke prve familije, uz paralelni rad za kraći *delivery time*).
+- **Raspodela po GPU instancama tokom zvaničnih Dual-T4 run-ova:**
+  - **`Colab T4-A` (15.3 GB VRAM, `https://df-l4-a.ig-systems.rs`, `Qwen/Qwen2.5-14B-Instruct-AWQ`, `--dtype half --enforce-eager --gpu-memory-utilization 0.94 --max-model-len 12288`)** → opslužuje **`Builder`** i **`Coordinator`** seat-ove.
+  - **`Colab T4-B` (15.3 GB VRAM, `https://df-l4-b.ig-systems.rs`, Model Familija #2 ≤ 14B AWQ, `vLLM` + `cloudflared`)** → opslužuje **`Spec-Auditor`** i **`Verifier`** seat-ove (druga familija modela hvata slepe tačke prve familije, uz paralelni rad za kraći *delivery time*).
 
 ### Lokalni `llm-proxy.mjs` (`http://127.0.0.1:8080/v1`) i zaštita od `usage.py` mina
 

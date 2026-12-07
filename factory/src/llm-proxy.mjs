@@ -7,6 +7,145 @@ import { pathToFileURL } from 'node:url';
 const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 const NAMESPACE_SEP = '___';
 
+function compactBandDeveloperPrompt(rawText) {
+  if (
+    typeof rawText !== 'string'
+    || !rawText.includes('You are running inside Band, a multi-participant chat runtime.')
+  ) {
+    return rawText;
+  }
+
+  const briefingMatch = rawText.match(/## Operator briefing\b[\s\S]*?(?=\n## |\nRoom context at session start:|$)/);
+  if (!briefingMatch) {
+    return rawText;
+  }
+
+  const parts = [briefingMatch[0].trim()];
+  const identityMatch = rawText.match(/^- you are the local Band agent:.*$/m);
+  if (identityMatch) {
+    parts.push(
+      `${identityMatch[0].trim()}\n- Use jam_send to message peers in the room by @handle and jam_no_reply to settle an inbound message after acting.`,
+    );
+  }
+  const roomMatch = rawText.match(/Room context at session start:[\s\S]*$/);
+  if (roomMatch) {
+    parts.push(roomMatch[0].trim());
+  }
+  return parts.join('\n\n').trim();
+}
+
+function extractBalancedJsonCandidates(text) {
+  const candidates = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          candidates.push(text.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
+export function extractRescuedToolCalls(text, allowedToolNames) {
+  if (typeof text !== 'string' || !text.trim() || !(allowedToolNames instanceof Set) || allowedToolNames.size === 0) {
+    return [];
+  }
+
+  const rawBlocks = [];
+  const fencedRe = /```(?:json|tool_call)?\s*([\s\S]*?)```/gi;
+  let m;
+  while ((m = fencedRe.exec(text)) !== null) {
+    if (m[1] && m[1].trim()) rawBlocks.push(m[1].trim());
+  }
+  const tagRe = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+  while ((m = tagRe.exec(text)) !== null) {
+    if (m[1] && m[1].trim()) rawBlocks.push(m[1].trim());
+  }
+  if (rawBlocks.length === 0 && text.includes('{') && text.includes('"name"')) {
+    rawBlocks.push(...extractBalancedJsonCandidates(text));
+  }
+
+  const rescued = [];
+  const seen = new Set();
+
+  const tryPush = (obj) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+    if (!name || !allowedToolNames.has(name)) return;
+    const rawArgs = obj.arguments !== undefined ? obj.arguments : obj.args;
+    let argsStr = '{}';
+    if (typeof rawArgs === 'string') {
+      try {
+        JSON.parse(rawArgs);
+        argsStr = rawArgs;
+      } catch {
+        return;
+      }
+    } else if (rawArgs !== undefined) {
+      argsStr = JSON.stringify(rawArgs);
+    }
+    const dedupeKey = `${name}\0${argsStr}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    rescued.push({
+      id: `call_rescued_${crypto.randomUUID().replaceAll('-', '').slice(0, 10)}`,
+      type: 'function',
+      function: { name, arguments: argsStr },
+    });
+  };
+
+  for (const block of rawBlocks) {
+    let parsed;
+    try {
+      parsed = JSON.parse(block);
+    } catch {
+      const subCandidates = extractBalancedJsonCandidates(block);
+      for (const sub of subCandidates) {
+        try {
+          tryPush(JSON.parse(sub));
+        } catch {
+          // ignore invalid fragment
+        }
+      }
+      continue;
+    }
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) tryPush(item);
+    } else {
+      tryPush(parsed);
+    }
+  }
+
+  return rescued;
+}
+
 function extractContentText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
@@ -117,13 +256,16 @@ export function translateResponsesRequestToChat(
 
       if (itemType === 'message' || (!itemType && item.role)) {
         const role = item.role === 'developer' ? 'system' : (item.role || 'user');
-        const rawText = extractContentText(item.content);
+        let rawText = extractContentText(item.content);
         if (
           compactSystemPrompt
           && item.role === 'developer'
           && rawText.includes('You are a coding agent running in the Codex CLI')
         ) {
           continue;
+        }
+        if (compactSystemPrompt && item.role === 'developer') {
+          rawText = compactBandDeveloperPrompt(rawText);
         }
         const text = role === 'system' ? cleanSystemText(rawText) : rawText;
         if (role === 'system' && !text) continue;
@@ -201,7 +343,12 @@ export function translateResponsesRequestToChat(
 export function translateChatCompletionToResponsesObject(
   chatJson,
   requestedModel,
-  { stripThinkTags = false, namespaceMap = null } = {},
+  {
+    stripThinkTags = false,
+    namespaceMap = null,
+    allowedToolNames = null,
+    rescueTextToolCalls = false,
+  } = {},
 ) {
   const choice = chatJson?.choices?.[0] || {};
   const msg = choice.message || {};
@@ -210,7 +357,14 @@ export function translateChatCompletionToResponsesObject(
     text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   }
 
-  const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  let toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  if (toolCalls.length === 0 && rescueTextToolCalls && text) {
+    const rescued = extractRescuedToolCalls(text, allowedToolNames);
+    if (rescued.length > 0) {
+      toolCalls = rescued;
+      text = '';
+    }
+  }
   const output = [];
 
   if (text.length > 0 || toolCalls.length === 0) {
@@ -598,9 +752,14 @@ export function createLlmProxyServer({
             namespaceMapOut: namespaceMap,
           });
           const chatJson = await fetchJsonWithRetries(`${baseUrl}/chat/completions`, chatReq, endpoint);
+          const allowedToolNames = new Set(
+            (chatReq.tools || []).map((t) => t?.function?.name).filter(Boolean),
+          );
           const respObj = translateChatCompletionToResponsesObject(chatJson, requestedModel, {
             stripThinkTags: Boolean(endpoint.stripThinkTags),
             namespaceMap,
+            allowedToolNames,
+            rescueTextToolCalls: Boolean(endpoint.rescueTextToolCalls),
           });
           return { payload: respObj, routeRole: role, baseUrl, fallbackUsed, fallbackReason };
         }

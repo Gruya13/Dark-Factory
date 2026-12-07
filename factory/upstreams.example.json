@@ -7,6 +7,7 @@
         "wire": "chat",
         "stripSystemBlocks": true,
         "stripNamespacePrefix": true,
+        "rescueTextToolCalls": true,
         "compactSystemPrompt": "You are an autonomous coding agent in a 4-seat BAND room. Follow your seat role strictly. Use exec_command to read/write files inside your assigned directory, dfmcp_* tools for stage prepare/commit/register_tests/verify/seal, and jam_send to message the next peer by @handle. Never write preambles or ask the user questions. Call jam_no_reply after sending your handoff.",
         "excludeToolNamespaces": ["multi_agent_v1", "mcp__jam_tasks"],
         "excludeTools": [
@@ -47,6 +48,7 @@
         "wire": "chat",
         "stripSystemBlocks": true,
         "stripNamespacePrefix": true,
+        "rescueTextToolCalls": true,
         "compactSystemPrompt": "You are an autonomous coding agent in a 4-seat BAND room. Follow your seat role strictly. Use exec_command to read/write files inside your assigned directory, dfmcp_* tools for stage prepare/commit/register_tests/verify/seal, and jam_send to message the next peer by @handle. Never write preambles or ask the user questions. Call jam_no_reply after sending your handoff.",
         "excludeToolNamespaces": ["multi_agent_v1", "mcp__jam_tasks"],
         "excludeTools": [

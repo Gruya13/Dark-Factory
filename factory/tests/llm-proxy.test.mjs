@@ -483,3 +483,97 @@ test('fallback FIFO queue enforces maxConcurrency=1 across concurrent failover r
     await Promise.all([deadPrimary.close(), slowFallback.close()]);
   }
 });
+
+test('compacts Band developer boilerplate while keeping Operator briefing and rescues JSON tool calls', () => {
+  const bandDeveloperText = [
+    'You are running inside Band, a multi-participant chat runtime.',
+    '## Room work',
+    'Lots of irrelevant plan diagram and artifact documentation... '.repeat(40),
+    '## Operator briefing',
+    'You are Builder in a 4-seat factory. Build clean code.',
+    '## Band access on this computer',
+    'Huge grant list and CLI examples... '.repeat(40),
+    'Band API and identity rules:',
+    '- you are the local Band agent: df-builder (@grujovic.igor89/df-builder) | id=123',
+    '- never call Band Human APIs',
+    'Room context at session start:',
+    '- chat_room_id: room-1',
+    '- participants:',
+    '  - df-coordinator (@grujovic.igor89/df-coordinator)',
+  ].join('\n');
+
+  const nsMap = new Map();
+  const chatReq = translateResponsesRequestToChat(
+    {
+      model: 'qwen2.5-14b',
+      input: [
+        { type: 'message', role: 'developer', content: [{ type: 'input_text', text: bandDeveloperText }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Start stage 1' }] },
+      ],
+      tools: [
+        { type: 'function', name: 'jam_send', parameters: { type: 'object' } },
+        {
+          type: 'namespace',
+          name: 'mcp__factory',
+          tools: [{ type: 'function', name: 'dfmcp_prepare', parameters: { type: 'object' } }],
+        },
+      ],
+    },
+    'qwen2.5-14b',
+    {
+      stripNamespacePrefix: true,
+      compactSystemPrompt: 'Compact system.',
+      namespaceMapOut: nsMap,
+    },
+  );
+
+  const devMsg = chatReq.messages[1].content;
+  assert.ok(devMsg.length < bandDeveloperText.length / 4, `Expected >75% reduction, got ${devMsg.length} vs ${bandDeveloperText.length}`);
+  assert.match(devMsg, /## Operator briefing/);
+  assert.match(devMsg, /You are Builder in a 4-seat factory/);
+  assert.match(devMsg, /you are the local Band agent: df-builder/);
+  assert.match(devMsg, /Room context at session start:/);
+  assert.doesNotMatch(devMsg, /Band access on this computer/);
+  assert.doesNotMatch(devMsg, /Lots of irrelevant plan diagram/);
+
+  const allowed = new Set(chatReq.tools.map((t) => t.function.name));
+
+  // Fenced JSON tool call rescue + namespace restoration + deduplication.
+  const rescued = translateChatCompletionToResponsesObject(
+    {
+      id: 'chatcmpl-rescue',
+      choices: [{
+        message: {
+          role: 'assistant',
+          content: '```json\n{"name": "dfmcp_prepare", "arguments": {"stage": 1}}\n```\n```json\n{"name": "dfmcp_prepare", "arguments": {"stage": 1}}\n```',
+        },
+      }],
+      usage: { prompt_tokens: 50, completion_tokens: 20, total_tokens: 70 },
+    },
+    'qwen2.5-14b',
+    { namespaceMap: nsMap, allowedToolNames: allowed, rescueTextToolCalls: true },
+  );
+  assert.equal(rescued.output.length, 1);
+  assert.equal(rescued.output[0].type, 'function_call');
+  assert.equal(rescued.output[0].namespace, 'mcp__factory');
+  assert.equal(rescued.output[0].name, 'dfmcp_prepare');
+  assert.equal(rescued.output[0].arguments, '{"stage":1}');
+
+  // Unknown tool names must NOT be rescued; original text must remain intact.
+  const rejected = translateChatCompletionToResponsesObject(
+    {
+      id: 'chatcmpl-reject',
+      choices: [{
+        message: {
+          role: 'assistant',
+          content: '```json\n{"name": "evil_unknown_tool", "arguments": {"x": 1}}\n```',
+        },
+      }],
+    },
+    'qwen2.5-14b',
+    { namespaceMap: nsMap, allowedToolNames: allowed, rescueTextToolCalls: true },
+  );
+  assert.equal(rejected.output.length, 1);
+  assert.equal(rejected.output[0].type, 'message');
+  assert.match(rejected.output[0].content[0].text, /evil_unknown_tool/);
+});
