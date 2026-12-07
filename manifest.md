@@ -55,9 +55,9 @@ Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski p
   - **Faza II (9.–11. dec):** `~15–20 CU` (4/4 `toy`, 60-min soak test, Dual-T4 failover i `dispatch` Stage 1), tako da **oba naloga uđu u 14. decembar sa po ~88–90 CU** (`~175+ CU` ukupno).
   - **Faza IV (14.–18. dec):** **4+ kompletna Dual-T4 zvanična run-a** (`~15 CU` po 4h Dual-T4 run-u → ogroman bezbednosni jastuk od `> 100 CU`!).
   - **Obavezni `logs/cu-ledger.md`:** Beleži početno i završno stanje CU na oba naloga, trajanje i namenu za svako paljenje.
-- **Raspodela po GPU instancama tokom zvaničnih Dual-T4 run-ova:**
-  - **`Colab T4-A` (15.3 GB VRAM, `https://df-l4-a.ig-systems.rs`, `Qwen/Qwen2.5-14B-Instruct-AWQ`, `--dtype half --enforce-eager --gpu-memory-utilization 0.94 --max-model-len 12288`)** → opslužuje **`Builder`** i **`Coordinator`** seat-ove.
-  - **`Colab T4-B` (15.3 GB VRAM, `https://df-l4-b.ig-systems.rs`, Model Familija #2 ≤ 14B AWQ, `vLLM` + `cloudflared`)** → opslužuje **`Spec-Auditor`** i **`Verifier`** seat-ove (druga familija modela hvata slepe tačke prve familije, uz paralelni rad za kraći *delivery time*).
+- **Raspodela po GPU instancama tokom zvaničnih Dual-T4 run-ova (2 nezavisne familije modela, oba ≤ 32B, empirijski verifikovano 7. dec):**
+  - **`Cortex` (`T4-A`, 15.3 GB VRAM, `https://df-l4-a.ig-systems.rs`, `Qwen/Qwen3-14B-AWQ`, `14B`, `--dtype half --enforce-eager --gpu-memory-utilization 0.94 --max-model-len 12288 --tool-call-parser hermes`, `enable_thinking: false`)** → opslužuje **`Coordinator`**, **`Builder`** i fizički slepog **`Spec-Auditor`**-a (jak `14B` kod i pisanje nezavisnih `pytest` testova).
+  - **`Tehnokutak` (`T4-B`, 15.3 GB VRAM, `https://df-l4-b.ig-systems.rs`, `hugging-quants/Meta-Llama-3.1-8B-Instruct-AWQ-INT4`, `8B`, `--dtype half --enforce-eager --gpu-memory-utilization 0.94 --max-model-len 12288 --tool-call-parser llama3_json`)** → opslužuje **`Verifier`** seat (druga nezavisna familija — Meta Llama 3.1, 100% nativni `tool_calls` za `dfmcp_verify` / `dfmcp_seal` na `3–8s/potez`).
 
 ### Lokalni `llm-proxy.mjs` (`http://127.0.0.1:8080/v1`) i zaštita od `usage.py` mina
 
@@ -189,9 +189,10 @@ Dark-Factory/
 - [ ] Potpuno autonomni 4/4 run na `toy` zadatku iz jedne početne poruke + eksport `room.json` + prolaz `harness check` i `harness run --track toy --all --mode isolated`
 - [ ] **[RT-10]** 60-minutni *soak test* sa BAND Desktopom, 4 seat-a, Docker-om, oba Colab browser profila i `gpu-screen-recorder` pod `systemd-inhibit` (merenje RAM-a, swap-a, diska i integriteta snimka)
 
-#### Dan 6 — Petak, 11. decembar: Dual-L4 Stres-Test, `dispatch` Stage 1 i Zamrzavanje Mandata (`~15 CU`, pretežno Nalog #2 radi izjednačavanja salda na ~85/85 CU)
-- [ ] Dual-L4 test sa automatskim gašenjem jednog tunela u letu (bez ručnog diranja `upstreams.json`!), proverom FIFO API fallbacka na identičnom modelu i 3-strike eskalacijom
-- [ ] Probni Stage 1 na istorijskom `dispatch` zadatku radi kalibracije 32k konteksta i tokena
+#### Dan 6 — Petak, 11. decembar: Dual-T4 Stres-Test, System 1 Trijaža (`Laya`), `dispatch` Stage 1 i Zamrzavanje Mandata (`~10–15 CU`)
+- [ ] Dual-T4 test (`Cortex` + `Tehnokutak`) sa automatskim gašenjem jednog tunela u letu (bez ručnog diranja `upstreams.json`!), proverom FIFO fallbacka i 3-strike eskalacijom
+- [ ] **[P2 Bonus — System 1 Decision Layer (`0 CU`)]** Lokalni **`Laya`** (`ModernBERT-large`, `~0.4B`, Apache-2.0, ONNX na CPU bez diranja RTX 3050 VRAM-a) u `factory/src/system1-triage.mjs` + unit testovi: (1) `dfmcp_verify` automatska `choice` trijaža padova (`builder_code_bug` / `offline_build_error` / `auditor_test_bug` / `startup_timeout`), (2) `dfmcp_register_tests` `noul` anti-placeholder provera kvaliteta slepih testova, (3) opcioni adaptivni `enable_thinking` (System 1 ↔ System 2) prekidač u `llm-proxy.mjs` — sve sa *graceful fallback*-om, deklarisano u `FACTORY.md` i mereno u `metrics.json`
+- [ ] Probni Stage 1 na istorijskom `dispatch` zadatku radi kalibracije konteksta i tokena
 - [ ] Zamrzavanje mandata git tagom `mandates-frozen-pre-reveal` pre objave zvaničnog zadatka
 
 ---
