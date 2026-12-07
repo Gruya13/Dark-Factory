@@ -751,6 +751,9 @@ export function createLlmProxyServer({
             compactSystemPrompt: endpoint.compactSystemPrompt || '',
             namespaceMapOut: namespaceMap,
           });
+          if (endpoint.chatTemplateKwargs && typeof endpoint.chatTemplateKwargs === 'object') {
+            chatReq.chat_template_kwargs = endpoint.chatTemplateKwargs;
+          }
           const chatJson = await fetchJsonWithRetries(`${baseUrl}/chat/completions`, chatReq, endpoint);
           const allowedToolNames = new Set(
             (chatReq.tools || []).map((t) => t?.function?.name).filter(Boolean),
