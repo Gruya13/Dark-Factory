@@ -9,4 +9,8 @@ if [[ -z "${DF_SEAT_ROLE:-}" ]]; then
     verifier) export DF_SEAT_ROLE="verifier" ;;
   esac
 fi
-exec codex "$@"
+exec_args=()
+for arg in "$@"; do
+  [[ -n "$arg" ]] && exec_args+=("$arg")
+done
+exec codex "${exec_args[@]}"

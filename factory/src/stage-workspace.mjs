@@ -329,13 +329,18 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
     for (const required of ['Dockerfile', 'RUN.md']) {
       const target = path.join(stageDir, required);
       if (!fs.existsSync(target) || fs.lstatSync(target).isSymbolicLink() || !fs.statSync(target).isFile()) {
-        problems.push(`${stagePrefix}/${required} is missing or not a regular file`);
+        problems.push(`${stagePrefix}/${required} is missing or not a regular file (expected at ${target})`);
       } else {
         const content = fs.readFileSync(target, 'utf8');
         if (!content.trim()) {
-          problems.push(`${stagePrefix}/${required} is empty; write real contents before committing`);
-        } else if (required === 'Dockerfile' && !/^\s*FROM\s+\S+/mi.test(content)) {
-          problems.push(`${stagePrefix}/Dockerfile must contain a valid FROM instruction`);
+          problems.push(`${stagePrefix}/${required} is empty; write real contents at ${target} before committing`);
+        } else if (required === 'Dockerfile') {
+          if (!/^\s*FROM\s+\S+/mi.test(content)) {
+            problems.push(`${stagePrefix}/Dockerfile must contain a valid FROM instruction`);
+          }
+          if (/^\s*RUN\s+.*\b(pip3?\s+install|npm\s+(ci|install)|apt-get\s+(update|install)|apk\s+add)\b/mi.test(content)) {
+            problems.push(`${stagePrefix}/Dockerfile attempts network package install (pip/npm/apt/apk), which fails under offline docker build --network=none; use standard-library runtime (e.g. FROM python:3.12-alpine with http.server) or vendored files`);
+          }
         }
       }
     }
