@@ -88,6 +88,7 @@ trap 'rm -f "$TMP_CONFIG"' EXIT
   printf '[mcp_servers.factory]\n'
   printf 'command = "node"\n'
   printf 'args = ["%s"]\n' "$(toml_escape "$MCP_SCRIPT")"
+  printf 'env_vars = ["DF_SEAT_ROLE"]\n'
   printf 'startup_timeout_sec = 30\n'
   printf 'tool_timeout_sec = 600\n'
   printf 'default_tools_approval_mode = "approve"\n'
