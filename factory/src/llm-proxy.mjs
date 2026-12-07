@@ -179,6 +179,7 @@ export function translateResponsesRequestToChat(
     stripSystemBlocks = false,
     stripNamespacePrefix = false,
     compactSystemPrompt = '',
+    coalesceRoles = false,
     namespaceMapOut = null,
   } = {},
 ) {
@@ -274,9 +275,29 @@ export function translateResponsesRequestToChat(
     }
   }
 
+  // Optionally coalesce consecutive system/user messages for strict chat templates (Mistral, Gemma).
+  let finalMessages = messages;
+  if (coalesceRoles) {
+    finalMessages = [];
+    for (const m of messages) {
+      const prev = finalMessages[finalMessages.length - 1];
+      if (
+        prev
+        && (m.role === 'system' || m.role === 'user')
+        && prev.role === m.role
+        && typeof prev.content === 'string'
+        && typeof m.content === 'string'
+      ) {
+        prev.content = `${prev.content}\n\n${m.content}`;
+      } else {
+        finalMessages.push(m);
+      }
+    }
+  }
+
   const chatPayload = {
     model: upstreamModelOverride || reqBody?.model || 'default',
-    messages,
+    messages: finalMessages,
     stream: false,
   };
 
@@ -749,6 +770,7 @@ export function createLlmProxyServer({
             stripSystemBlocks: Boolean(endpoint.stripSystemBlocks),
             stripNamespacePrefix: Boolean(endpoint.stripNamespacePrefix),
             compactSystemPrompt: endpoint.compactSystemPrompt || '',
+            coalesceRoles: Boolean(endpoint.coalesceRoles),
             namespaceMapOut: namespaceMap,
           });
           if (endpoint.chatTemplateKwargs && typeof endpoint.chatTemplateKwargs === 'object') {
