@@ -361,3 +361,30 @@ test('dark-factory-mcp enforces PRECONDITION_FAILED, PROOF_REQUIRED, and complet
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('dark-factory-mcp scopes exposed tools and enforces ROLE_FORBIDDEN when DF_SEAT_ROLE is set', async () => {
+  const cases = [
+    { role: 'coordinator', expected: ['dfmcp_prepare'], forbidden: 'dfmcp_commit' },
+    { role: 'builder', expected: ['dfmcp_commit'], forbidden: 'dfmcp_prepare' },
+    { role: 'spec-auditor', expected: ['dfmcp_register_tests'], forbidden: 'dfmcp_verify' },
+    { role: 'verifier', expected: ['dfmcp_verify', 'dfmcp_seal'], forbidden: 'dfmcp_register_tests' },
+  ];
+
+  for (const { role, expected, forbidden } of cases) {
+    const client = createMcpClient({ env: { DF_SEAT_ROLE: role } });
+    try {
+      await client.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'role-test', version: '1.0' } });
+      const listed = await client.request('tools/list', {});
+      const names = listed.result.tools.map((t) => t.name);
+      assert.deepEqual(names, expected, `Unexpected tool list for role=${role}`);
+
+      const denied = await client.callTool(forbidden, { stage: 1 });
+      assert.equal(denied.raw.isError, true);
+      assert.equal(denied.payload.ok, false);
+      assert.equal(denied.payload.code, 'ROLE_FORBIDDEN');
+      assert.equal(denied.payload.role, role);
+    } finally {
+      await client.close();
+    }
+  }
+});

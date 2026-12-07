@@ -178,3 +178,37 @@ test('validateSubmissionHygiene rejects forbidden artifacts, out-of-stage edits,
     cleanupTemp(tmpDir);
   }
 });
+
+test('validateSubmissionHygiene rejects empty Dockerfile, invalid Dockerfile without FROM, and empty RUN.md', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ws-empty-'));
+  try {
+    const runRoot = path.join(tmpDir, 'run');
+    const { resultDir, scratchDir } = initRunDirectories({ runRoot });
+    const prep = prepareStageWorkspace({ resultDir, scratchDir, stage: 1 });
+
+    // Empty touch files must be rejected.
+    fs.writeFileSync(path.join(prep.stageDir, 'Dockerfile'), '');
+    fs.writeFileSync(path.join(prep.stageDir, 'RUN.md'), '   \n');
+    const emptyCheck = validateSubmissionHygiene({
+      worktreeDir: prep.builderWorktreeDir,
+      stage: 1,
+      baseCommitSha: prep.baseCommitSha,
+    });
+    assert.equal(emptyCheck.ok, false);
+    assert.match(emptyCheck.problems.join('\n'), /Dockerfile is empty/);
+    assert.match(emptyCheck.problems.join('\n'), /RUN\.md is empty/);
+
+    // Dockerfile without FROM must be rejected.
+    fs.writeFileSync(path.join(prep.stageDir, 'Dockerfile'), '# placeholder only\n');
+    fs.writeFileSync(path.join(prep.stageDir, 'RUN.md'), '# Run\npython app.py\n');
+    const noFromCheck = validateSubmissionHygiene({
+      worktreeDir: prep.builderWorktreeDir,
+      stage: 1,
+      baseCommitSha: prep.baseCommitSha,
+    });
+    assert.equal(noFromCheck.ok, false);
+    assert.match(noFromCheck.problems.join('\n'), /Dockerfile must contain a valid FROM instruction/);
+  } finally {
+    cleanupTemp(tmpDir);
+  }
+});

@@ -133,6 +133,26 @@ export const TOOLS = [
   },
 ];
 
+export const ROLE_ALLOWED_TOOLS = {
+  coordinator: ['dfmcp_prepare'],
+  builder: ['dfmcp_commit'],
+  'spec-auditor': ['dfmcp_register_tests'],
+  verifier: ['dfmcp_verify', 'dfmcp_seal'],
+};
+
+export function getToolsForRole(seatRole) {
+  const role = String(seatRole || '').trim().toLowerCase();
+  if (!role || role === 'all') {
+    return TOOLS;
+  }
+  const allowed = ROLE_ALLOWED_TOOLS[role];
+  if (!allowed) {
+    return TOOLS;
+  }
+  const allowedSet = new Set(allowed);
+  return TOOLS.filter((t) => allowedSet.has(t.name));
+}
+
 export function parseConfig(argv = process.argv.slice(2), env = process.env) {
   const cfg = {
     runRoot: env.DF_RUN_ROOT || '',
@@ -141,6 +161,7 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     track: env.DF_TRACK || '',
     harnessRoot: env.DF_HARNESS_ROOT || '',
     harnessPython: env.DF_HARNESS_PYTHON || 'python3',
+    seatRole: (env.DF_SEAT_ROLE || '').trim().toLowerCase(),
   };
 
   const flagMap = {
@@ -150,6 +171,7 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     '--track': 'track',
     '--harness-root': 'harnessRoot',
     '--harness-python': 'harnessPython',
+    '--role': 'seatRole',
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -693,6 +715,19 @@ async function handleSeal(args, config) {
 export async function handleToolCall(params, config) {
   const name = params?.name;
   const args = params?.arguments ?? {};
+  const role = String(config?.seatRole || '').trim().toLowerCase();
+  if (role && role !== 'all' && ROLE_ALLOWED_TOOLS[role]) {
+    if (!ROLE_ALLOWED_TOOLS[role].includes(name)) {
+      return toolJsonResult({
+        ok: false,
+        code: 'ROLE_FORBIDDEN',
+        role,
+        tool: String(name),
+        allowed_tools: ROLE_ALLOWED_TOOLS[role],
+        error: `Seat role '${role}' is not allowed to call '${String(name)}'. Allowed tools: ${ROLE_ALLOWED_TOOLS[role].join(', ')}`,
+      });
+    }
+  }
   switch (name) {
     case 'dfmcp_prepare':
       return handlePrepare(args, config);
@@ -772,7 +807,7 @@ function startStdioServer() {
             break;
           }
           case 'tools/list': {
-            sendResult(msg.id, { tools: TOOLS });
+            sendResult(msg.id, { tools: getToolsForRole(config.seatRole) });
             break;
           }
           case 'tools/call': {
