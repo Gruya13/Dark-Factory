@@ -338,11 +338,28 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
           if (!/^\s*FROM\s+\S+/mi.test(content)) {
             problems.push(`${stagePrefix}/Dockerfile must contain a valid FROM instruction`);
           }
+          if (!/^\s*(CMD|ENTRYPOINT)\s+/mi.test(content)) {
+            problems.push(`${stagePrefix}/Dockerfile must contain a CMD or ENTRYPOINT to start the service`);
+          }
           if (/^\s*RUN\s+.*\b(pip3?\s+install|npm\s+(ci|install)|apt-get\s+(update|install)|apk\s+add)\b/mi.test(content)) {
             problems.push(`${stagePrefix}/Dockerfile attempts network package install (pip/npm/apt/apk), which fails under offline docker build --network=none; use standard-library runtime (e.g. FROM python:3.12-alpine with http.server) or vendored files`);
           }
         }
       }
+    }
+
+    // Ensure at least one non-empty application source file exists inside stage-<N>/.
+    let hasSourceFile = false;
+    walkFilesAndLinks(stageDir, (fullPath, _relPath, stat, baseName) => {
+      if (hasSourceFile || !stat.isFile() || stat.isSymbolicLink()) return;
+      if (baseName === 'Dockerfile' || baseName === 'RUN.md' || baseName === 'README.md') return;
+      const ext = path.extname(baseName).toLowerCase();
+      if (['.py', '.js', '.mjs', '.cjs', '.ts', '.go', '.rs', '.java', '.rb', '.sh'].includes(ext) && stat.size > 0) {
+        hasSourceFile = true;
+      }
+    });
+    if (!hasSourceFile) {
+      problems.push(`${stagePrefix}/ has no non-empty application source file (e.g. server.py or index.js) at ${stageDir}`);
     }
   }
 
