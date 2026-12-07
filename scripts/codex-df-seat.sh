@@ -9,8 +9,17 @@ if [[ -z "${DF_SEAT_ROLE:-}" ]]; then
     verifier) export DF_SEAT_ROLE="verifier" ;;
   esac
 fi
+if [[ -f "${CODEX_HOME}/seat-models.env" ]]; then
+  # shellcheck disable=SC1091
+  source "${CODEX_HOME}/seat-models.env"
+fi
 exec_args=()
 for arg in "$@"; do
   [[ -n "$arg" ]] && exec_args+=("$arg")
 done
+if [[ -n "${DF_SEAT_MODEL_A:-}" && ( "${DF_SEAT_ROLE:-}" == "coordinator" || "${DF_SEAT_ROLE:-}" == "builder" ) ]]; then
+  exec_args=(-c "model_providers.factory.base_url=\"http://127.0.0.1:8080/model/${DF_SEAT_MODEL_A}/v1\"" "${exec_args[@]}")
+elif [[ -n "${DF_SEAT_MODEL_B:-}" && ( "${DF_SEAT_ROLE:-}" == "spec-auditor" || "${DF_SEAT_ROLE:-}" == "verifier" ) ]]; then
+  exec_args=(-c "model_providers.factory.base_url=\"http://127.0.0.1:8080/model/${DF_SEAT_MODEL_B}/v1\"" "${exec_args[@]}")
+fi
 exec codex "${exec_args[@]}"

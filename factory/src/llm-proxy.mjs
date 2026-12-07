@@ -803,14 +803,22 @@ export function createLlmProxyServer({
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
     const cfg = loadCurrentConfig();
 
-    if (req.method === 'GET' && reqUrl.pathname === '/health') {
+    let pathname = reqUrl.pathname;
+    let routeModelOverride = null;
+    const modelPrefixMatch = pathname.match(/^\/model\/([^/]+)(\/v1\/.*)$/);
+    if (modelPrefixMatch) {
+      routeModelOverride = decodeURIComponent(modelPrefixMatch[1]);
+      pathname = modelPrefixMatch[2];
+    }
+
+    if (req.method === 'GET' && pathname === '/health') {
       const models = Object.keys(cfg?.models || {}).filter((k) => k !== '*');
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok', models }));
       return;
     }
 
-    if (req.method === 'GET' && reqUrl.pathname === '/v1/models') {
+    if (req.method === 'GET' && pathname === '/v1/models') {
       const ids = Object.keys(cfg?.models || {}).filter((k) => k !== '*');
       const data = ids.map((id) => ({ id, object: 'model', created: 0, owned_by: 'dark-factory' }));
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -820,7 +828,7 @@ export function createLlmProxyServer({
 
     if (
       req.method === 'POST'
-      && (reqUrl.pathname === '/v1/responses' || reqUrl.pathname === '/v1/chat/completions')
+      && (pathname === '/v1/responses' || pathname === '/v1/chat/completions')
     ) {
       const requestId = `req_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
       const startedAt = Date.now();
@@ -833,9 +841,9 @@ export function createLlmProxyServer({
         return;
       }
 
-      const requestedModel = body.model || 'default';
+      const requestedModel = routeModelOverride || body.model || 'default';
       const route = resolveModelRoute(cfg, requestedModel);
-      const incomingMode = reqUrl.pathname === '/v1/responses' ? 'responses' : 'chat';
+      const incomingMode = pathname === '/v1/responses' ? 'responses' : 'chat';
 
       if (!route) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
