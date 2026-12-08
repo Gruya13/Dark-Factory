@@ -458,8 +458,20 @@ async function handleRegisterTests(args, config) {
       ok: false,
       code: 'PRECONDITION_FAILED',
       stage: args.stage,
-      error: `Test files in ${sourceDir} must contain at least one "def test_" definition`,
+      error: `Test files in ${sourceDir} must contain at least one synchronous "def test_" definition`,
     });
+  }
+
+  for (const rel of sourceTestFiles) {
+    const content = fs.readFileSync(path.join(sourceDir, rel), 'utf8');
+    if (/\basync\s+def\s+test_|pytest\.mark\.asyncio/.test(content)) {
+      return toolJsonResult({
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        stage: args.stage,
+        error: `ACTION_REQUIRED: ${rel} uses async def / pytest.mark.asyncio, which is NOT supported (pytest-asyncio is not installed in the runner). Rewrite ${path.join(sourceDir, rel)} using SYNCHRONOUS def test_*() functions with httpx.Client and concurrent.futures.ThreadPoolExecutor, then call dfmcp_register_tests again.`,
+      });
+    }
   }
 
   if (path.resolve(sourceDir) !== path.resolve(targetChecksDir)) {
