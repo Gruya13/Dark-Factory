@@ -15,7 +15,7 @@ function compactBandDeveloperPrompt(rawText) {
     return rawText;
   }
 
-  const briefingMatch = rawText.match(/## Operator briefing\b[\s\S]*?(?=\n## |\nRoom context at session start:|$)/);
+  const briefingMatch = rawText.match(/## Operator briefing\b[\s\S]*?(?=\n## Band |\n## Room |\nRoom context at session start:|$)/);
   if (!briefingMatch) {
     return rawText;
   }
