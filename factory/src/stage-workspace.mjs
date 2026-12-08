@@ -348,14 +348,27 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
       }
     }
 
-    // Ensure at least one non-empty application source file exists inside stage-<N>/.
+    // Ensure at least one non-empty application source file exists inside stage-<N>/,
+    // and syntax-check any Python source files immediately before committing.
     let hasSourceFile = false;
-    walkFilesAndLinks(stageDir, (fullPath, _relPath, stat, baseName) => {
-      if (hasSourceFile || !stat.isFile() || stat.isSymbolicLink()) return;
+    walkFilesAndLinks(stageDir, (fullPath, relPath, stat, baseName) => {
+      if (!stat.isFile() || stat.isSymbolicLink()) return;
       if (baseName === 'Dockerfile' || baseName === 'RUN.md' || baseName === 'README.md') return;
       const ext = path.extname(baseName).toLowerCase();
       if (['.py', '.js', '.mjs', '.cjs', '.ts', '.go', '.rs', '.java', '.rb', '.sh'].includes(ext) && stat.size > 0) {
         hasSourceFile = true;
+      }
+      if (ext === '.py' && stat.size > 0) {
+        try {
+          execFileSync('python3', ['-m', 'py_compile', fullPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+        } catch (err) {
+          const stderr = String(err.stderr || err.message || '').trim().slice(0, 300);
+          problems.push(`Python syntax error in ${stagePrefix}/${relPath}: ${stderr}. Fix it and call dfmcp_commit again.`);
+        }
+        const pyText = fs.readFileSync(fullPath, 'utf8');
+        if (/\bos\.environ\b|\bos\.getenv\b/.test(pyText) && !/^\s*(?:import\s+os\b|from\s+os\s+import\b)/m.test(pyText)) {
+          problems.push(`${stagePrefix}/${relPath} uses os.environ/os.getenv without importing os; add "import os" at the top of the file.`);
+        }
       }
     });
     if (!hasSourceFile) {

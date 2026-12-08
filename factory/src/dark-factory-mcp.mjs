@@ -360,6 +360,7 @@ async function handlePrepare(args, config) {
   });
 
   let builderSpecPath = null;
+  let specText = null;
   if (config.specDir) {
     const specSource = path.join(path.resolve(config.specDir), `stage-${args.stage}.md`);
     if (fs.existsSync(specSource) && fs.statSync(specSource).isFile()) {
@@ -368,6 +369,7 @@ async function handlePrepare(args, config) {
       fs.copyFileSync(specSource, path.join(specDestDir, `stage-${args.stage}.md`));
       builderSpecPath = path.join(dirs.worktreesDir, `stage-${args.stage}-spec.md`);
       fs.copyFileSync(specSource, builderSpecPath);
+      specText = fs.readFileSync(specSource, 'utf8').trim();
     }
   }
 
@@ -378,6 +380,7 @@ async function handlePrepare(args, config) {
     stageDir: prepared.stageDir,
     auditorDir: prepared.auditorDir,
     ...(builderSpecPath ? { builderSpecPath } : {}),
+    ...(specText ? { specText } : {}),
     baseCommitSha: prepared.baseCommitSha,
   });
 }
