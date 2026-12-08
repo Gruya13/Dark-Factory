@@ -371,6 +371,10 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
     if (FORBIDDEN_INTERNAL_NAMES.has(baseName)) {
       problems.push(`Forbidden internal factory artifact present in submission tree: ${relPath}`);
     }
+    if (/^stage-[1-4]-spec\.md$/i.test(baseName)) {
+      const realSpec = path.resolve(absWorktree, '..', `stage-${stage}-spec.md`);
+      problems.push(`Do NOT create ${relPath} inside ${stagePrefix}/; delete it and read the REAL specification at ${realSpec} via cat ${realSpec}`);
+    }
 
     if (/^stage-[1-4]$/.test(parts[0]) && parts.length > 1) {
       if (baseName === '.git') {

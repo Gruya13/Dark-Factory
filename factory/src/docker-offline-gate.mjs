@@ -153,8 +153,12 @@ async function waitHealthyInsideNetwork({
   const probeScript = [
     'import httpx, sys',
     `r = httpx.get(${JSON.stringify(`${baseUrl}/health`)}, timeout=2.0)`,
-    "sys.exit(0 if r.status_code == 200 and isinstance(r.json(), dict) and r.json().get('status') == 'ok' else 1)",
-  ].join('; ');
+    'ok = False',
+    'try:\n    d = r.json()\n    ok = (r.status_code == 200 and isinstance(d, dict) and d.get("status") == "ok")\nexcept Exception:\n    ok = False',
+    'if ok:\n    sys.exit(0)',
+    'print(f\'expected HTTP 200 JSON {{"status":"ok"}}, got HTTP {r.status_code} body={r.text[:160]}\', file=sys.stderr)',
+    'sys.exit(1)',
+  ].join('\n');
 
   while (Date.now() < deadline) {
     if (!(await isContainerRunning(containerName))) {
