@@ -45,6 +45,113 @@ function compactIncomingBandMessage(rawText) {
   return rawText;
 }
 
+function estimateMessageTokens(msg) {
+  if (!msg || typeof msg !== 'object') return 0;
+  let chars = 0;
+  if (typeof msg.content === 'string') {
+    chars += msg.content.length;
+  } else if (msg.content != null) {
+    chars += JSON.stringify(msg.content).length;
+  }
+  if (Array.isArray(msg.tool_calls)) {
+    chars += JSON.stringify(msg.tool_calls).length;
+  }
+  return Math.ceil(chars / 3.2) + 8;
+}
+
+export function compactMessagesToTokenBudget(messages, tools, maxContextTokens) {
+  if (!Number.isInteger(maxContextTokens) || maxContextTokens <= 0 || !Array.isArray(messages) || messages.length === 0) {
+    return messages;
+  }
+
+  const toolsTokens = Array.isArray(tools) && tools.length > 0
+    ? Math.ceil(JSON.stringify(tools).length / 3.2) + 32
+    : 0;
+
+  const totalTokens = (arr) => toolsTokens + arr.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
+
+  let working = messages.map((m) => ({ ...m }));
+  if (totalTokens(working) <= maxContextTokens) {
+    return working;
+  }
+
+  // Pass 1: Compact older tool outputs (anything before the last 6 messages).
+  const recentCutoff = Math.max(0, working.length - 6);
+  for (let i = 0; i < recentCutoff; i += 1) {
+    const m = working[i];
+    if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > 320) {
+      m.content = `${m.content.slice(0, 200)}\n... [older tool output compacted by llm-proxy]`;
+    }
+  }
+  if (totalTokens(working) <= maxContextTokens) {
+    return working;
+  }
+
+  // Pass 2: Split pinned leading system messages from conversation groups,
+  // keeping assistant(tool_calls) + matching tool outputs atomic so tool pairing never breaks.
+  const pinnedSystem = [];
+  let idx = 0;
+  while (idx < working.length && working[idx].role === 'system') {
+    pinnedSystem.push(working[idx]);
+    idx += 1;
+  }
+
+  const groups = [];
+  while (idx < working.length) {
+    const m = working[idx];
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      const grp = [m];
+      idx += 1;
+      while (idx < working.length && working[idx].role === 'tool') {
+        grp.push(working[idx]);
+        idx += 1;
+      }
+      groups.push(grp);
+    } else {
+      groups.push([m]);
+      idx += 1;
+    }
+  }
+
+  let droppedCount = 0;
+  const noticeMsg = () => ({
+    role: 'user',
+    content: `[llm-proxy: ${droppedCount} earlier turn(s) compacted to stay within ${maxContextTokens}-token context budget. Continue from the latest messages below.]`,
+  });
+
+  const buildCandidate = () => {
+    const flat = [...pinnedSystem];
+    if (droppedCount > 0) {
+      // Keep first user message (environment context) if it wasn't dropped, then notice, then rest.
+      if (groups.length > 1 && groups[0].length === 1 && groups[0][0].role === 'user') {
+        flat.push(...groups[0], noticeMsg());
+        for (let g = 1; g < groups.length; g += 1) flat.push(...groups[g]);
+      } else {
+        flat.push(noticeMsg());
+        for (const grp of groups) flat.push(...grp);
+      }
+    } else {
+      for (const grp of groups) flat.push(...grp);
+    }
+    return flat;
+  };
+
+  while (totalTokens(buildCandidate()) > maxContextTokens && groups.length > 2) {
+    // Prefer keeping groups[0] if it's the initial user environment message, dropping index 1 first.
+    const dropIdx = (groups[0].length === 1 && groups[0][0].role === 'user' && groups.length > 2) ? 1 : 0;
+    groups.splice(dropIdx, 1);
+    droppedCount += 1;
+  }
+
+  // If still over budget with 2 groups left and groups[0] is large, drop groups[0] too.
+  if (totalTokens(buildCandidate()) > maxContextTokens && groups.length > 1) {
+    groups.shift();
+    droppedCount += 1;
+  }
+
+  return buildCandidate();
+}
+
 function extractBalancedJsonCandidates(text) {
   const candidates = [];
   let depth = 0;
@@ -191,6 +298,7 @@ export function translateResponsesRequestToChat(
     stripNamespacePrefix = false,
     compactSystemPrompt = '',
     coalesceRoles = false,
+    maxContextTokens = 0,
     namespaceMapOut = null,
   } = {},
 ) {
@@ -357,6 +465,14 @@ export function translateResponsesRequestToChat(
         chatPayload.tool_choice = reqBody.tool_choice;
       }
     }
+  }
+
+  if (Number.isInteger(maxContextTokens) && maxContextTokens > 0) {
+    chatPayload.messages = compactMessagesToTokenBudget(
+      chatPayload.messages,
+      chatPayload.tools || [],
+      maxContextTokens,
+    );
   }
 
   if (typeof reqBody?.temperature === 'number') {
@@ -785,6 +901,7 @@ export function createLlmProxyServer({
             stripNamespacePrefix: Boolean(endpoint.stripNamespacePrefix),
             compactSystemPrompt: endpoint.compactSystemPrompt || '',
             coalesceRoles: Boolean(endpoint.coalesceRoles),
+            maxContextTokens: Number.isInteger(endpoint.maxContextTokens) ? endpoint.maxContextTokens : 0,
             namespaceMapOut: namespaceMap,
           });
           if (endpoint.chatTemplateKwargs && typeof endpoint.chatTemplateKwargs === 'object') {

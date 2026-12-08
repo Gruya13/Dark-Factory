@@ -255,6 +255,17 @@ test('dark-factory-mcp enforces PRECONDITION_FAILED, PROOF_REQUIRED, and complet
     assert.equal(noDefTest.payload.code, 'PRECONDITION_FAILED');
     fs.rmSync(path.join(auditorChecks, 'test_empty.py'));
 
+    // Async pytest tests must be rejected immediately (pytest-asyncio is not installed in runner).
+    fs.writeFileSync(
+      path.join(auditorChecks, 'test_async_bad.py'),
+      'import pytest\n@pytest.mark.asyncio\nasync def test_bad():\n    assert True\n',
+    );
+    const asyncBad = await client.callTool('dfmcp_register_tests', { stage: 1, clauses_count: 1 });
+    assert.equal(asyncBad.payload.ok, false);
+    assert.equal(asyncBad.payload.code, 'PRECONDITION_FAILED');
+    assert.match(asyncBad.payload.error, /pytest-asyncio/);
+    fs.rmSync(path.join(auditorChecks, 'test_async_bad.py'));
+
     // 5. Register a failing test, run verify -> fails with <=25-line distilled logs -> seal must return PROOF_REQUIRED
     fs.writeFileSync(
       path.join(auditorChecks, 'test_stage1.py'),
@@ -271,12 +282,25 @@ test('dark-factory-mcp enforces PRECONDITION_FAILED, PROOF_REQUIRED, and complet
     assert.deepEqual(regFail.payload.test_files, ['test_stage1.py']);
     assert.match(regFail.payload.spec_tests_sha256, /^[0-9a-f]{64}$/);
 
-    const verifyFail = await client.callTool('dfmcp_verify', { stage: 1, commit_sha: commitSha });
+    const verifyFail = await client.callTool('dfmcp_verify', {
+      stage: 1,
+      commit_sha: commitSha,
+      spec_tests_sha256: regFail.payload.spec_tests_sha256,
+    });
     assert.equal(verifyFail.payload.ok, false);
     assert.equal(verifyFail.payload.failure_phase, 'suites');
     assert.ok(verifyFail.payload.distilled_logs.length > 0);
     const failLogLines = verifyFail.payload.distilled_logs.split('\n').filter((l) => l.trim().length > 0);
     assert.ok(failLogLines.length <= 25, `Expected <=25 distilled lines, got ${failLogLines.length}`);
+
+    // Re-verifying the exact same failing (commit_sha, spec_tests_sha256) must return instant ALREADY_FAILED.
+    const verifyRepeat = await client.callTool('dfmcp_verify', {
+      stage: 1,
+      commit_sha: commitSha,
+      spec_tests_sha256: regFail.payload.spec_tests_sha256,
+    });
+    assert.equal(verifyRepeat.payload.ok, false);
+    assert.equal(verifyRepeat.payload.code, 'ALREADY_FAILED');
 
     const sealAfterFail = await client.callTool('dfmcp_seal', {
       stage: 1,

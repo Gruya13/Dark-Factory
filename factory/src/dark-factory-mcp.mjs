@@ -559,6 +559,20 @@ async function handleVerify(args, config) {
   }
 
   const specTestsSha256 = state.spec_tests_sha256;
+  const existingVerdict = state.verifications?.[verdictKey(resolvedSha, specTestsSha256)];
+  if (existingVerdict && existingVerdict.ok === false) {
+    return toolJsonResult({
+      ok: false,
+      code: 'ALREADY_FAILED',
+      stage: args.stage,
+      commit_sha: resolvedSha,
+      spec_tests_sha256: specTestsSha256,
+      failure_phase: existingVerdict.failure_phase,
+      error: `ALREADY_FAILED: You already verified commit ${resolvedSha} against tests ${specTestsSha256} and it failed (${existingVerdict.failure_phase}). Do NOT call dfmcp_verify or dfmcp_seal again until Builder sends a NEW commit_sha or Spec-Auditor updates tests. Reply 'Done.' now and end your turn.`,
+      distilled_logs: existingVerdict.distilled_logs,
+    });
+  }
+
   const tmpWorktree = fs.mkdtempSync(path.join(os.tmpdir(), `df-verify-s${args.stage}-`));
   let isolatedRes = null;
   let officialRes = null;

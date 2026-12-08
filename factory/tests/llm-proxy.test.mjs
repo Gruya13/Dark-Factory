@@ -577,3 +577,85 @@ test('compacts Band developer boilerplate while keeping Operator briefing and re
   assert.equal(rejected.output[0].type, 'message');
   assert.match(rejected.output[0].content[0].text, /evil_unknown_tool/);
 });
+
+test('preserves ## Operating Rules inside Operator briefing, strips jam_no_reply incoming boilerplate, and compacts long conversations under maxContextTokens without breaking tool pairs', () => {
+  const developerPrompt = [
+    'You are running inside Band, a multi-participant chat runtime.',
+    '## Operator briefing',
+    '# Role: Builder',
+    'You build offline services.',
+    '## Operating Rules',
+    '1. Always read ./stage-N-spec.md first.',
+    '2. Never use pip install.',
+    '## Band access on this computer',
+    'Huge band access boilerplate... ' + 'x'.repeat(2000),
+    '- you are the local Band agent: df14-builder',
+    'Room context at session start:',
+    '- participants: df14-coordinator, df14-builder',
+  ].join('\n');
+
+  const incomingBandMsg = [
+    '[INCOMING BAND MESSAGE]',
+    'Explicitly settle this message with exactly one `jam_reply_to_message` or `jam_no_reply` action before the turn ends.',
+    'Lots of settlement rules...',
+    '<band-message id="m1" from="owner/df14-coordinator">',
+    '@owner/df14-builder Start Stage 1.',
+    '</band-message>',
+  ].join('\n');
+
+  const input = [
+    { type: 'message', role: 'developer', content: [{ type: 'input_text', text: developerPrompt }] },
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context><cwd>/tmp/wt</cwd></environment_context>' }] },
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: incomingBandMsg }] },
+  ];
+
+  // Add 18 bulky tool-call turns (~14,000+ tokens) to force sliding-window compaction.
+  for (let i = 1; i <= 18; i += 1) {
+    input.push({
+      type: 'function_call',
+      call_id: `call_${i}`,
+      name: 'exec_command',
+      arguments: JSON.stringify({ cmd: `cat stage-1/file_${i}.py` }),
+    });
+    input.push({
+      type: 'function_call_output',
+      call_id: `call_${i}`,
+      output: `FILE_${i}_CONTENT ` + 'a'.repeat(2400),
+    });
+  }
+
+  const chatReq = translateResponsesRequestToChat(
+    { input, tools: [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }] },
+    'qwen3-14b',
+    {
+      compactSystemPrompt: 'Compact system.',
+      maxContextTokens: 3000,
+    },
+  );
+
+  // 1. Operating Rules preserved; Band access stripped.
+  const devMsg = chatReq.messages.find((m) => m.role === 'system' && m.content.includes('## Operator briefing'));
+  assert.ok(devMsg, 'Expected Operator briefing system message');
+  assert.match(devMsg.content, /## Operating Rules/);
+  assert.match(devMsg.content, /Always read \.\/stage-N-spec\.md first/);
+  assert.doesNotMatch(devMsg.content, /Band access on this computer/);
+
+  // 2. Incoming Band settlement boilerplate stripped.
+  const allText = JSON.stringify(chatReq.messages);
+  assert.doesNotMatch(allText, /Explicitly settle this message with exactly one/);
+
+  // 3. Compacted strictly under budget, keeping latest tool turn intact and zero orphaned tool messages.
+  assert.ok(allText.length < 3000 * 4, `Expected compacted payload under budget, got ${allText.length} chars`);
+  assert.match(allText, /FILE_18_CONTENT/, 'Latest tool output must be preserved');
+  assert.match(allText, /compacted to stay within 3000-token context budget/);
+
+  for (let i = 0; i < chatReq.messages.length; i += 1) {
+    if (chatReq.messages[i].role === 'tool') {
+      const prev = chatReq.messages[i - 1];
+      assert.ok(
+        prev && (prev.role === 'tool' || (prev.role === 'assistant' && Array.isArray(prev.tool_calls))),
+        `Orphaned tool message at index ${i}`,
+      );
+    }
+  }
+});
