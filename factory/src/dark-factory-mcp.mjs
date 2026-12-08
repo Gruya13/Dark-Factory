@@ -472,6 +472,22 @@ async function handleRegisterTests(args, config) {
         error: `ACTION_REQUIRED: ${rel} uses async def / pytest.mark.asyncio, which is NOT supported (pytest-asyncio is not installed in the runner). Rewrite ${path.join(sourceDir, rel)} using SYNCHRONOUS def test_*() functions with httpx.Client and concurrent.futures.ThreadPoolExecutor, then call dfmcp_register_tests again.`,
       });
     }
+    if (!/\bplaywright\b/.test(content) && /\b(?:resp|response|res|r)\.status\b(?!_code)/.test(content)) {
+      return toolJsonResult({
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        stage: args.stage,
+        error: `ACTION_REQUIRED: ${rel} uses .status on an httpx response, which raises AttributeError. httpx uses .status_code (NOT .status)! Replace .status with .status_code in ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
+      });
+    }
+    if (/\bpage\.status\b/.test(content)) {
+      return toolJsonResult({
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        stage: args.stage,
+        error: `ACTION_REQUIRED: ${rel} uses page.status, which raises AttributeError in Playwright (use resp = page.goto(...); resp.status, or remove Playwright if the stage is API-only). Fix ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
+      });
+    }
   }
 
   if (path.resolve(sourceDir) !== path.resolve(targetChecksDir)) {
@@ -496,12 +512,30 @@ async function handleRegisterTests(args, config) {
   };
   writeStageState(dirs.scratchDir, args.stage, nextState);
 
+  const wsMetaPath = path.join(dirs.scratchDir, `stage-${args.stage}-workspace.json`);
+  let builderCommitSha = null;
+  if (fs.existsSync(wsMetaPath)) {
+    try {
+      const wsMeta = JSON.parse(fs.readFileSync(wsMetaPath, 'utf8'));
+      const branchHead = git(dirs.resultDir, ['rev-parse', '--verify', `builder/stage-${args.stage}`], { allowFail: true });
+      if (branchHead && branchHead !== wsMeta.baseCommitSha) {
+        builderCommitSha = branchHead;
+      }
+    } catch {
+      // ignore metadata read errors
+    }
+  }
+
   return toolJsonResult({
     ok: true,
     stage: args.stage,
     clauses_count: args.clauses_count,
     test_files: registeredTestFiles,
     spec_tests_sha256: specTestsSha256,
+    ...(builderCommitSha ? {
+      builder_commit_sha: builderCommitSha,
+      next_action: `Builder ALREADY committed ${builderCommitSha} for Stage ${args.stage}! Send BOTH commit_sha=${builderCommitSha} and spec_tests_sha256=${specTestsSha256} directly to the Verifier seat via jam_send so Verifier runs dfmcp_verify immediately.`,
+    } : {}),
   });
 }
 
