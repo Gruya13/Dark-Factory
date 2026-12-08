@@ -363,7 +363,10 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
           execFileSync('python3', ['-m', 'py_compile', fullPath], { stdio: ['ignore', 'pipe', 'pipe'] });
         } catch (err) {
           const stderr = String(err.stderr || err.message || '').trim().slice(0, 300);
-          problems.push(`Python syntax error in ${stagePrefix}/${relPath}: ${stderr}. Fix it and call dfmcp_commit again.`);
+          const hint = stderr.includes('prior to global declaration')
+            ? ' Hint: put ONE "global <name>" on the very first line of the function (never inside if/elif branches), or store mutable state on a class/dict.'
+            : '';
+          problems.push(`Python syntax error in ${stagePrefix}/${relPath}: ${stderr}.${hint} Fix it and call dfmcp_commit again.`);
         }
         const pyText = fs.readFileSync(fullPath, 'utf8');
         if (/\bos\.environ\b|\bos\.getenv\b/.test(pyText) && !/^\s*(?:import\s+os\b|from\s+os\s+import\b)/m.test(pyText)) {
