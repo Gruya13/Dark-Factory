@@ -534,12 +534,15 @@ async function handleVerify(args, config) {
     allowFail: true,
   });
   if (!resolvedSha) {
+    const looksLikeSpecHash = args.commit_sha === state.spec_tests_sha256 || args.commit_sha.length === 64;
     return toolJsonResult({
       ok: false,
       code: 'INVALID_COMMIT',
       stage: args.stage,
       commit_sha: args.commit_sha,
-      error: `Commit ${args.commit_sha} does not exist in ${dirs.resultDir}`,
+      error: looksLikeSpecHash
+        ? `WAIT_FOR_BUILDER: ${args.commit_sha} is spec_tests_sha256 (NOT a Builder git commit_sha). Do NOT message Spec-Auditor and do NOT call dfmcp_verify again until Builder sends a 40-char git commit_sha from dfmcp_commit. Reply 'Waiting for Builder.' now and end your turn.`
+        : `Commit ${args.commit_sha} does not exist in ${dirs.resultDir}. Wait for Builder to send a real 40-char commit_sha from dfmcp_commit.`,
     });
   }
 
