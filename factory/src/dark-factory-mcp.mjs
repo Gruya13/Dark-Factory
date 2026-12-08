@@ -494,7 +494,7 @@ async function handleRegisterTests(args, config) {
 }
 
 async function handleVerify(args, config) {
-  assertAllowedKeys(args, ['stage', 'commit_sha'], 'dfmcp_verify');
+  assertAllowedKeys(args, ['stage', 'commit_sha', 'spec_tests_sha256'], 'dfmcp_verify');
   assertStage(args.stage, 'dfmcp_verify');
   assertNonEmptyString(args.commit_sha, 'commit_sha', 'dfmcp_verify');
 
