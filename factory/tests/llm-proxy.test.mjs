@@ -13,6 +13,7 @@ import {
   formatResponsesSseStream,
   createLlmProxyServer,
   buildUsageJsonFromLogs,
+  parseChatSseToCompletion,
 } from '../src/llm-proxy.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -658,4 +659,31 @@ test('preserves ## Operating Rules inside Operator briefing, strips jam_no_reply
       );
     }
   }
+});
+
+test('parseChatSseToCompletion reassembles multi-chunk SSE tool_calls and usage cleanly', () => {
+  const sse = [
+    'data: {"id":"chatcmpl-sse1","model":"qwen3-14b","created":1700000000,"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"exec_command","arguments":"{\\"cmd\\":"}}]}}]}',
+    '',
+    'data: {"id":"chatcmpl-sse1","model":"qwen3-14b","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":" \\"ls -la\\"}"}}]}}]}',
+    '',
+    'data: {"id":"chatcmpl-sse1","model":"qwen3-14b","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}',
+    '',
+    'data: {"id":"chatcmpl-sse1","model":"qwen3-14b","choices":[],"usage":{"prompt_tokens":3456,"completion_tokens":42,"total_tokens":3498}}',
+    '',
+    'data: [DONE]',
+    '',
+  ].join('\n');
+
+  const comp = parseChatSseToCompletion(sse, 'qwen3-14b');
+  assert.equal(comp.id, 'chatcmpl-sse1');
+  assert.equal(comp.model, 'qwen3-14b');
+  assert.equal(comp.choices[0].finish_reason, 'tool_calls');
+  assert.equal(comp.choices[0].message.content, null);
+  assert.equal(comp.choices[0].message.tool_calls.length, 1);
+  assert.equal(comp.choices[0].message.tool_calls[0].id, 'call_1');
+  assert.equal(comp.choices[0].message.tool_calls[0].function.name, 'exec_command');
+  assert.deepEqual(JSON.parse(comp.choices[0].message.tool_calls[0].function.arguments), { cmd: 'ls -la' });
+  assert.equal(comp.usage.prompt_tokens, 3456);
+  assert.equal(comp.usage.completion_tokens, 42);
 });

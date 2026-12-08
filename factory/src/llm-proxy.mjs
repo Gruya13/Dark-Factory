@@ -733,6 +733,87 @@ function parseRetryAfterMs(headerVal, fallbackMs, maxRetryAfterMs) {
   return fallbackMs;
 }
 
+export function parseChatSseToCompletion(sseText, fallbackModel = 'default') {
+  let id = `chatcmpl_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  let model = fallbackModel;
+  let created = Math.floor(Date.now() / 1000);
+  let role = 'assistant';
+  let content = '';
+  let finishReason = 'stop';
+  let usage = null;
+  const toolCallsByIndex = new Map();
+
+  for (const rawLine of String(sseText || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === '[DONE]') continue;
+    let chunk;
+    try {
+      chunk = JSON.parse(data);
+    } catch {
+      continue;
+    }
+    if (chunk.id) id = chunk.id;
+    if (chunk.model) model = chunk.model;
+    if (typeof chunk.created === 'number') created = chunk.created;
+    if (chunk.usage && typeof chunk.usage === 'object') {
+      usage = chunk.usage;
+    }
+    const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : null;
+    if (!choice) continue;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+    const delta = choice.delta;
+    if (!delta || typeof delta !== 'object') continue;
+    if (delta.role) role = delta.role;
+    if (typeof delta.content === 'string') content += delta.content;
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = Number.isInteger(tc.index) ? tc.index : toolCallsByIndex.size;
+        let entry = toolCallsByIndex.get(idx);
+        if (!entry) {
+          entry = {
+            id: tc.id || `call_${crypto.randomUUID().replaceAll('-', '').slice(0, 10)}`,
+            type: tc.type || 'function',
+            function: { name: '', arguments: '' },
+          };
+          toolCallsByIndex.set(idx, entry);
+        }
+        if (tc.id) entry.id = tc.id;
+        if (tc.type) entry.type = tc.type;
+        if (tc.function?.name) entry.function.name += tc.function.name;
+        if (typeof tc.function?.arguments === 'string') {
+          entry.function.arguments += tc.function.arguments;
+        }
+      }
+    }
+  }
+
+  const toolCalls = [...toolCallsByIndex.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, v]) => v);
+
+  const message = {
+    role,
+    content: content.length > 0 ? content : (toolCalls.length > 0 ? null : ''),
+  };
+  if (toolCalls.length > 0) {
+    message.tool_calls = toolCalls;
+  }
+
+  const result = {
+    id,
+    object: 'chat.completion',
+    created,
+    model,
+    choices: [{ index: 0, message, finish_reason: finishReason }],
+  };
+  if (usage) {
+    result.usage = usage;
+  }
+  return result;
+}
+
 async function fetchJsonWithRetries(url, payload, endpoint) {
   const maxRetries = Number.isInteger(endpoint.maxRetries) ? endpoint.maxRetries : 1;
   const retryBaseMs = Number.isFinite(endpoint.retryBaseMs) ? endpoint.retryBaseMs : 200;
@@ -758,7 +839,11 @@ async function fetchJsonWithRetries(url, payload, endpoint) {
       clearTimeout(timer);
 
       if (resp.ok) {
+        const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
         const text = await resp.text();
+        if (payload?.stream === true && (contentType.includes('text/event-stream') || text.trimStart().startsWith('data:'))) {
+          return parseChatSseToCompletion(text, payload.model);
+        }
         return JSON.parse(text);
       }
 
@@ -906,6 +991,10 @@ export function createLlmProxyServer({
           });
           if (endpoint.chatTemplateKwargs && typeof endpoint.chatTemplateKwargs === 'object') {
             chatReq.chat_template_kwargs = endpoint.chatTemplateKwargs;
+          }
+          if (endpoint.streamUpstream === true) {
+            chatReq.stream = true;
+            chatReq.stream_options = { include_usage: true };
           }
           const chatJson = await fetchJsonWithRetries(`${baseUrl}/chat/completions`, chatReq, endpoint);
           const allowedToolNames = new Set(
