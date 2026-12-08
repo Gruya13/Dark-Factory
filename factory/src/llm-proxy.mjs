@@ -836,11 +836,11 @@ async function fetchJsonWithRetries(url, payload, endpoint) {
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
-      clearTimeout(timer);
 
       if (resp.ok) {
         const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
         const text = await resp.text();
+        clearTimeout(timer);
         if (payload?.stream === true && (contentType.includes('text/event-stream') || text.trimStart().startsWith('data:'))) {
           return parseChatSseToCompletion(text, payload.model);
         }
@@ -848,6 +848,7 @@ async function fetchJsonWithRetries(url, payload, endpoint) {
       }
 
       const errText = await resp.text().catch(() => '');
+      clearTimeout(timer);
       const err = new Error(`Upstream HTTP ${resp.status}: ${errText.slice(0, 300)}`);
       err.status = resp.status;
       lastErr = err;
@@ -995,6 +996,9 @@ export function createLlmProxyServer({
           if (endpoint.streamUpstream === true) {
             chatReq.stream = true;
             chatReq.stream_options = { include_usage: true };
+          }
+          if (chatReq.max_tokens === undefined) {
+            chatReq.max_tokens = Number.isInteger(endpoint.maxTokens) ? endpoint.maxTokens : 2048;
           }
           const chatJson = await fetchJsonWithRetries(`${baseUrl}/chat/completions`, chatReq, endpoint);
           const allowedToolNames = new Set(
