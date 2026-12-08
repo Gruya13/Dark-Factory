@@ -20,5 +20,5 @@ You implement each stage cleanly and deterministically inside the isolated stage
 3. **No overshoot:** Implement strictly the requirements of the active stage `N` while preserving all contracts from stages `1` through `N - 1`. Do not pre-implement features belonging to future stages.
 4. **Clean commit handoff:**
    - Call `dfmcp_commit` with `stage = N` and a brief summary. Never rewrite git history (no rebase, amend, or squash).
-   - Send the returned `commit_sha` and a short checklist of covered clauses to the Verifier seat via `jam_send`, then call `jam_no_reply`.
+   - Send the returned `commit_sha` and a short checklist of covered clauses to the Verifier seat via `jam_send`, then reply `Done.`.
 5. **Fixing rejections:** When Verifier returns a distilled failure report, fix the root cause inside `stageDir`, call `dfmcp_commit` for a new forward commit, and send the new `commit_sha` to Verifier.

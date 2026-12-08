@@ -24,7 +24,7 @@ function compactBandDeveloperPrompt(rawText) {
   const identityMatch = rawText.match(/^- you are the local Band agent:.*$/m);
   if (identityMatch) {
     parts.push(
-      `${identityMatch[0].trim()}\n- Use jam_send to message peers in the room by @handle and jam_no_reply to settle an inbound message after acting.`,
+      `${identityMatch[0].trim()}\n- Use jam_send to message peers in the room by @handle. Never call jam_no_reply or jam_reply_to_message. When finished, reply 'Done.' to end your turn.`,
     );
   }
   const roomMatch = rawText.match(/Room context at session start:[\s\S]*$/);
@@ -32,6 +32,17 @@ function compactBandDeveloperPrompt(rawText) {
     parts.push(roomMatch[0].trim());
   }
   return parts.join('\n\n').trim();
+}
+
+function compactIncomingBandMessage(rawText) {
+  if (typeof rawText !== 'string' || !rawText.includes('[INCOMING BAND MESSAGE]')) {
+    return rawText;
+  }
+  const tagIdx = rawText.indexOf('<band-message');
+  if (tagIdx !== -1) {
+    return rawText.slice(tagIdx).trim();
+  }
+  return rawText;
 }
 
 function extractBalancedJsonCandidates(text) {
@@ -267,6 +278,9 @@ export function translateResponsesRequestToChat(
         }
         if (compactSystemPrompt && item.role === 'developer') {
           rawText = compactBandDeveloperPrompt(rawText);
+        }
+        if (compactSystemPrompt && role === 'user') {
+          rawText = compactIncomingBandMessage(rawText);
         }
         const text = role === 'system' ? cleanSystemText(rawText) : rawText;
         if (role === 'system' && !text) continue;
