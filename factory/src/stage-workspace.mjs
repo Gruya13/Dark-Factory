@@ -365,7 +365,7 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
       }
       if (ext === '.py' && stat.size > 0) {
         try {
-          execFileSync('python3', ['-m', 'py_compile', fullPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+          execFileSync('python3', ['-B', '-c', "import sys; compile(open(sys.argv[1], encoding='utf-8').read(), sys.argv[1], 'exec')", fullPath], { stdio: ['ignore', 'pipe', 'pipe'] });
         } catch (err) {
           const stderr = String(err.stderr || err.message || '').trim().slice(0, 300);
           const hint = stderr.includes('prior to global declaration')
@@ -376,6 +376,22 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
         const pyText = fs.readFileSync(fullPath, 'utf8');
         if (/\bos\.environ\b|\bos\.getenv\b/.test(pyText) && !/^\s*(?:import\s+[^#\n]*\bos\b|from\s+os\s+import\b)/m.test(pyText)) {
           problems.push(`${stagePrefix}/${relPath} uses os.environ/os.getenv without importing os; add "import os" at the top of the file.`);
+        }
+        if (/BaseHTTPRequestHandler/.test(pyText) && /self\.command\s*==\s*['"](POST|PUT|DELETE|PATCH)['"]/.test(pyText)) {
+          const missingMethods = [];
+          for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
+            if (
+              new RegExp(`self\\.command\\s*==\\s*['"]${method}['"]`).test(pyText)
+              && !new RegExp(`def\\s+do_${method}\\s*\\(`).test(pyText)
+            ) {
+              missingMethods.push(`def do_${method}(self):`);
+            }
+          }
+          if (missingMethods.length > 0) {
+            problems.push(
+              `${stagePrefix}/${relPath} checks self.command instead of defining separate BaseHTTPRequestHandler methods (${missingMethods.join(', ')}). Python BaseHTTPRequestHandler returns 501 Unsupported method unless each HTTP verb has its own do_<VERB> method; define ${missingMethods.join(', ')} and call dfmcp_commit again.`,
+            );
+          }
         }
       }
     });
