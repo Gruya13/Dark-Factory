@@ -218,18 +218,21 @@ ROOM_ID=$("$BAND_BIN" chat new \
 
 COORD_ID=$("$BAND_BIN" room participants "$ROOM_ID" | awk -v h="${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator" '$1==h {for(i=1;i<=NF;i++) if($i ~ /^id=/) {sub(/^id=/,"",$i); sub(/\)$/,"",$i); print $i}}')
 
+# Stage specification files in Coordinator's working folder (avoids BAND 5000-char message cap).
+COORD_SPECS_DIR="${SCRATCH_DIR}/seats/coordinator/task-specs"
+mkdir -p "$COORD_SPECS_DIR"
+for s in $STAGE_LIST; do
+  if [[ -f "${SPEC_DIR}/stage-${s}.md" ]]; then
+    cp "${SPEC_DIR}/stage-${s}.md" "${COORD_SPECS_DIR}/stage-${s}.md"
+  fi
+done
+
 PROMPT_FILE="${SCRATCH_DIR}/initial-prompt.md"
-{
-  echo "@[[${COORD_ID}]] Execute stages (${STAGE_LIST}) sequentially and autonomously with your team (@${OWNER_HANDLE}/${SEAT_PREFIX}-builder, @${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor, @${OWNER_HANDLE}/${SEAT_PREFIX}-verifier). Do not ask the user questions."
-  echo ""
-  for s in $STAGE_LIST; do
-    if [[ -f "${SPEC_DIR}/stage-${s}.md" ]]; then
-      echo "---"
-      cat "${SPEC_DIR}/stage-${s}.md"
-      echo ""
-    fi
-  done
-} > "$PROMPT_FILE"
+cat > "$PROMPT_FILE" <<EOF
+@[[${COORD_ID}]] Execute stages (${STAGE_LIST}) sequentially and autonomously with your team (@${OWNER_HANDLE}/${SEAT_PREFIX}-builder, @${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor, @${OWNER_HANDLE}/${SEAT_PREFIX}-verifier).
+
+Stage specification files are located in \`./task-specs/stage-N.md\` (and are also returned inline by \`dfmcp_prepare(stage)\`). Start with Stage 1 only: call \`dfmcp_prepare(1)\` first, then assign Builder and Spec-Auditor — do NOT tag Verifier during kickoff. Proceed to Stage N+1 only after Stage N is sealed. Do not ask the user questions.
+EOF
 
 "$BAND_BIN" room send "$ROOM_ID" --mention "$COORD_ID" "$(cat "$PROMPT_FILE")" >/dev/null
 

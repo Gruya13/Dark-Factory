@@ -22,6 +22,14 @@ Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski p
 - [x] **Pitanje 4 (Oba fonda):** **Da** — jedna prijava može osvojiti nagradu **i** u BAND Overall **i** u Starfield Small Models fondu.
 - [x] **Pitanje 5 (Restart & offline `docker build`):** Restart srušenog seat-a ili BAND daemona je dozvoljen dokle god niko ne šalje poruke i ne menja mandate. **KLJUČNO NOVO PRAVILO:** **`docker build` takođe radi BEZ MREŽE (`--network=none`)** — sve zavisnosti moraju biti spakovane unutra (ili čist stdlib bez `pip`/`npm` mreže tokom builda)!
 
+### Dodatna zvanična pojašnjenja organizatora (Steve, Discord — 9. decembar 2026)
+
+- [x] **Više run-ova i vežbanje pre kick-offa:** Dozvoljeno je eksperimentisanje i više run-ova tokom nedelje (uključujući čitanje zadatka i testiranje setup-a ~2 dana pre kick-offa uz generičke mandate). Računa se isključivo predati run, koji **mora početi posle kick-offa** (14. dec, 18:00 CET) u **novoj, čistoj BAND sobi**.
+- [x] **Offline build & bazna slika:** `docker pull` javne bazne slike (npr. `python:3.12-alpine` / `python:3.12-slim`) pa `docker build --network none` je zvanično potvrđeno i dozvoljeno. Tačne faze, testovi, CPU/RAM limiti i težine bodovanja objavljuju se na kick-offu.
+- [x] **Jedna poruka & zadatak u fajlu (BAND limit 5.000 karaktera):** Posao se zadaje jednom porukom za ceo run; potpuno je dozvoljeno staviti tekst zadatka u fajl(ove) u radnom folderu i poslati kratku poruku `Coordinator`-u da ih pročita i podeli po fazama.
+- [x] **Dodatni artefakti u predajnom repou:** Test skripte (`Spec-Auditor`), beleške agenata (`MEMORY.md`), `metrics.json` i run logovi su **dobrodošli** u javnom GitHub repozitorijumu.
+- [x] **Predaja bez live demo URL-a & PDF preporuka:** Forma traži: ime tima, naziv projekta, opis, **PDF prezentaciju** (≤ 50 MB, bez limita strana i bez obaveznih sekcija; preporuka organizatora: *band & seat-ovi, kako ide handoff, koje faze su prošle i šta je puklo*), **demo video** (≤ 5 min) i **javni GitHub repo**. Live demo URL nije potreban.
+
 **Zaključana strategija za `2 × Tesla T4 (15.3 GB VRAM)`:** `Qwen/Qwen2.5-Coder-14B-Instruct-AWQ` (`14B <= 32B`, `--dtype half --enforce-eager --gpu-memory-utilization 0.94 --max-model-len 12288`) + optional secondary `<= 14B` coding/audit model na **`Tehnokutak`** T4.
 
 ### Tabela izvora pravila i status provere
@@ -33,6 +41,7 @@ Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski p
 | Small Models prag `<= 32B` ukupnih parametara (MoE = total), svi seat-ovi mali, jedna prijava može osvojiti oba fonda, deklaracija u `FACTORY.md` vs `room.json` | Organizator, Discord | **[V]** Verifikovano | 7. dec 2026 |
 | **`docker build --network=none`** (i build i runtime bez mreže — spakovati sve zavisnosti ili čist stdlib) | Organizator, Discord | **[V]** Verifikovano | 7. dec 2026 — **kritična razlika u odnosu na `tlv-buildathon-2026`!** |
 | Restart srušenog seat-a/daemona dozvoljen bez slanja poruka i bez izmene mandata; BAND free plan bez kartice | Organizator, Discord | **[V]** Verifikovano | 7. dec 2026 |
+| Više run-ova tokom nedelje, vežbanje na zadatku 2 dana ranije (predati run kreće posle kick-offa u čistoj sobi), zadatak u fajlu (< 5.000 char BAND limit), bez live demo URL-a, dodatni testovi/logovi dobrodošli u repou, PDF preporuka | Steve (Organizator), Discord | **[V]** Verifikovano | 9. dec 2026 |
 | Obavezni lokalni BAND Desktop agenti + MCP/skills umesto remote SDK-a | Ofer Mendelevitch (`ofermend`), BAND Discord `#band-desktop` | **[V]** Verifikovano | 5. dec 2026 |
 | Struktura `harness`-a (`check.py`, `docker_driver.py`, `vocabulary.py`, `usage.py`, `room.json`, 50k limit) | Sestrinski paket `band-ai/tlv-buildathon-2026` | **[M]** Sestrinska referenca | Obavezan `diff` čim zvanični paket izađe (~12./14. dec) |
 
