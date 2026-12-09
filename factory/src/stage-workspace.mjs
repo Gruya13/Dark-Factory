@@ -349,14 +349,19 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
     }
 
     // Ensure at least one non-empty application source file exists inside stage-<N>/,
-    // and syntax-check any Python source files immediately before committing.
+    // verify generic /health + PORT contract, and syntax-check Python source files before committing.
     let hasSourceFile = false;
+    let hasHealthRoute = false;
+    let hasPortBinding = false;
     walkFilesAndLinks(stageDir, (fullPath, relPath, stat, baseName) => {
       if (!stat.isFile() || stat.isSymbolicLink()) return;
       if (baseName === 'Dockerfile' || baseName === 'RUN.md' || baseName === 'README.md') return;
       const ext = path.extname(baseName).toLowerCase();
       if (['.py', '.js', '.mjs', '.cjs', '.ts', '.go', '.rs', '.java', '.rb', '.sh'].includes(ext) && stat.size > 0) {
         hasSourceFile = true;
+        const srcText = fs.readFileSync(fullPath, 'utf8');
+        if (/\/health\b/.test(srcText)) hasHealthRoute = true;
+        if (/\bPORT\b/.test(srcText)) hasPortBinding = true;
       }
       if (ext === '.py' && stat.size > 0) {
         try {
@@ -369,13 +374,20 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
           problems.push(`Python syntax error in ${stagePrefix}/${relPath}: ${stderr}.${hint} Fix it and call dfmcp_commit again.`);
         }
         const pyText = fs.readFileSync(fullPath, 'utf8');
-        if (/\bos\.environ\b|\bos\.getenv\b/.test(pyText) && !/^\s*(?:import\s+os\b|from\s+os\s+import\b)/m.test(pyText)) {
+        if (/\bos\.environ\b|\bos\.getenv\b/.test(pyText) && !/^\s*(?:import\s+[^#\n]*\bos\b|from\s+os\s+import\b)/m.test(pyText)) {
           problems.push(`${stagePrefix}/${relPath} uses os.environ/os.getenv without importing os; add "import os" at the top of the file.`);
         }
       }
     });
     if (!hasSourceFile) {
       problems.push(`${stagePrefix}/ has no non-empty application source file (e.g. server.py or index.js) at ${stageDir}`);
+    } else {
+      if (!hasHealthRoute) {
+        problems.push(`${stagePrefix}/ source files do not define the required /health endpoint returning HTTP 200 JSON {"status":"ok"}; add /health before calling dfmcp_commit.`);
+      }
+      if (!hasPortBinding) {
+        problems.push(`${stagePrefix}/ source files do not read the listening PORT environment variable (default 8080); bind 0.0.0.0 on PORT before calling dfmcp_commit.`);
+      }
     }
   }
 

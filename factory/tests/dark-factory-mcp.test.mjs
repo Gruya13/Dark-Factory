@@ -266,11 +266,26 @@ test('dark-factory-mcp enforces PRECONDITION_FAILED, PROOF_REQUIRED, and complet
     assert.match(asyncBad.payload.error, /pytest-asyncio/);
     fs.rmSync(path.join(auditorChecks, 'test_async_bad.py'));
 
+    // Thin/placeholder test suites (<2 tests, <3 asserts, or missing BASE_URL) must be rejected (XP anti-blindness guard).
+    fs.writeFileSync(
+      path.join(auditorChecks, 'test_thin.py'),
+      'def test_only_one():\n    assert True\n',
+    );
+    const thinBad = await client.callTool('dfmcp_register_tests', { stage: 1, clauses_count: 1 });
+    assert.equal(thinBad.payload.ok, false);
+    assert.equal(thinBad.payload.code, 'PRECONDITION_FAILED');
+    assert.match(thinBad.payload.error, /too thin/);
+    fs.rmSync(path.join(auditorChecks, 'test_thin.py'));
+
     // 5. Register a failing test, run verify -> fails with <=25-line distilled logs -> seal must return PROOF_REQUIRED
     fs.writeFileSync(
       path.join(auditorChecks, 'test_stage1.py'),
       [
         'import httpx',
+        'def test_health_ok(base_url):',
+        '    r = httpx.get(f"{base_url}/health", timeout=2.0)',
+        '    assert r.status_code == 200',
+        '    assert r.json() == {"status": "ok"}',
         'def test_items_mismatch(base_url):',
         '    r = httpx.get(f"{base_url}/items", timeout=2.0)',
         '    assert r.json()["items"] == [999]',
@@ -317,10 +332,12 @@ test('dark-factory-mcp enforces PRECONDITION_FAILED, PROOF_REQUIRED, and complet
         'import httpx',
         'def test_health(base_url):',
         '    r = httpx.get(f"{base_url}/health", timeout=2.0)',
-        '    assert r.status_code == 200 and r.json() == {"status": "ok"}',
+        '    assert r.status_code == 200',
+        '    assert r.json() == {"status": "ok"}',
         'def test_items(base_url):',
         '    r = httpx.get(f"{base_url}/items", timeout=2.0)',
-        '    assert r.status_code == 200 and r.json() == {"items": [1, 2]}',
+        '    assert r.status_code == 200',
+        '    assert r.json() == {"items": [1, 2]}',
         '',
       ].join('\n'),
     );

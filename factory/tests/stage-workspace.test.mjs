@@ -43,7 +43,7 @@ function makeScaffoldWithNestedGit(baseDir) {
   fs.writeFileSync(path.join(scaffoldDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
   fs.writeFileSync(path.join(scaffoldDir, 'Dockerfile'), 'FROM python:3.12-alpine\nCMD ["python", "app.py"]\n');
   fs.writeFileSync(path.join(scaffoldDir, 'RUN.md'), '# Run\ndocker build -t app .\n');
-  fs.writeFileSync(path.join(scaffoldDir, 'app.py'), 'print("hello")\n');
+  fs.writeFileSync(path.join(scaffoldDir, 'app.py'), 'import os\nPORT = int(os.environ.get("PORT", 8080))\nHEALTH = "/health"\nprint("hello", PORT, HEALTH)\n');
   fs.writeFileSync(path.join(scaffoldDir, 'entrypoint.sh'), '#!/bin/sh\necho hi\n');
   fs.chmodSync(path.join(scaffoldDir, 'entrypoint.sh'), 0o755);
   return scaffoldDir;
@@ -62,7 +62,7 @@ test('Stage 1 copy strips nested .git, commits cleanly, and seals with merge --n
     // Spec-Auditor dir must not contain Builder source code.
     assert.ok(!fs.existsSync(path.join(prep.auditorDir, 'app.py')));
 
-    fs.writeFileSync(path.join(prep.stageDir, 'app.py'), 'print("stage-1-ready")\n');
+    fs.writeFileSync(path.join(prep.stageDir, 'app.py'), 'import os\nPORT = int(os.environ.get("PORT", 8080))\nHEALTH = "/health"\nprint("stage-1-ready", PORT, HEALTH)\n');
 
     const committed = commitStageCandidate({
       resultDir,
@@ -115,10 +115,10 @@ test('Stage 2 carry-forward locks stage-1 read-only, preserves +x bits, and reta
     }
 
     // Two sequential candidate commits on stage-2 must both survive after seal (no rebase/squash).
-    fs.writeFileSync(path.join(s2.stageDir, 'app.py'), 'print("stage-2-v1")\n');
+    fs.writeFileSync(path.join(s2.stageDir, 'app.py'), 'import os\nPORT = int(os.environ.get("PORT", 8080))\nHEALTH = "/health"\nprint("stage-2-v1", PORT, HEALTH)\n');
     const c2a = commitStageCandidate({ resultDir, scratchDir, stage: 2, message: 'Stage 2 attempt 1' });
 
-    fs.writeFileSync(path.join(s2.stageDir, 'app.py'), 'print("stage-2-v2")\n');
+    fs.writeFileSync(path.join(s2.stageDir, 'app.py'), 'import os\nPORT = int(os.environ.get("PORT", 8080))\nHEALTH = "/health"\nprint("stage-2-v2", PORT, HEALTH)\n');
     const c2b = commitStageCandidate({ resultDir, scratchDir, stage: 2, message: 'Stage 2 attempt 2' });
 
     sealStageToMain({ resultDir, scratchDir, stage: 2, commitSha: c2b.commitSha });
@@ -208,6 +208,18 @@ test('validateSubmissionHygiene rejects empty Dockerfile, invalid Dockerfile wit
     });
     assert.equal(noFromCheck.ok, false);
     assert.match(noFromCheck.problems.join('\n'), /Dockerfile must contain a valid FROM instruction/);
+
+    // Missing /health or PORT in source files must be rejected immediately (XP shift-left guard).
+    fs.writeFileSync(path.join(prep.stageDir, 'Dockerfile'), 'FROM python:3.12-alpine\nCMD ["python", "server.py"]\n');
+    fs.writeFileSync(path.join(prep.stageDir, 'server.py'), 'print("Hello, World!")\n');
+    const missingContract = validateSubmissionHygiene({
+      worktreeDir: prep.builderWorktreeDir,
+      stage: 1,
+      baseCommitSha: prep.baseCommitSha,
+    });
+    assert.equal(missingContract.ok, false);
+    assert.match(missingContract.problems.join('\n'), /required \/health endpoint/);
+    assert.match(missingContract.problems.join('\n'), /PORT environment variable/);
   } finally {
     cleanupTemp(tmpDir);
   }

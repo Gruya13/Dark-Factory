@@ -465,6 +465,10 @@ async function handleRegisterTests(args, config) {
     });
   }
 
+  let totalTestDefs = 0;
+  let totalAsserts = 0;
+  let usesBaseUrl = false;
+
   for (const rel of sourceTestFiles) {
     const content = fs.readFileSync(path.join(sourceDir, rel), 'utf8');
     if (/\basync\s+def\s+test_|pytest\.mark\.asyncio/.test(content)) {
@@ -491,6 +495,20 @@ async function handleRegisterTests(args, config) {
         error: `ACTION_REQUIRED: ${rel} uses page.status, which raises AttributeError in Playwright (use resp = page.goto(...); resp.status, or remove Playwright if the stage is API-only). Fix ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
       });
     }
+    totalTestDefs += (content.match(/^\s*def\s+test_\w+\s*\(/gm) || []).length;
+    totalAsserts += (content.match(/\bassert\b/g) || []).length;
+    if (/\b(?:BASE_URL|base_url)\b/.test(content)) {
+      usesBaseUrl = true;
+    }
+  }
+
+  if (totalTestDefs < 2 || totalAsserts < 3 || !usesBaseUrl) {
+    return toolJsonResult({
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      stage: args.stage,
+      error: `ACTION_REQUIRED: Test suite in ${sourceDir} is too thin (found ${totalTestDefs} def test_ functions, ${totalAsserts} assert statements, usesBaseUrl=${usesBaseUrl}). Write at least 2 synchronous def test_*() functions with at least 3 assert statements exercising real HTTP endpoints via os.environ["BASE_URL"], then call dfmcp_register_tests again.`,
+    });
   }
 
   if (path.resolve(sourceDir) !== path.resolve(targetChecksDir)) {

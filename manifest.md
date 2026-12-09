@@ -119,8 +119,8 @@ Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski p
 
 - **Plitke šeme i `vocabulary.py` bezbednost:** Svi alati koriste unikatni `dfmcp_*` prefiks i najviše 1–3 skalarna argumenta:
   1. `dfmcp_prepare(stage)` — klonira `stage-(N-1)/` u `stage-N/` bez `.git`, kopira `spec/stage-N.md` slepom `Spec-Auditor`-u, čuva starije faze.
-  2. `dfmcp_commit(stage, summary)` — stejdžuje samo `stage-N/`, pravi čist commit bez `rebase`/`amend`/`squash` i vraća `commit_sha`.
-  3. `dfmcp_register_tests(stage, clauses_count)` — proverava da postoje numerisane klauzule i ≥ 1 auditorov test u `scratch/checks/`, i zaključava `spec_tests_sha256`.
+  2. `dfmcp_commit(stage, summary)` — stejdžuje samo `stage-N/`, proverava submission higijenu + *shift-left* ugovor (`py_compile`, `import os`, prisustvo `/health` i `PORT` u izvornom kodu pre Docker builda), pravi čist commit bez `rebase`/`amend`/`squash` i vraća `commit_sha`.
+  3. `dfmcp_register_tests(stage, clauses_count)` — proverava da postoje numerisane klauzule i netrivijalni auditorovi testovi u `scratch/checks/` (XP *anti-blindness* garda: ≥ 2 `def test_` funkcije, ≥ 3 `assert` naredbe, korišćenje `BASE_URL`, zabrana `pytest-asyncio`), i zaključava `spec_tests_sha256`.
   4. `dfmcp_verify(stage, commit_sha)` — **odbija rad (`PRECONDITION_FAILED`) ako `spec_tests_sha256` ne postoji ili ima 0 testova**; izvršava izolovani Docker `--internal` `/health` + javne testove `1..N` + slepe `Spec-Auditor` testove (+ UI smoke check) i zapisuje ishod za tačan par `(commit_sha, spec_tests_sha256)`.
   5. `dfmcp_seal(stage, commit_sha, spec_tests_sha256)` — pečati fazu i upisuje konvencije u `MEMORY.md` **isključivo ako tačan par `(commit_sha, spec_tests_sha256)` ima zeleni `verify` zapis**.
 - **Timeout i auto-approval zaštita:** Svaki `Codex` seat dobija `mcp_servers.factory={..., startup_timeout_sec=30, tool_timeout_sec=600, default_tools_approval_mode="approve"}` kako bi MCP alati radili autonomno pod `--runtime-approval never` do 10 minuta bez 5s prekida.
@@ -186,7 +186,8 @@ Dark-Factory/
 - [x] Lint mandata protiv svih `vocabulary.py` rečnika (`toy` i `dispatch`, **0 prekršaja** kroz `factory/tests/mandates-lint.test.mjs`) *(izbor tačnog plafona modela ostaje otvoren dok ne stigne odgovor organizatora sa Discorda ili do 9. decembra)*
 
 #### Dan 5 — Četvrtak, 10. decembar: Kompletan 4/4 `toy` Run + 60-min Soak Test (`~10 CU` Nalog #1)
-- [ ] Potpuno autonomni 4/4 run na `toy` zadatku iz jedne početne poruke (`Cortex` `Qwen3-14B-AWQ` + `Tehnokutak` `Llama-3.1-8B-AWQ`, `maxContextTokens: 8200`) + eksport `room.json` + prolaz `harness check` i `harness run --track toy --all --mode isolated` — **SPREMNO ZA VEČERAŠNJI TEST (8. dec uveče)** (`Cortex ~91.7 CU`, `Tehnokutak ~92.3 CU`, `32/32` unit/integracionih testova zeleno)
+- [x] **[XP Shift-Left Hardening (`0 CU`)]** Ugrađene 3 determinističke XP zaštite: (1) *anti-blindness* gustina testova u `dfmcp_register_tests` (≥ 2 `def test_`, ≥ 3 `assert`, obavezan `BASE_URL`), (2) *shift-left* provera `/health` i `PORT` ugovora u `validateSubmissionHygiene` (`dfmcp_commit`, 1 ms povratna informacija pre Docker builda, uz popravljen `import json, os` regex), (3) *Simple Design / YAGNI* pravilo za `stage > 1` u `factory/mandates/builder.md` — `33/33` testova zeleno, `0` `vocabulary.py` prekršaja.
+- [ ] Potpuno autonomni 4/4 run na `toy` zadatku iz jedne početne poruke (`Cortex` `Qwen3-14B-AWQ` + `Tehnokutak` `Llama-3.1-8B-AWQ`, `maxContextTokens: 8200`) + eksport `room.json` + prolaz `harness check` i `harness run --track toy --all --mode isolated` (`Cortex ~86.1 CU`, `Tehnokutak ~86.7 CU`, `33/33` unit/integracionih testova zeleno)
 - [ ] **[RT-10]** 60-minutni *soak test* sa BAND Desktopom, 4 seat-a, Docker-om, oba Colab browser profila i `gpu-screen-recorder` pod `systemd-inhibit` (merenje RAM-a, swap-a, diska i integriteta snimka)
 
 #### Dan 6 — Petak, 11. decembar: Dual-T4 Stres-Test, System 1 Trijaža (`Laya`), `dispatch` Stage 1 i Zamrzavanje Mandata (`~10–15 CU`)
