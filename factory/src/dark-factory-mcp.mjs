@@ -716,7 +716,35 @@ async function handleVerify(args, config) {
   const resolvedSha = git(dirs.resultDir, ['rev-parse', '--verify', `${args.commit_sha}^{commit}`], {
     allowFail: true,
   });
+  const latestBranchHead = git(dirs.resultDir, ['rev-parse', '--verify', `builder/stage-${args.stage}`], {
+    allowFail: true,
+  });
+  const wsMetaPath = path.join(dirs.scratchDir, `stage-${args.stage}-workspace.json`);
+  let baseCommitSha = null;
+  if (fs.existsSync(wsMetaPath)) {
+    try {
+      baseCommitSha = JSON.parse(fs.readFileSync(wsMetaPath, 'utf8')).baseCommitSha || null;
+    } catch {
+      // ignore metadata read errors
+    }
+  }
+  const hasNewerBuilderCommit = Boolean(
+    latestBranchHead
+    && latestBranchHead !== baseCommitSha
+    && latestBranchHead !== resolvedSha,
+  );
+
   if (!resolvedSha) {
+    if (hasNewerBuilderCommit) {
+      return toolJsonResult({
+        ok: false,
+        code: 'INVALID_COMMIT',
+        stage: args.stage,
+        commit_sha: args.commit_sha,
+        latest_builder_commit_sha: latestBranchHead,
+        error: `ACTION_REQUIRED: Commit ${args.commit_sha} does not exist, but Builder ALREADY committed ${latestBranchHead} on builder/stage-${args.stage}. Call dfmcp_verify(stage=${args.stage}, commit_sha="${latestBranchHead}") right now!`,
+      });
+    }
     const looksLikeSpecHash = args.commit_sha === state.spec_tests_sha256 || args.commit_sha.length === 64;
     return toolJsonResult({
       ok: false,
@@ -732,6 +760,17 @@ async function handleVerify(args, config) {
   const specTestsSha256 = state.spec_tests_sha256;
   const existingVerdict = state.verifications?.[verdictKey(resolvedSha, specTestsSha256)];
   if (existingVerdict && existingVerdict.ok === false) {
+    if (hasNewerBuilderCommit) {
+      return toolJsonResult({
+        ok: false,
+        code: 'STALE_COMMIT',
+        stage: args.stage,
+        commit_sha: resolvedSha,
+        latest_builder_commit_sha: latestBranchHead,
+        spec_tests_sha256: specTestsSha256,
+        error: `ACTION_REQUIRED: ${resolvedSha} is a stale already-failed commit, but Builder ALREADY committed a newer commit ${latestBranchHead} on builder/stage-${args.stage}. Call dfmcp_verify(stage=${args.stage}, commit_sha="${latestBranchHead}") right now!`,
+      });
+    }
     return toolJsonResult({
       ok: false,
       code: 'ALREADY_FAILED',
