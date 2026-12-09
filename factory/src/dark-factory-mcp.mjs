@@ -522,6 +522,7 @@ async function handleCommit(args, config) {
     commit_sha: committed.commitSha,
     branch: committed.branch,
     changed_files: committed.changedFiles,
+    next_action: `Send commit_sha=${committed.commitSha} directly to the Verifier seat's exact @handle via jam_send (NOT to Coordinator) so Verifier runs dfmcp_verify immediately.`,
   });
 }
 
