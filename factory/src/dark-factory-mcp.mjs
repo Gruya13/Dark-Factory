@@ -39,6 +39,33 @@ export const TOOLS = [
     },
   },
   {
+    name: 'dfmcp_write_file',
+    description: 'Atomically write a complete UTF-8 file inside your role-scoped stage directory (Builder: stage-<N>/; Spec-Auditor: auditor/stage-<N>/checks/). Always prefer this over shell heredocs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        stage: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 4,
+          description: 'Stage number (1..4).',
+        },
+        path: {
+          type: 'string',
+          minLength: 1,
+          description: 'Relative file path inside your stage directory (e.g. "Dockerfile", "server.py", "RUN.md", or "test_stage_1.py").',
+        },
+        content: {
+          type: 'string',
+          minLength: 1,
+          description: 'Full non-empty UTF-8 file content to write.',
+        },
+      },
+      required: ['stage', 'path', 'content'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'dfmcp_commit',
     description: 'Validate hygiene and commit Builder changes exclusively inside stage-<N>/ on the stage branch.',
     inputSchema: {
@@ -135,8 +162,8 @@ export const TOOLS = [
 
 export const ROLE_ALLOWED_TOOLS = {
   coordinator: ['dfmcp_prepare'],
-  builder: ['dfmcp_commit'],
-  'spec-auditor': ['dfmcp_register_tests'],
+  builder: ['dfmcp_write_file', 'dfmcp_commit'],
+  'spec-auditor': ['dfmcp_write_file', 'dfmcp_register_tests'],
   verifier: ['dfmcp_verify', 'dfmcp_seal'],
 };
 
@@ -385,6 +412,96 @@ async function handlePrepare(args, config) {
   });
 }
 
+async function handleWriteFile(args, config) {
+  assertAllowedKeys(args, ['stage', 'path', 'content'], 'dfmcp_write_file');
+  assertStage(args.stage, 'dfmcp_write_file');
+  assertNonEmptyString(args.path, 'path', 'dfmcp_write_file');
+  assertNonEmptyString(args.content, 'content', 'dfmcp_write_file');
+
+  const runRoot = requireRunRoot(config, 'dfmcp_write_file');
+  const dirs = initRunDirectories({ runRoot });
+  const role = String(config?.seatRole || '').trim().toLowerCase();
+
+  let baseDir;
+  if (role === 'spec-auditor') {
+    baseDir = path.join(dirs.auditorRootDir, `stage-${args.stage}`, 'checks');
+  } else {
+    const builderWorktreeDir = path.join(dirs.worktreesDir, `stage-${args.stage}-builder`);
+    if (!fs.existsSync(builderWorktreeDir)) {
+      return toolJsonResult({
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        stage: args.stage,
+        error: `Stage ${args.stage} builder worktree does not exist yet. Wait for Coordinator to call dfmcp_prepare(${args.stage}).`,
+      });
+    }
+    baseDir = path.join(builderWorktreeDir, `stage-${args.stage}`);
+  }
+
+  let rawRel = args.path.trim().replace(/\\/g, '/');
+  if (rawRel.includes('\0') || rawRel.startsWith('/') || /^[a-zA-Z]:/.test(rawRel)) {
+    return toolJsonResult({
+      ok: false,
+      code: 'INVALID_PATH',
+      stage: args.stage,
+      error: `dfmcp_write_file: path must be relative to your stage directory (got "${args.path}")`,
+    });
+  }
+  while (rawRel.startsWith('./')) {
+    rawRel = rawRel.slice(2);
+  }
+  if (role !== 'spec-auditor' && rawRel.startsWith(`stage-${args.stage}/`)) {
+    rawRel = rawRel.slice(`stage-${args.stage}/`.length);
+  }
+  if (role === 'spec-auditor' && rawRel.startsWith('checks/')) {
+    rawRel = rawRel.slice('checks/'.length);
+  }
+
+  const segments = rawRel.split('/');
+  if (
+    segments.length === 0
+    || segments.some((seg) => !seg || seg === '.' || seg === '..' || seg === '.git')
+  ) {
+    return toolJsonResult({
+      ok: false,
+      code: 'INVALID_PATH',
+      stage: args.stage,
+      error: `dfmcp_write_file: invalid or disallowed path "${args.path}" (no "..", empty segments, or ".git")`,
+    });
+  }
+
+  const normalizedRel = segments.join('/');
+  if (role !== 'spec-auditor' && /^stage-\d+-spec\.md$/i.test(path.posix.basename(normalizedRel))) {
+    return toolJsonResult({
+      ok: false,
+      code: 'INVALID_PATH',
+      stage: args.stage,
+      error: `dfmcp_write_file: do not create "${normalizedRel}" inside stage-${args.stage}/; read the real spec provided by Coordinator.`,
+    });
+  }
+
+  const resolvedBase = path.resolve(baseDir);
+  const targetPath = path.resolve(resolvedBase, normalizedRel);
+  if (targetPath !== resolvedBase && !targetPath.startsWith(resolvedBase + path.sep)) {
+    return toolJsonResult({
+      ok: false,
+      code: 'INVALID_PATH',
+      stage: args.stage,
+      error: `dfmcp_write_file: path "${args.path}" escapes target directory`,
+    });
+  }
+
+  atomicWriteFileSync(targetPath, args.content);
+
+  return toolJsonResult({
+    ok: true,
+    stage: args.stage,
+    path: normalizedRel,
+    full_path: targetPath,
+    bytes: Buffer.byteLength(args.content, 'utf8'),
+  });
+}
+
 async function handleCommit(args, config) {
   assertAllowedKeys(args, ['stage', 'summary'], 'dfmcp_commit');
   assertStage(args.stage, 'dfmcp_commit');
@@ -447,12 +564,11 @@ async function handleRegisterTests(args, config) {
   }
 
   if (!sourceDir || sourceTestFiles.length === 0) {
-    const suggestedFile = path.join(auditorChecksDir, `test_stage_${args.stage}.py`);
     return toolJsonResult({
       ok: false,
       code: 'PRECONDITION_FAILED',
       stage: args.stage,
-      error: `ACTION_REQUIRED: No test_*.py files found in ${auditorChecksDir} or ${targetChecksDir}. YOU (Spec-Auditor) must write pytest tests yourself using exec_command (e.g. cat <<'EOF' > ${suggestedFile}) using httpx and os.environ["BASE_URL"], then call dfmcp_register_tests again. Do not hand off until registration succeeds.`,
+      error: `ACTION_REQUIRED: No test_*.py files found in ${auditorChecksDir} or ${targetChecksDir}. YOU (Spec-Auditor) must write pytest tests yourself using dfmcp_write_file({ stage: ${args.stage}, path: "test_stage_${args.stage}.py", content: "..." }) with httpx.Client and os.environ["BASE_URL"], then call dfmcp_register_tests again. Do not hand off until registration succeeds.`,
     });
   }
 
@@ -816,6 +932,8 @@ export async function handleToolCall(params, config) {
   switch (name) {
     case 'dfmcp_prepare':
       return handlePrepare(args, config);
+    case 'dfmcp_write_file':
+      return handleWriteFile(args, config);
     case 'dfmcp_commit':
       return handleCommit(args, config);
     case 'dfmcp_register_tests':

@@ -155,7 +155,7 @@ function assertNoLeakedGateDockerResources() {
   assert.equal(networks, '', `Leaked networks: ${networks}`);
 }
 
-test('dark-factory-mcp supports Content-Length framing and exposes exactly 5 shallow-schema tools', async () => {
+test('dark-factory-mcp supports Content-Length framing and exposes exactly 6 shallow-schema tools', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-mcp-cl-'));
   const client = createMcpClient({
     args: ['--run-root', tmpDir],
@@ -175,7 +175,7 @@ test('dark-factory-mcp supports Content-Length framing and exposes exactly 5 sha
     const tools = list.result.tools;
     assert.deepEqual(
       tools.map((t) => t.name),
-      ['dfmcp_prepare', 'dfmcp_commit', 'dfmcp_register_tests', 'dfmcp_verify', 'dfmcp_seal'],
+      ['dfmcp_prepare', 'dfmcp_write_file', 'dfmcp_commit', 'dfmcp_register_tests', 'dfmcp_verify', 'dfmcp_seal'],
     );
     for (const tool of tools) {
       assert.equal(tool.inputSchema.type, 'object');
@@ -405,10 +405,10 @@ test('dark-factory-mcp enforces PRECONDITION_FAILED, PROOF_REQUIRED, and complet
 
 test('dark-factory-mcp scopes exposed tools and enforces ROLE_FORBIDDEN when DF_SEAT_ROLE is set', async () => {
   const cases = [
-    { role: 'coordinator', expected: ['dfmcp_prepare'], forbidden: 'dfmcp_commit' },
-    { role: 'builder', expected: ['dfmcp_commit'], forbidden: 'dfmcp_prepare' },
-    { role: 'spec-auditor', expected: ['dfmcp_register_tests'], forbidden: 'dfmcp_verify' },
-    { role: 'verifier', expected: ['dfmcp_verify', 'dfmcp_seal'], forbidden: 'dfmcp_register_tests' },
+    { role: 'coordinator', expected: ['dfmcp_prepare'], forbidden: 'dfmcp_write_file' },
+    { role: 'builder', expected: ['dfmcp_write_file', 'dfmcp_commit'], forbidden: 'dfmcp_prepare' },
+    { role: 'spec-auditor', expected: ['dfmcp_write_file', 'dfmcp_register_tests'], forbidden: 'dfmcp_verify' },
+    { role: 'verifier', expected: ['dfmcp_verify', 'dfmcp_seal'], forbidden: 'dfmcp_write_file' },
   ];
 
   for (const { role, expected, forbidden } of cases) {
@@ -427,5 +427,82 @@ test('dark-factory-mcp scopes exposed tools and enforces ROLE_FORBIDDEN when DF_
     } finally {
       await client.close();
     }
+  }
+});
+
+
+test('dfmcp_write_file writes atomically inside role-scoped stage directories and rejects path escapes', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'df-mcp-write-'));
+  const runRoot = path.join(tmpRoot, 'run');
+
+  const coord = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SEAT_ROLE: 'coordinator' } });
+  const builder = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SEAT_ROLE: 'builder' } });
+  const auditor = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SEAT_ROLE: 'spec-auditor' } });
+
+  try {
+    for (const c of [coord, builder, auditor]) {
+      await c.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'write-test', version: '1.0.0' } });
+      c.notify('notifications/initialized');
+    }
+
+    // Builder writing before dfmcp_prepare must return PRECONDITION_FAILED.
+    const beforePrep = await builder.callTool('dfmcp_write_file', {
+      stage: 1,
+      path: 'Dockerfile',
+      content: 'FROM python:3.12-alpine\n',
+    });
+    assert.equal(beforePrep.payload.ok, false);
+    assert.equal(beforePrep.payload.code, 'PRECONDITION_FAILED');
+
+    // Coordinator prepares Stage 1.
+    const prep = await coord.callTool('dfmcp_prepare', { stage: 1 });
+    assert.equal(prep.payload.ok, true);
+
+    // Builder writes files directly and with redundant stage-1/ prefix.
+    const w1 = await builder.callTool('dfmcp_write_file', {
+      stage: 1,
+      path: 'Dockerfile',
+      content: 'FROM python:3.12-alpine\nWORKDIR /app\nCOPY . .\nENV PORT=8080\nCMD ["python", "-u", "server.py"]\n',
+    });
+    assert.equal(w1.payload.ok, true);
+    assert.equal(w1.payload.path, 'Dockerfile');
+    assert.ok(w1.payload.bytes > 0);
+    assert.equal(
+      fs.readFileSync(path.join(prep.payload.stageDir, 'Dockerfile'), 'utf8'),
+      'FROM python:3.12-alpine\nWORKDIR /app\nCOPY . .\nENV PORT=8080\nCMD ["python", "-u", "server.py"]\n',
+    );
+
+    const w2 = await builder.callTool('dfmcp_write_file', {
+      stage: 1,
+      path: 'stage-1/sub/helper.py',
+      content: 'VALUE = 42\n',
+    });
+    assert.equal(w2.payload.ok, true);
+    assert.equal(w2.payload.path, 'sub/helper.py');
+    assert.equal(fs.readFileSync(path.join(prep.payload.stageDir, 'sub', 'helper.py'), 'utf8'), 'VALUE = 42\n');
+
+    // Builder must be blocked from path traversal, absolute paths, .git, and fabricated stage-1-spec.md.
+    for (const badPath of ['../escape.txt', '/tmp/abs.txt', '.git/config', 'stage-1-spec.md']) {
+      const bad = await builder.callTool('dfmcp_write_file', {
+        stage: 1,
+        path: badPath,
+        content: 'nope\n',
+      });
+      assert.equal(bad.payload.ok, false, `Expected INVALID_PATH for ${badPath}`);
+      assert.equal(bad.payload.code, 'INVALID_PATH');
+    }
+
+    // Spec-Auditor writes into auditor/stage-1/checks/ (stripping optional checks/ prefix).
+    const aw = await auditor.callTool('dfmcp_write_file', {
+      stage: 1,
+      path: 'checks/test_stage_1.py',
+      content: 'import os, httpx\ndef test_a():\n    assert os.environ.get("BASE_URL") is not None\ndef test_b():\n    assert True and True\n',
+    });
+    assert.equal(aw.payload.ok, true);
+    assert.equal(aw.payload.path, 'test_stage_1.py');
+    assert.ok(fs.existsSync(path.join(prep.payload.auditorDir, 'checks', 'test_stage_1.py')));
+  } finally {
+    await Promise.all([coord.close(), builder.close(), auditor.close()]);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
