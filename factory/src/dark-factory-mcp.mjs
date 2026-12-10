@@ -890,7 +890,12 @@ async function handleVerify(args, config) {
     verifications,
   });
 
-  return toolJsonResult(verdictRecord);
+  return toolJsonResult({
+    ...verdictRecord,
+    next_action: ok
+      ? `Verification PASSED for Stage ${args.stage}! Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${resolvedSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`
+      : `Verification FAILED (${failurePhase}) for Stage ${args.stage}! Immediately call jam_send to Builder's exact @handle with failure_phase="${failurePhase}" and the verbatim distilled_logs (or escalate to Coordinator on 3rd consecutive failure), then reply 'Done.'.`,
+  });
 }
 
 async function handleSeal(args, config) {
