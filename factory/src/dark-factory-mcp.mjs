@@ -955,6 +955,7 @@ async function handleSeal(args, config) {
     main_commit_sha: sealed.mainCommitSha,
     candidate_commit_sha: sealed.candidateCommitSha,
     tag: sealed.tag,
+    next_action: `Stage ${args.stage} is SEALED (${sealed.tag}, main=${sealed.mainCommitSha})! Immediately send ONE jam_send to Coordinator's exact @handle (NOT Builder) reporting tag=${sealed.tag} and main_commit_sha=${sealed.mainCommitSha} so Coordinator starts Stage ${args.stage + 1}, then reply 'Done.'.`,
   });
 }
 
