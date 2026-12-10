@@ -1000,6 +1000,9 @@ export function createLlmProxyServer({
           if (chatReq.max_tokens === undefined) {
             chatReq.max_tokens = Number.isInteger(endpoint.maxTokens) ? endpoint.maxTokens : 2048;
           }
+          if (typeof endpoint.reasoningEffort === 'string' && endpoint.reasoningEffort.length > 0) {
+            chatReq.reasoning_effort = endpoint.reasoningEffort;
+          }
           const chatJson = await fetchJsonWithRetries(`${baseUrl}/chat/completions`, chatReq, endpoint);
           const allowedToolNames = new Set(
             (chatReq.tools || []).map((t) => t?.function?.name).filter(Boolean),
