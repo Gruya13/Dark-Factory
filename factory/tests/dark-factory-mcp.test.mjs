@@ -277,6 +277,28 @@ test('dark-factory-mcp enforces PRECONDITION_FAILED, PROOF_REQUIRED, and complet
     assert.match(thinBad.payload.error, /too thin/);
     fs.rmSync(path.join(auditorChecks, 'test_thin.py'));
 
+    // pytest.skip(...) inside tests must be rejected so UI/runtime errors cannot become false passes.
+    fs.writeFileSync(
+      path.join(auditorChecks, 'test_skip_bad.py'),
+      'import os, pytest, httpx\nBASE_URL = os.environ["BASE_URL"]\ndef test_a():\n    try:\n        assert 1 == 1\n        assert 2 == 2\n    except Exception:\n        pytest.skip("swallowed")\ndef test_b():\n    assert True\n',
+    );
+    const skipBad = await client.callTool('dfmcp_register_tests', { stage: 1, clauses_count: 1 });
+    assert.equal(skipBad.payload.ok, false);
+    assert.equal(skipBad.payload.code, 'PRECONDITION_FAILED');
+    assert.match(skipBad.payload.error, /pytest\.skip/);
+    fs.rmSync(path.join(auditorChecks, 'test_skip_bad.py'));
+
+    // Calling Playwright expect(...) without importing expect must be rejected at registration time.
+    fs.writeFileSync(
+      path.join(auditorChecks, 'test_expect_bad.py'),
+      'import os\nfrom playwright.sync_api import sync_playwright\nBASE_URL = os.environ["BASE_URL"]\ndef test_a():\n    expect(None)\n    assert True\n    assert True\ndef test_b():\n    assert True\n',
+    );
+    const expectBad = await client.callTool('dfmcp_register_tests', { stage: 1, clauses_count: 1 });
+    assert.equal(expectBad.payload.ok, false);
+    assert.equal(expectBad.payload.code, 'PRECONDITION_FAILED');
+    assert.match(expectBad.payload.error, /without importing expect/);
+    fs.rmSync(path.join(auditorChecks, 'test_expect_bad.py'));
+
     // 5. Register a failing test, run verify -> fails with <=25-line distilled logs -> seal must return PROOF_REQUIRED
     fs.writeFileSync(
       path.join(auditorChecks, 'test_stage1.py'),

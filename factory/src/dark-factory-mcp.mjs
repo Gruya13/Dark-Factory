@@ -612,6 +612,22 @@ async function handleRegisterTests(args, config) {
         error: `ACTION_REQUIRED: ${rel} uses page.status, which raises AttributeError in Playwright (use resp = page.goto(...); resp.status, or remove Playwright if the stage is API-only). Fix ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
       });
     }
+    if (/\bpytest\.skip\s*\(/.test(content)) {
+      return toolJsonResult({
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        stage: args.stage,
+        error: `ACTION_REQUIRED: ${rel} uses pytest.skip(...), which can turn failing or broken UI checks into false passes. Remove pytest.skip(...) and try/except swallowers in ${path.join(sourceDir, rel)} so assertions actually run and fail loudly, then call dfmcp_register_tests again.`,
+      });
+    }
+    if (/\bexpect\s*\(/.test(content) && !/(?:from\s+playwright\.sync_api\s+import\b[^\n]*\bexpect\b|import\s+[^\n]*\bexpect\b)/.test(content)) {
+      return toolJsonResult({
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        stage: args.stage,
+        error: `ACTION_REQUIRED: ${rel} calls expect(...) without importing expect from playwright.sync_api. Import "from playwright.sync_api import sync_playwright, expect" in ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
+      });
+    }
     totalTestDefs += (content.match(/^\s*def\s+test_\w+\s*\(/gm) || []).length;
     totalAsserts += (content.match(/\bassert\b/g) || []).length;
     if (/\b(?:BASE_URL|base_url)\b/.test(content)) {
