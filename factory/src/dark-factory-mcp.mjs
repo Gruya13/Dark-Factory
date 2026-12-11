@@ -33,6 +33,11 @@ export const TOOLS = [
           maximum: 4,
           description: 'Stage number (1..4).',
         },
+        spec_text: {
+          type: 'string',
+          minLength: 1,
+          description: 'Optional verbatim Stage N specification from user chat (overrides any --spec-dir file on disk).',
+        },
       },
       required: ['stage'],
       additionalProperties: false,
@@ -374,8 +379,11 @@ function requireRunRoot(config, toolName) {
 }
 
 async function handlePrepare(args, config) {
-  assertAllowedKeys(args, ['stage'], 'dfmcp_prepare');
+  assertAllowedKeys(args, ['stage', 'spec_text'], 'dfmcp_prepare');
   assertStage(args.stage, 'dfmcp_prepare');
+  if (args.spec_text !== undefined) {
+    assertNonEmptyString(args.spec_text, 'spec_text', 'dfmcp_prepare');
+  }
 
   const runRoot = requireRunRoot(config, 'dfmcp_prepare');
   const dirs = initRunDirectories({ runRoot });
@@ -388,15 +396,26 @@ async function handlePrepare(args, config) {
 
   let builderSpecPath = null;
   let specText = null;
-  if (config.specDir) {
-    const specSource = path.join(path.resolve(config.specDir), `stage-${args.stage}.md`);
-    if (fs.existsSync(specSource) && fs.statSync(specSource).isFile()) {
-      const specDestDir = path.join(prepared.auditorDir, 'spec');
+  let specSource = null;
+  const specDestDir = path.join(prepared.auditorDir, 'spec');
+  const auditorSpecPath = path.join(specDestDir, `stage-${args.stage}.md`);
+  const worktreeSpecPath = path.join(dirs.worktreesDir, `stage-${args.stage}-spec.md`);
+
+  if (typeof args.spec_text === 'string' && args.spec_text.trim().length > 0) {
+    specText = args.spec_text.trim();
+    atomicWriteFileSync(auditorSpecPath, `${specText}\n`);
+    atomicWriteFileSync(worktreeSpecPath, `${specText}\n`);
+    builderSpecPath = worktreeSpecPath;
+    specSource = 'inline';
+  } else if (config.specDir) {
+    const cfgSpecPath = path.join(path.resolve(config.specDir), `stage-${args.stage}.md`);
+    if (fs.existsSync(cfgSpecPath) && fs.statSync(cfgSpecPath).isFile()) {
       fs.mkdirSync(specDestDir, { recursive: true });
-      fs.copyFileSync(specSource, path.join(specDestDir, `stage-${args.stage}.md`));
-      builderSpecPath = path.join(dirs.worktreesDir, `stage-${args.stage}-spec.md`);
-      fs.copyFileSync(specSource, builderSpecPath);
-      specText = fs.readFileSync(specSource, 'utf8').trim();
+      fs.copyFileSync(cfgSpecPath, auditorSpecPath);
+      fs.copyFileSync(cfgSpecPath, worktreeSpecPath);
+      builderSpecPath = worktreeSpecPath;
+      specText = fs.readFileSync(cfgSpecPath, 'utf8').trim();
+      specSource = 'spec-dir';
     }
   }
 
@@ -408,6 +427,7 @@ async function handlePrepare(args, config) {
     auditorDir: prepared.auditorDir,
     ...(builderSpecPath ? { builderSpecPath } : {}),
     ...(specText ? { specText } : {}),
+    ...(specSource ? { specSource } : {}),
     baseCommitSha: prepared.baseCommitSha,
   });
 }
@@ -641,6 +661,29 @@ async function handleRegisterTests(args, config) {
       code: 'PRECONDITION_FAILED',
       stage: args.stage,
       error: `ACTION_REQUIRED: Test suite in ${sourceDir} is too thin (found ${totalTestDefs} def test_ functions, ${totalAsserts} assert statements, usesBaseUrl=${usesBaseUrl}). Write at least 2 synchronous def test_*() functions with at least 3 assert statements exercising real HTTP endpoints via os.environ["BASE_URL"], then call dfmcp_register_tests again.`,
+    });
+  }
+
+  const pyCompileEnv = { ...process.env };
+  delete pyCompileEnv.PYTHONHOME;
+  delete pyCompileEnv.PYTHONPATH;
+  try {
+    execFileSync(
+      'python3',
+      ['-B', '-m', 'py_compile', ...sourcePyFiles.map((rel) => path.join(sourceDir, rel))],
+      {
+        encoding: 'utf8',
+        env: pyCompileEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+  } catch (err) {
+    const syntaxDetail = String(err.stderr || err.stdout || err.message).trim();
+    return toolJsonResult({
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      stage: args.stage,
+      error: `ACTION_REQUIRED: Python syntax error in ${sourceDir} (${syntaxDetail}). Rewrite the failing test file cleanly using Python '#' comments only via dfmcp_write_file, then call dfmcp_register_tests again.`,
     });
   }
 

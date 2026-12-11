@@ -528,3 +528,53 @@ test('dfmcp_write_file writes atomically inside role-scoped stage directories an
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('dfmcp_prepare inline spec_text overrides --spec-dir and dfmcp_register_tests rejects Python syntax errors', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'df-mcp-inline-spec-'));
+  const runRoot = path.join(tmpRoot, 'run');
+  const staleSpecDir = path.join(tmpRoot, 'stale-spec');
+  fs.mkdirSync(staleSpecDir, { recursive: true });
+  fs.writeFileSync(path.join(staleSpecDir, 'stage-1.md'), '# STALE OTHER PROJECT SPEC\n');
+
+  const coord = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SPEC_DIR: staleSpecDir, DF_SEAT_ROLE: 'coordinator' } });
+  const auditor = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SPEC_DIR: staleSpecDir, DF_SEAT_ROLE: 'spec-auditor' } });
+
+  try {
+    for (const c of [coord, auditor]) {
+      await c.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'inline-spec-test', version: '1.0.0' } });
+      c.notify('notifications/initialized');
+    }
+
+    const prep = await coord.callTool('dfmcp_prepare', {
+      stage: 1,
+      spec_text: '# User Task Spec\nGET /health -> 200 {"status":"ok"}\n',
+    });
+    assert.equal(prep.payload.ok, true);
+    assert.equal(prep.payload.specSource, 'inline');
+    assert.match(prep.payload.specText, /User Task Spec/);
+    assert.match(fs.readFileSync(prep.payload.builderSpecPath, 'utf8'), /User Task Spec/);
+    assert.match(fs.readFileSync(path.join(prep.payload.auditorDir, 'spec', 'stage-1.md'), 'utf8'), /User Task Spec/);
+
+    // Python syntax error (e.g. // comment) must be caught deterministically by dfmcp_register_tests.
+    await auditor.callTool('dfmcp_write_file', {
+      stage: 1,
+      path: 'test_stage_1.py',
+      content: [
+        'import os, httpx',
+        '// invalid JS comment in Python',
+        'def test_a():',
+        '    assert os.environ.get("BASE_URL") is not None',
+        'def test_b():',
+        '    assert True',
+        '    assert 1 == 1',
+      ].join('\n'),
+    });
+    const syntaxFail = await auditor.callTool('dfmcp_register_tests', { stage: 1, clauses_count: 2 });
+    assert.equal(syntaxFail.payload.ok, false);
+    assert.equal(syntaxFail.payload.code, 'PRECONDITION_FAILED');
+    assert.match(syntaxFail.payload.error, /Python syntax error/);
+  } finally {
+    await Promise.all([coord.close(), auditor.close()]);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

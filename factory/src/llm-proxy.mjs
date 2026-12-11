@@ -505,7 +505,7 @@ export function translateChatCompletionToResponsesObject(
   const msg = choice.message || {};
   let text = typeof msg.content === 'string' ? msg.content : '';
   if (stripThinkTags && text) {
-    text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    text = text.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '').trim();
   }
 
   let toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
