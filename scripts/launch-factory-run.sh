@@ -2,9 +2,11 @@
 set -euo pipefail
 
 # One-command autonomous run launcher for Proof-Gated Dark Factory.
-# Prepares isolated runs/<run-id>/{result,scratch}, copies & syncs mandates,
-# configures ~/.codex-dark-factory, verifies llm-proxy.mjs, creates/updates 4 BAND seats,
-# opens a fresh BAND room, and dispatches the single initial prompt.
+# Supports two presets:
+#   - 3-frontier (default): Coordinator & Verifier on Codex/DeepSeek proxy,
+#       Builder on Antigravity ACP (gemini-4-hydrogen-high),
+#       Spec-Auditor on Codex/OpenAI subscription (gpt-6.2-sol, effort high).
+#   - proxy-only: All 4 seats on Codex proxy (--model-a / --model-b).
 
 ROOT_DIR="/home/gru/Projects/Dark-Factory"
 RUN_ID=""
@@ -15,12 +17,19 @@ HARNESS_ROOT="${ROOT_DIR}/arena/tlv-buildathon-2026"
 HARNESS_PYTHON="${ROOT_DIR}/arena/tlv-buildathon-2026/.venv/bin/python"
 UPSTREAMS_FILE="${ROOT_DIR}/factory/upstreams.json"
 CODEX_HOME_DIR="${HOME}/.codex-dark-factory"
+CHATGPT_CODEX_HOME="${HOME}/.codex-df-chatgpt"
+AGY_GEMINI_DIR="${HOME}/.gemini-df-builder"
 PROXY_URL="http://127.0.0.1:8080/v1"
-MODEL_A="qwen2.5-14b"
-MODEL_B="qwen2.5-7b"
+PRESET="proxy-only"
+MODEL_A=""
+MODEL_B=""
+BUILDER_MODEL="gemini-4-hydrogen"
+BUILDER_MANDATE_MODEL="gemini-4-hydrogen-high"
+AUDITOR_MODEL="gpt-6.2-sol"
+AUDITOR_EFFORT="high"
 ROOM_TITLE=""
 STAGE_LIST="1 2 3 4"
-SEAT_PREFIX="df"
+SEAT_PREFIX=""
 OWNER_HANDLE="grujovic.igor89"
 DRY_RUN="0"
 
@@ -34,9 +43,15 @@ while [[ $# -gt 0 ]]; do
     --harness-python) HARNESS_PYTHON="$2"; shift 2 ;;
     --upstreams) UPSTREAMS_FILE="$2"; shift 2 ;;
     --codex-home) CODEX_HOME_DIR="$2"; shift 2 ;;
+    --chatgpt-codex-home) CHATGPT_CODEX_HOME="$2"; shift 2 ;;
+    --agy-gemini-dir) AGY_GEMINI_DIR="$2"; shift 2 ;;
     --proxy-url) PROXY_URL="$2"; shift 2 ;;
+    --preset) PRESET="$2"; shift 2 ;;
     --model-a) MODEL_A="$2"; shift 2 ;;
     --model-b) MODEL_B="$2"; shift 2 ;;
+    --builder-model) BUILDER_MODEL="$2"; shift 2 ;;
+    --auditor-model) AUDITOR_MODEL="$2"; shift 2 ;;
+    --auditor-effort) AUDITOR_EFFORT="$2"; shift 2 ;;
     --room-title) ROOM_TITLE="$2"; shift 2 ;;
     --stages) STAGE_LIST="$2"; shift 2 ;;
     --seat-prefix) SEAT_PREFIX="$2"; shift 2 ;;
@@ -45,6 +60,21 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+case "$PRESET" in
+  3-frontier|proxy-only) ;;
+  *) echo "Error: --preset must be '3-frontier' or 'proxy-only' (got: $PRESET)" >&2; exit 2 ;;
+esac
+
+if [[ "$PRESET" == "3-frontier" ]]; then
+  MODEL_A="${MODEL_A:-deepseek-flash}"
+  MODEL_B="${MODEL_B:-deepseek-flash-verifier}"
+  SEAT_PREFIX="${SEAT_PREFIX:-df14}"
+else
+  MODEL_A="${MODEL_A:-qwen2.5-14b}"
+  MODEL_B="${MODEL_B:-qwen2.5-7b}"
+  SEAT_PREFIX="${SEAT_PREFIX:-df}"
+fi
 
 if [[ -z "$RUN_ID" ]]; then
   RUN_ID="${TRACK}-$(date +%Y%m%d-%H%M%S)"
@@ -71,18 +101,35 @@ mkdir -p \
   "${SCRATCH_DIR}/checks" \
   "${SCRATCH_DIR}/logs"
 
-# Copy master English mandates into result/mandates/ and align Model: declarations.
 sync_mandate() {
   local src="$1"
   local dst="$2"
-  local model="$3"
-  sed -E "s|^Model:.*$|Model: ${model}|" "$src" > "$dst"
+  local harness="$3"
+  local model="$4"
+  sed -E \
+    -e "s|^Harness:.*$|Harness: ${harness}|" \
+    -e "s|^Model:.*$|Model: ${model}|" \
+    "$src" > "$dst"
 }
 
-sync_mandate "${ROOT_DIR}/factory/mandates/coordinator.md"  "${RESULT_DIR}/mandates/${SEAT_PREFIX}-coordinator.md"  "$MODEL_A"
-sync_mandate "${ROOT_DIR}/factory/mandates/builder.md"      "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md"      "$MODEL_A"
-sync_mandate "${ROOT_DIR}/factory/mandates/spec-auditor.md" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md" "$MODEL_B"
-sync_mandate "${ROOT_DIR}/factory/mandates/verifier.md"     "${RESULT_DIR}/mandates/${SEAT_PREFIX}-verifier.md"     "$MODEL_B"
+VERIFIER_SEAT_NAME="${SEAT_PREFIX}-verifier"
+if [[ "$SEAT_PREFIX" == "df14" ]]; then
+  VERIFIER_SEAT_NAME="spike-verifier"
+fi
+
+if [[ "$PRESET" == "3-frontier" ]]; then
+  sync_mandate "${ROOT_DIR}/factory/mandates/coordinator.md"  "${RESULT_DIR}/mandates/${SEAT_PREFIX}-coordinator.md"  "Codex"       "$MODEL_A"
+  sync_mandate "${ROOT_DIR}/factory/mandates/builder.md"      "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md"      "Antigravity" "$BUILDER_MANDATE_MODEL"
+  sync_mandate "${ROOT_DIR}/factory/mandates/spec-auditor.md" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md" "Codex"       "$AUDITOR_MODEL"
+  sync_mandate "${ROOT_DIR}/factory/mandates/verifier.md"     "${RESULT_DIR}/mandates/${VERIFIER_SEAT_NAME}.md"        "Codex"       "$MODEL_A"
+  FACTORY_DESC="Four-seat local BAND Desktop 3-Frontier multi-harness factory (\`${SEAT_PREFIX}-coordinator\` on Codex/${MODEL_A}, \`${SEAT_PREFIX}-builder\` on Antigravity/${BUILDER_MANDATE_MODEL}, \`${SEAT_PREFIX}-spec-auditor\` on Codex/${AUDITOR_MODEL}, \`${VERIFIER_SEAT_NAME}\` on Codex/${MODEL_A}) backed by deterministic proof-gated MCP tools (\`dfmcp_*\`)."
+else
+  sync_mandate "${ROOT_DIR}/factory/mandates/coordinator.md"  "${RESULT_DIR}/mandates/${SEAT_PREFIX}-coordinator.md"  "Codex" "$MODEL_A"
+  sync_mandate "${ROOT_DIR}/factory/mandates/builder.md"      "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md"      "Codex" "$MODEL_A"
+  sync_mandate "${ROOT_DIR}/factory/mandates/spec-auditor.md" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md" "Codex" "$MODEL_B"
+  sync_mandate "${ROOT_DIR}/factory/mandates/verifier.md"     "${RESULT_DIR}/mandates/${VERIFIER_SEAT_NAME}.md"        "Codex" "$MODEL_B"
+  FACTORY_DESC="Four-seat local BAND Desktop Codex factory (\`${SEAT_PREFIX}-coordinator\`, \`${SEAT_PREFIX}-builder\`, \`${SEAT_PREFIX}-spec-auditor\`, \`${VERIFIER_SEAT_NAME}\`) backed by deterministic proof-gated MCP tools (\`dfmcp_*\`)."
+fi
 
 cat > "${RESULT_DIR}/README.md" <<EOF
 # Proof-Gated Dark Factory — ${TRACK}
@@ -93,10 +140,9 @@ EOF
 cat > "${RESULT_DIR}/FACTORY.md" <<EOF
 # Factory Architecture & Run Notes (${RUN_ID})
 
-Four-seat local BAND Desktop Codex factory (\`${SEAT_PREFIX}-coordinator\`, \`${SEAT_PREFIX}-builder\`, \`${SEAT_PREFIX}-spec-auditor\`, \`${SEAT_PREFIX}-verifier\`) backed by deterministic proof-gated MCP tools (\`dfmcp_*\`).
+${FACTORY_DESC}
 EOF
 
-# Initialize clean submission git repository on main.
 git -C "$RESULT_DIR" init -b main >/dev/null
 git -C "$RESULT_DIR" config user.name "dark-factory"
 git -C "$RESULT_DIR" config user.email "factory@dark-factory.local"
@@ -104,12 +150,25 @@ git -C "$RESULT_DIR" config commit.gpgsign false
 git -C "$RESULT_DIR" add README.md FACTORY.md mandates/
 git -C "$RESULT_DIR" commit -m "Initialize submission repository and mandates" >/dev/null
 
-# Configure isolated CODEX_HOME with trusted directories and dark-factory-mcp CLI args.
+COMMON_MCP_ARGS=(
+  --mcp-arg "--run-root" --mcp-arg "$RUN_ROOT"
+  --mcp-arg "--spec-dir" --mcp-arg "$SPEC_DIR"
+  --mcp-arg "--track" --mcp-arg "$TRACK"
+  --mcp-arg "--harness-root" --mcp-arg "$HARNESS_ROOT"
+  --mcp-arg "--harness-python" --mcp-arg "$HARNESS_PYTHON"
+)
+if [[ -n "$SCAFFOLD_DIR" ]]; then
+  COMMON_MCP_ARGS+=(--mcp-arg "--scaffold-dir" --mcp-arg "$SCAFFOLD_DIR")
+fi
+
+# 1. Proxy Codex home (Coordinator + Verifier, or all 4 in proxy-only preset).
 "${ROOT_DIR}/scripts/setup-codex-home.sh" \
+  --auth-mode proxy \
   --codex-home "$CODEX_HOME_DIR" \
   --proxy-url "$PROXY_URL" \
   --model "$MODEL_A" \
   --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
+  "${COMMON_MCP_ARGS[@]}" \
   --trust-dir "$RESULT_DIR" \
   --trust-dir "${SCRATCH_DIR}/seats/coordinator" \
   --trust-dir "${SCRATCH_DIR}/seats/verifier" \
@@ -124,29 +183,62 @@ git -C "$RESULT_DIR" commit -m "Initialize submission repository and mandates" >
   --trust-dir "${SCRATCH_DIR}/auditor/stage-3" \
   --trust-dir "${SCRATCH_DIR}/auditor/stage-4" >/dev/null
 
-python3 - "$CODEX_HOME_DIR" "$RUN_ROOT" "$SPEC_DIR" "$SCAFFOLD_DIR" "$TRACK" "$HARNESS_ROOT" "$HARNESS_PYTHON" <<'PY'
-import json, pathlib, sys
-codex_home, run_root, spec_dir, scaffold_dir, track, harness_root, harness_python = sys.argv[1:8]
-cfg = pathlib.Path(codex_home) / "config.toml"
-txt = cfg.read_text(encoding="utf-8")
-old = 'args = ["/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs"]'
-args = [
-    "/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs",
-    "--run-root", run_root,
-    "--spec-dir", spec_dir,
-    "--track", track,
-    "--harness-root", harness_root,
-    "--harness-python", harness_python,
-]
-if scaffold_dir:
-    args.extend(["--scaffold-dir", scaffold_dir])
-new = "args = " + json.dumps(args)
-assert old in txt, "Expected mcp_servers.factory args line in config.toml"
-cfg.write_text(txt.replace(old, new, 1), encoding="utf-8")
-PY
+cat > "${CODEX_HOME_DIR}/seat-models.env" <<EOF
+DF_SEAT_MODEL_A="${MODEL_A}"
+DF_SEAT_MODEL_B="${MODEL_B}"
+EOF
+
+if [[ "$PRESET" == "3-frontier" ]]; then
+  # 2. Isolated ChatGPT subscription home for Spec-Auditor (only configure if auth.json exists or live run).
+  if [[ -f "${HOME}/.codex/auth.json" ]]; then
+    "${ROOT_DIR}/scripts/setup-codex-home.sh" \
+      --auth-mode subscription \
+      --codex-home "$CHATGPT_CODEX_HOME" \
+      --model "$AUDITOR_MODEL" \
+      --reasoning-effort "$AUDITOR_EFFORT" \
+      --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
+      "${COMMON_MCP_ARGS[@]}" \
+      --trust-dir "$RESULT_DIR" \
+      --trust-dir "${SCRATCH_DIR}/auditor" \
+      --trust-dir "${SCRATCH_DIR}/auditor/stage-1" \
+      --trust-dir "${SCRATCH_DIR}/auditor/stage-2" \
+      --trust-dir "${SCRATCH_DIR}/auditor/stage-3" \
+      --trust-dir "${SCRATCH_DIR}/auditor/stage-4" >/dev/null
+  elif [[ "$DRY_RUN" != "1" ]]; then
+    echo "Error: ${HOME}/.codex/auth.json missing for 3-frontier subscription seat" >&2
+    exit 1
+  fi
+
+  # 3. Isolated Antigravity ACP home for Builder.
+  AGY_SCAFFOLD_ARGS=()
+  if [[ -n "$SCAFFOLD_DIR" ]]; then
+    AGY_SCAFFOLD_ARGS=(--scaffold-dir "$SCAFFOLD_DIR")
+  fi
+  "${ROOT_DIR}/scripts/setup-agy-home.sh" \
+    --gemini-dir "$AGY_GEMINI_DIR" \
+    --model-label "Gemini 4 Hydrogen (High)" \
+    --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
+    --run-root "$RUN_ROOT" \
+    --spec-dir "$SPEC_DIR" \
+    --track "$TRACK" \
+    --harness-root "$HARNESS_ROOT" \
+    --harness-python "$HARNESS_PYTHON" \
+    "${AGY_SCAFFOLD_ARGS[@]}" \
+    --seat-role "builder" \
+    --instructions-file "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md" \
+    --trust-dir "$RESULT_DIR" \
+    --trust-dir "${SCRATCH_DIR}/worktrees" \
+    --trust-dir "${SCRATCH_DIR}/worktrees/stage-1-builder" \
+    --trust-dir "${SCRATCH_DIR}/worktrees/stage-2-builder" \
+    --trust-dir "${SCRATCH_DIR}/worktrees/stage-3-builder" \
+    --trust-dir "${SCRATCH_DIR}/worktrees/stage-4-builder" >/dev/null
+
+  cp "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md" "${SCRATCH_DIR}/worktrees/GEMINI.md"
+  chmod 0644 "${SCRATCH_DIR}/worktrees/GEMINI.md"
+fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
-  echo "DRY_RUN_OK run_root=${RUN_ROOT} codex_home=${CODEX_HOME_DIR}"
+  echo "DRY_RUN_OK preset=${PRESET} run_root=${RUN_ROOT} codex_home=${CODEX_HOME_DIR}"
   exit 0
 fi
 
@@ -163,37 +255,49 @@ if ! curl -fsS "${PROXY_URL%/v1}/health" >/dev/null 2>&1; then
 fi
 
 BAND_BIN="${HOME}/.local/bin/band"
-WRAPPER="${ROOT_DIR}/scripts/codex-df-seat.sh"
+PROXY_WRAPPER="${ROOT_DIR}/scripts/codex-df-seat.sh"
+CHATGPT_WRAPPER="${ROOT_DIR}/scripts/codex-df-chatgpt-seat.sh"
+AGY_WRAPPER="${ROOT_DIR}/scripts/agy-df-builder.sh"
 
-# Create or update the 4 seats with their synced mandates.
-create_or_update_seat() {
-  local role="$1"
+create_or_update_codex_seat() {
+  local name="$1"
   local cwd="$2"
-  local sandbox="$3"
-  local model="$4"
-  local mandate_file="$5"
-  local name="${SEAT_PREFIX}-${role}"
+  local auth="$3"
+  local wrapper="$4"
+  local sandbox="$5"
+  local model="$6"
+  local effort="$7"
+  local mandate_file="$8"
   local handle="${OWNER_HANDLE}/${name}"
+  local effort_args=()
+  if [[ -n "$effort" ]]; then
+    effort_args=(--runtime-effort "$effort")
+  fi
 
   if "$BAND_BIN" list | grep -q "${handle} "; then
     "$BAND_BIN" agent instructions set --as "$handle" --instructions-file "$mandate_file" >/dev/null
     "$BAND_BIN" runtime template set \
       --as "$handle" \
+      --transport codex-app-server \
       --spawn-cwd "$cwd" \
-      --spawn-command "$WRAPPER" \
+      --spawn-command "$wrapper" \
+      --runtime-auth "$auth" \
       --runtime-model "$model" \
+      "${effort_args[@]}" \
       --runtime-approval never \
       --runtime-sandbox "$sandbox" \
       --runtime-web-search false \
-      >/dev/null
+      --apply-and-restart >/dev/null
   else
     "$BAND_BIN" agent create \
       --session "$name" \
       --name "$name" \
       --cwd "$cwd" \
       --transport codex-app-server \
-      --spawn-command "$WRAPPER" \
+      --spawn-command "$wrapper" \
+      --runtime-auth "$auth" \
       --runtime-model "$model" \
+      "${effort_args[@]}" \
       --runtime-approval never \
       --runtime-sandbox "$sandbox" \
       --runtime-web-search false \
@@ -202,23 +306,60 @@ create_or_update_seat() {
   fi
 }
 
-create_or_update_seat "coordinator"  "${SCRATCH_DIR}/seats/coordinator" "read-only"       "$MODEL_A" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-coordinator.md"
-create_or_update_seat "builder"      "${SCRATCH_DIR}/worktrees"         "workspace-write" "$MODEL_A" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md"
-create_or_update_seat "spec-auditor" "${SCRATCH_DIR}/auditor"           "workspace-write" "$MODEL_B" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md"
-create_or_update_seat "verifier"     "${SCRATCH_DIR}/seats/verifier"    "read-only"       "$MODEL_B" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-verifier.md"
+create_or_update_acp_seat() {
+  local name="$1"
+  local cwd="$2"
+  local wrapper="$3"
+  local model="$4"
+  local handle="${OWNER_HANDLE}/${name}"
+
+  if "$BAND_BIN" list | grep -q "${handle} "; then
+    "$BAND_BIN" runtime template set \
+      --as "$handle" \
+      --transport acp \
+      --acp-registry-id "" \
+      --spawn-cwd "$cwd" \
+      --spawn-command "$wrapper" \
+      --runtime-model "$model" \
+      --acp-options '{"thought_level":"high"}' \
+      --apply-and-restart >/dev/null
+  else
+    "$BAND_BIN" agent create \
+      --session "$name" \
+      --name "$name" \
+      --cwd "$cwd" \
+      --transport acp \
+      --acp-registry-id "" \
+      --spawn-command "$wrapper" \
+      --runtime-model "$model" \
+      --acp-options '{"thought_level":"high"}' \
+      --json >/dev/null
+  fi
+}
+
+if [[ "$PRESET" == "3-frontier" ]]; then
+  create_or_update_codex_seat "${SEAT_PREFIX}-coordinator"  "${SCRATCH_DIR}/seats/coordinator" "inherit"      "$PROXY_WRAPPER"   "read-only"       "$MODEL_A"        ""                "${RESULT_DIR}/mandates/${SEAT_PREFIX}-coordinator.md"
+  create_or_update_acp_seat   "${SEAT_PREFIX}-builder"      "${SCRATCH_DIR}/worktrees"                      "$AGY_WRAPPER"                      "$BUILDER_MODEL"
+  create_or_update_codex_seat "${SEAT_PREFIX}-spec-auditor" "${SCRATCH_DIR}/auditor"           "subscription" "$CHATGPT_WRAPPER" "workspace-write" "$AUDITOR_MODEL"  "$AUDITOR_EFFORT" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md"
+  create_or_update_codex_seat "${VERIFIER_SEAT_NAME}"        "${SCRATCH_DIR}/seats/verifier"    "inherit"      "$PROXY_WRAPPER"   "read-only"       "$MODEL_B"        ""                "${RESULT_DIR}/mandates/${VERIFIER_SEAT_NAME}.md"
+else
+  create_or_update_codex_seat "${SEAT_PREFIX}-coordinator"  "${SCRATCH_DIR}/seats/coordinator" "inherit" "$PROXY_WRAPPER" "read-only"       "$MODEL_A" "" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-coordinator.md"
+  create_or_update_codex_seat "${SEAT_PREFIX}-builder"      "${SCRATCH_DIR}/worktrees"         "inherit" "$PROXY_WRAPPER" "workspace-write" "$MODEL_A" "" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md"
+  create_or_update_codex_seat "${SEAT_PREFIX}-spec-auditor" "${SCRATCH_DIR}/auditor"           "inherit" "$PROXY_WRAPPER" "workspace-write" "$MODEL_B" "" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md"
+  create_or_update_codex_seat "${VERIFIER_SEAT_NAME}"        "${SCRATCH_DIR}/seats/verifier"    "inherit" "$PROXY_WRAPPER" "read-only"       "$MODEL_B" "" "${RESULT_DIR}/mandates/${VERIFIER_SEAT_NAME}.md"
+fi
 
 ROOM_ID=$("$BAND_BIN" chat new \
   --as "${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator" \
   --with "${OWNER_HANDLE}/${SEAT_PREFIX}-builder" \
   --with "${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor" \
-  --with "${OWNER_HANDLE}/${SEAT_PREFIX}-verifier")
+  --with "${OWNER_HANDLE}/${VERIFIER_SEAT_NAME}")
 
 "$BAND_BIN" chat add --as "${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator" "$ROOM_ID" "$OWNER_HANDLE" >/dev/null
 "$BAND_BIN" room rename "$ROOM_ID" "$ROOM_TITLE" >/dev/null
 
 COORD_ID=$("$BAND_BIN" room participants "$ROOM_ID" | awk -v h="${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator" '$1==h {for(i=1;i<=NF;i++) if($i ~ /^id=/) {sub(/^id=/,"",$i); sub(/\)$/,"",$i); print $i}}')
 
-# Stage specification files in Coordinator's working folder (avoids BAND 5000-char message cap).
 COORD_SPECS_DIR="${SCRATCH_DIR}/seats/coordinator/task-specs"
 mkdir -p "$COORD_SPECS_DIR"
 for s in $STAGE_LIST; do
@@ -229,11 +370,11 @@ done
 
 PROMPT_FILE="${SCRATCH_DIR}/initial-prompt.md"
 cat > "$PROMPT_FILE" <<EOF
-@[[${COORD_ID}]] Execute stages (${STAGE_LIST}) sequentially and autonomously with your team (@${OWNER_HANDLE}/${SEAT_PREFIX}-builder, @${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor, @${OWNER_HANDLE}/${SEAT_PREFIX}-verifier).
+@[[${COORD_ID}]] Execute stages (${STAGE_LIST}) sequentially and autonomously with your team (@${OWNER_HANDLE}/${SEAT_PREFIX}-builder, @${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor, @${OWNER_HANDLE}/${VERIFIER_SEAT_NAME}).
 
 Stage specification files are located in \`./task-specs/stage-N.md\` (and are also returned inline by \`dfmcp_prepare(stage)\`). Start with Stage 1 only: call \`dfmcp_prepare(1)\` first, then assign Builder and Spec-Auditor — do NOT tag Verifier during kickoff. Proceed to Stage N+1 only after Stage N is sealed. Do not ask the user questions.
 EOF
 
 "$BAND_BIN" room send "$ROOM_ID" --mention "$COORD_ID" "$(cat "$PROMPT_FILE")" >/dev/null
 
-echo "LAUNCHED_OK room_id=${ROOM_ID} run_root=${RUN_ROOT} coord_id=${COORD_ID}"
+echo "LAUNCHED_OK preset=${PRESET} room_id=${ROOM_ID} run_root=${RUN_ROOT} coord_id=${COORD_ID}"

@@ -37,10 +37,11 @@ Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski p
 - [x] **Kick-off & Live Q&A, BAND Pro kod i YouTube video:** Kick-off je **ponedeljak, 14. decembar u 18:00 CET (`17:00 UTC`)** na Starfield Labs Discord **Main Stage**-u (dele se faze, testovi i težine bodovanja; `ofermend` daje **BAND Pro promo kod** na kick-offu). Zadatak još nije objavljen zaključno sa 11. dec uveče (očekuje se ~12. dec uz email + site notifikaciju). Demo video (≤ 5 min, sa obaveznim snimkom BAND Desktop sobe) prihvata **YouTube link ili direktan upload**. Proglašenje pobednika: kraj prve nedelje januara.
 - [x] **Struktura mandata iz tutorijala (`write-agent-mandate-ai-hackathon-team`):** organizatori preporučuju 4 jasna naslova (`## Owns`, `## Picks up work`, `## Passes work on`, `## Says no when`) + strogi generički test (*„da li drugi tim za potpuno drugačiji zadatak može koristiti mandate kakvi jesu”*).
 
-**Prilagođena frontier multi-family strategija (11. decembar — bez `≤ 32B` ograničenja):**
-- **`Coordinator` + `Builder` (Familija #1 — DeepSeek API):** `deepseek-flash` / **`deepseek-v4-pro`** (frontier coding snaga bez veštačkog 32B limita).
-- **`Spec-Auditor` (Familija #2 — nezavisna frontier familija za 0 korelisanih slepih tačaka):** prebaciti sa `nemotron-30b` (`lightning`) na jači model druge familije — **`moonshotai/kimi-k3.1-pro`**, **`mistralai/mistral-large-4-1t-a52b`** ili **`nvidia/nemotron-3.5-super-vl-120b-a12b`** na NVIDIA NIM (`$0`, bez SSE hang-a), ili **`Qwen/Qwen3-32B-AWQ`** / **`Qwen/Qwen2.5-Coder-32B-Instruct-AWQ`** na otključanom Colab **`A100` / `L4`** (`~265.6 CU`, nula API rate limita).
-- **`Verifier` (Familija #2/#3):** `nemotron-30b-verifier` (`968 ms`, 0× `429`, provereno pouzdan za `dfmcp_verify`/`dfmcp_seal` na `4/4 toy`). *(Napomena: `twilightster` pitao 11. dec da li BAND routine od strane Lead agenta spada u steering — bez odgovora organizatora, ne oslanjamo se na to.)*
+**Prilagođena 3-Frontier multi-harness strategija (11. decembar — bez `≤ 32B` ograničenja, provereno uživo u BAND sobi):**
+- **`Coordinator` + `Verifier` (Familija #1 — `Codex` `codex-app-server` + `DeepSeek API`):** `deepseek-flash` (i `deepseek-flash-verifier` bez `exec_command`/`write_stdin`) preko `~/.codex-dark-factory` → `llm-proxy.mjs`.
+- **`Builder` (Familija #2 — `Antigravity` `agy acp` + Google Gemini 4):** `gemini-4-hydrogen` (`thought_level: high` / `Gemini 4 Hydrogen (High)`) u izolovanom `~/.gemini-df-builder` (`scripts/setup-agy-home.sh` + `scripts/agy-df-builder.sh`), sa isključivo `factory` MCP serverom (`DF_SEAT_ROLE=builder`) i Builder mandatom u `config/GEMINI.md`.
+- **`Spec-Auditor` (Familija #3 — `Codex` `codex-app-server` + OpenAI ChatGPT pretplata):** `gpt-6.2-sol` (`--runtime-effort high`, `--runtime-auth subscription`) u izolovanom `~/.codex-df-chatgpt` (`scripts/codex-df-chatgpt-seat.sh`, bez `llm-proxy.mjs` i bez globalnog `agents_gpt.md`), za 0 korelisanih slepih tačaka naspram `Builder`-a.
+*(Napomena: `twilightster` pitao 11. dec da li BAND routine od strane Lead agenta spada u steering — bez odgovora organizatora, ne oslanjamo se na to. API + Colab `~265.6 CU` sa `L4`/`A100` ostaju spremni kao puna lokalna/cloud rezerva.)*
 
 ### Tabela izvora pravila i status provere
 
@@ -159,7 +160,14 @@ Dark-Factory/
   .gitignore                # Isključuje bin/*.AppImage, arena/, runs/, logs/, tajne
   bin/                      # jam-amd64.AppImage (gitignored)
   scripts/
-    start-band-desktop.sh   # Pokreće BAND Desktop uz WEBKIT_DISABLE_DMABUF_RENDERER=1
+    start-band-desktop.sh     # Pokreće BAND Desktop uz WEBKIT_DISABLE_DMABUF_RENDERER=1
+    setup-codex-home.sh       # Izolovani CODEX_HOME (proxy ili ChatGPT subscription mod)
+    codex-df-seat.sh          # Proxy wrapper za DeepSeek seat-ove
+    codex-df-chatgpt-seat.sh  # Wrapper za OpenAI ChatGPT subscription seat (Spec-Auditor)
+    setup-agy-home.sh         # Izolovani ~/.gemini-df-builder (factory MCP + GEMINI.md mandat)
+    agy-df-builder.sh         # Antigravity ACP wrapper za Builder seat
+    reset-live-room.sh        # Reset runs/ad-hoc-live + sinhronizacija sva 4 BAND seat-a
+    launch-factory-run.sh     # Pokretač izolovanih run-ova (--preset 3-frontier|proxy-only)
   factory/
     package.json            # Node ESM (>=22), 0 spoljnih zavisnosti za jezgro
     spike/                  # Day 1 spike-mcp.mjs za testiranje timeouta i alata
@@ -214,7 +222,8 @@ Dark-Factory/
 #### Dan 6 — Petak, 11. decembar: Izolacija Chat Zadataka, Auditor Upgrade, Soak Test & Zamrzavanje Mandata
 - [x] **[Anti-Leakage & Ad-Hoc Izolacija (`0 CU`)]** Ugrađeni: (1) `dfmcp_prepare({ stage, spec_text })` za čisto pokretanje proizvoljnog chat zadatka bez mešanja projekata, (2) `scripts/reset-live-room.sh` (briše stare sobe/kontejnere, resetuje `runs/ad-hoc-live`, restartuje `df-llm-proxy.service` + `band-desktop-df.service` i sinhronizuje 4 seat-a), (3) `stripThinkTags` zakrpa za nezatvorene `<think>` blokove u `llm-proxy.mjs` (sprečava curenje razmišljanja u glavni BAND chat), (4) `py_compile`, zabrana `pytest.skip`/`xfail` i Playwright `expect` import garda u `dfmcp_register_tests` (`6e8eaf1`), (5) stroga zabrana čitanja `scratch/checks`/`scratch/auditor` u `builder.md` i zabrana savijanja koda prema pogrešnom testu.
 - [x] **[Colab `+100 CU` nadogradnja & Auditor forenzika]** Uplaćeno `+100 CU` na Colab (otključani **`L4`**, **`A100`**, **`G4`** GPU + TPU; ukupan fond **`~265.6 CU`**). Live test `runs/ad-hoc-live` zapečatio `stage-1-green` na novom ad-hoc zadatku i empirijski dokazao da `nemotron-30b` (`lightning`) u `Spec-Auditor` ulozi pravi sistematske `pytest`/Playwright greške (`assert_locator`, `requests`, `page.goto("/")`, `is_visible()` na praznom `<ul>`) → spreman upgrade `Spec-Auditor`-a (`mistral-large-4`, `kimi-k3.1-pro` ili `Qwen3-32B-AWQ` / `Qwen2.5-Coder-32B-AWQ` na Colab `L4`/`A100`).
-- [ ] **Zamena `Spec-Auditor` modela + Stage 2 UI provera (bez `≤ 32B` limita):** testirati najbolji frontier model druge familije (`mistralai/mistral-large-4-1t-a52b`, `moonshotai/kimi-k3.1-pro` ili `nvidia/nemotron-3.5-super-vl-120b-a12b` na NVIDIA NIM `$0`, ili `Qwen/Qwen3-32B-AWQ`/`Qwen2.5-Coder-32B-Instruct-AWQ` na Colab `A100`/`L4`, uz opcioni test `deepseek-v4-pro` za `Builder`) i zaključati zvaničnu postavu modela.
+- [x] **3-Frontier multi-harness arhitektura (`Codex`/DeepSeek + `Antigravity`/Gemini 4 Hydrogen High + `Codex`/GPT-6.2 Sol High):** implementirani `scripts/setup-agy-home.sh`, `scripts/agy-df-builder.sh`, `scripts/codex-df-chatgpt-seat.sh`, `--auth-mode subscription` u `scripts/setup-codex-home.sh`, `--preset 3-frontier` u `scripts/launch-factory-run.sh` i sinhronizovan `scripts/reset-live-room.sh`; uživo potvrđena sva 4 seat-a (`df14-coordinator`, `df14-builder` sa `GEMINI.md` mandatom + `factory` MCP-om bez ličnih MCP-ova, `df14-spec-auditor` direktno na OpenAI pretplatu bez proxy-ja, `spike-verifier` sa `deepseek-flash-verifier`).
+- [ ] **Prvi kompletan 3-Frontier test run u živoj BAND sobi (`runs/ad-hoc-live`) + Stage 2 UI provera:** pokrenuti zadatak u svežoj sobi i proveriti kraj-na-kraj rad nove postave.
 - [ ] **[RT-10]** 60-minutni *soak test* sa BAND Desktopom, 4 seat-a, Docker-om i `gpu-screen-recorder` pod `systemd-inhibit` (merenje RAM-a, swap-a, diska i integriteta snimka).
 - [ ] Probni Stage 1 na istorijskom `dispatch` zadatku + `harness check` sa realnim eksportovanim `room.json` i `usage.json`.
 - [ ] Zamrzavanje mandata git tagom **`mandates-frozen-pre-reveal`** pre objave zvaničnog zadatka (12. dec).

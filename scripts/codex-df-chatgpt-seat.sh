@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export CODEX_HOME="${DF_CHATGPT_CODEX_HOME:-$HOME/.codex-df-chatgpt}"
+export PATH="${HOME}/.local/share/mise/command-wrappers/bin:${HOME}/.local/share/mise/shims:${HOME}/.local/bin:${PATH}"
+
+if [[ -z "${DF_SEAT_ROLE:-}" ]]; then
+  case "$(basename "$PWD")" in
+    coordinator) export DF_SEAT_ROLE="coordinator" ;;
+    worktrees|stage-*-builder) export DF_SEAT_ROLE="builder" ;;
+    auditor|stage-*) export DF_SEAT_ROLE="spec-auditor" ;;
+    verifier) export DF_SEAT_ROLE="verifier" ;;
+  esac
+fi
+
+exec_args=()
+for arg in "$@"; do
+  [[ -n "$arg" ]] && exec_args+=("$arg")
+done
+
+CODEX_BIN="$(command -v codex || true)"
+if [[ -z "$CODEX_BIN" ]]; then
+  echo "Error: codex binary not found in PATH" >&2
+  exit 127
+fi
+
+exec "$CODEX_BIN" "${exec_args[@]}"

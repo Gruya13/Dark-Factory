@@ -4,7 +4,11 @@ set -euo pipefail
 CODEX_HOME_DIR="${HOME}/.codex-dark-factory"
 PROXY_URL="http://127.0.0.1:8080/v1"
 MODEL_NAME="qwen2.5-14b"
+AUTH_MODE="proxy"
+REASONING_EFFORT=""
+SOURCE_AUTH="${HOME}/.codex/auth.json"
 MCP_SCRIPT="/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs"
+MCP_ARGS=()
 TRUST_DIRS=()
 
 usage() {
@@ -14,12 +18,16 @@ Usage: setup-codex-home.sh [options]
 Idempotently configures an isolated Codex home directory for Dark Factory BAND seats.
 
 Options:
-  --codex-home <dir>   Target CODEX_HOME directory (default: $HOME/.codex-dark-factory)
-  --proxy-url <url>    Local LLM proxy base URL (default: http://127.0.0.1:8080/v1)
-  --model <name>       Default model name (default: qwen2.5-14b)
-  --mcp-script <path>  Path to dark-factory-mcp.mjs (default: /home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs)
-  --trust-dir <path>   Project directory to mark trusted (repeatable)
-  -h, --help           Show this help message
+  --codex-home <dir>        Target CODEX_HOME directory (default: $HOME/.codex-dark-factory)
+  --auth-mode <mode>        proxy | subscription (default: proxy)
+  --proxy-url <url>         Local LLM proxy base URL (default: http://127.0.0.1:8080/v1)
+  --model <name>            Default model name (default: qwen2.5-14b)
+  --reasoning-effort <lvl>  Optional model_reasoning_effort (e.g. low|medium|high)
+  --source-auth <path>      Source auth.json for subscription mode (default: $HOME/.codex/auth.json)
+  --mcp-script <path>       Path to dark-factory-mcp.mjs (default: /home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs)
+  --mcp-arg <arg>           Extra CLI argument appended to dark-factory-mcp.mjs (repeatable)
+  --trust-dir <path>        Project directory to mark trusted (repeatable)
+  -h, --help                Show this help message
 EOF
 }
 
@@ -37,6 +45,11 @@ while [[ $# -gt 0 ]]; do
       CODEX_HOME_DIR="$2"
       shift 2
       ;;
+    --auth-mode)
+      [[ $# -ge 2 ]] || { echo "Error: --auth-mode requires a value" >&2; exit 2; }
+      AUTH_MODE="$2"
+      shift 2
+      ;;
     --proxy-url)
       [[ $# -ge 2 ]] || { echo "Error: --proxy-url requires a value" >&2; exit 2; }
       PROXY_URL="$2"
@@ -47,9 +60,24 @@ while [[ $# -gt 0 ]]; do
       MODEL_NAME="$2"
       shift 2
       ;;
+    --reasoning-effort)
+      [[ $# -ge 2 ]] || { echo "Error: --reasoning-effort requires a value" >&2; exit 2; }
+      REASONING_EFFORT="$2"
+      shift 2
+      ;;
+    --source-auth)
+      [[ $# -ge 2 ]] || { echo "Error: --source-auth requires a value" >&2; exit 2; }
+      SOURCE_AUTH="$2"
+      shift 2
+      ;;
     --mcp-script)
       [[ $# -ge 2 ]] || { echo "Error: --mcp-script requires a value" >&2; exit 2; }
       MCP_SCRIPT="$2"
+      shift 2
+      ;;
+    --mcp-arg)
+      [[ $# -ge 2 ]] || { echo "Error: --mcp-arg requires a value" >&2; exit 2; }
+      MCP_ARGS+=("$2")
       shift 2
       ;;
     --trust-dir)
@@ -69,25 +97,54 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$AUTH_MODE" in
+  proxy|subscription) ;;
+  *) echo "Error: --auth-mode must be 'proxy' or 'subscription' (got: $AUTH_MODE)" >&2; exit 2 ;;
+esac
+
 mkdir -p "$CODEX_HOME_DIR"
+
+if [[ "$AUTH_MODE" == "subscription" ]]; then
+  if [[ ! -f "$SOURCE_AUTH" ]]; then
+    echo "Error: --auth-mode subscription requires auth.json at: $SOURCE_AUTH" >&2
+    exit 1
+  fi
+  TMP_AUTH="$(mktemp "${CODEX_HOME_DIR}/.auth.json.tmp.XXXXXX")"
+  cp "$SOURCE_AUTH" "$TMP_AUTH"
+  chmod 0600 "$TMP_AUTH"
+  mv -f "$TMP_AUTH" "${CODEX_HOME_DIR}/auth.json"
+fi
 
 TMP_CONFIG="$(mktemp "${CODEX_HOME_DIR}/.config.toml.tmp.XXXXXX")"
 trap 'rm -f "$TMP_CONFIG"' EXIT
 
 {
   printf '# Managed by scripts/setup-codex-home.sh (isolated Dark Factory CODEX_HOME)\n'
-  printf 'model_provider = "factory"\n'
+  if [[ "$AUTH_MODE" == "proxy" ]]; then
+    printf 'model_provider = "factory"\n'
+  fi
   printf 'model = "%s"\n' "$(toml_escape "$MODEL_NAME")"
+  if [[ -n "$REASONING_EFFORT" ]]; then
+    printf 'model_reasoning_effort = "%s"\n' "$(toml_escape "$REASONING_EFFORT")"
+  fi
   printf 'approval_policy = "never"\n'
-  printf '\n'
-  printf '[model_providers.factory]\n'
-  printf 'name = "Dark Factory Proxy"\n'
-  printf 'base_url = "%s"\n' "$(toml_escape "$PROXY_URL")"
-  printf 'wire_api = "responses"\n'
+  if [[ "$AUTH_MODE" == "proxy" ]]; then
+    printf '\n'
+    printf '[model_providers.factory]\n'
+    printf 'name = "Dark Factory Proxy"\n'
+    printf 'base_url = "%s"\n' "$(toml_escape "$PROXY_URL")"
+    printf 'wire_api = "responses"\n'
+  fi
   printf '\n'
   printf '[mcp_servers.factory]\n'
   printf 'command = "node"\n'
-  printf 'args = ["%s"]\n' "$(toml_escape "$MCP_SCRIPT")"
+  printf 'args = ["%s"' "$(toml_escape "$MCP_SCRIPT")"
+  if [[ ${#MCP_ARGS[@]} -gt 0 ]]; then
+    for arg in "${MCP_ARGS[@]}"; do
+      printf ', "%s"' "$(toml_escape "$arg")"
+    done
+  fi
+  printf ']\n'
   printf 'env_vars = ["DF_SEAT_ROLE"]\n'
   printf 'startup_timeout_sec = 30\n'
   printf 'tool_timeout_sec = 600\n'
