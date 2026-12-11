@@ -6,13 +6,13 @@
 
 ## 1. Cilj, Merljiva Strategija i Izvori Pravila
 
-Izgradnja determinističke, dokazno zaključane **Dark Factory** arhitekture unutar **BAND Desktop** okruženja sa lokalnim `Codex` (`codex-app-server`) seat-ovima i determinističkim MCP dokaznim motorom (`dark-factory-mcp`), pokretane isključivo **malim open-weight modelima** radi ravnopravnog učešća u oba nagradna fonda:
+Izgradnja determinističke, dokazno zaključane **Dark Factory** arhitekture unutar **BAND Desktop** okruženja sa lokalnim `Codex` (`codex-app-server`) seat-ovima i determinističkim MCP dokaznim motorom (`dark-factory-mcp`), pokretane **najjačim dostupnim open-weight modelima iz više nezavisnih familija** (API + Colab `L4`/`A100`) radi ravnopravnog učešća u oba nagradna fonda *(napomena: 10. decembra organizatori su ukinuli `≤ 32B` Small Models ograničenje i otvorili oba fonda za sve modele)*:
 
-- **$2,000 Starfield Small Models** ($1,000 / $600 / $400)
+- **$2,000 Starfield General Prizes** ($1,000 / $600 / $400) *(ranije „Small Models”, od 10. dec otvoreno za sve modele)*
 - **$1,500 BAND Overall** ($750 / $500 / $250)
-- **Dodatni budžet:** **$0**
+- **Dodatni API budžet:** **$0** *(uz postojeće DeepSeek / NVIDIA NIM / Groq ključeve i Colab `~265.6 CU`)*
 
-Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski proizvodi `metrics.json` sa izmerenim ishodima na malim modelima (*stages passed*, *wall-clock* vreme po fazi, tokeni i CU po nalogu, broj grešaka koje je slepi `Spec-Auditor` uhvatio pre isporuke, broj 3-strike eskalacija). U `FACTORY.md` poredimo izmerene rezultate između Run #1, #2 i #3.
+Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski proizvodi `metrics.json` sa izmerenim ishodima po modelu i ulozi (*stages passed*, *wall-clock* vreme po fazi, tokeni i CU po nalogu, broj grešaka koje je slepi `Spec-Auditor` uhvatio pre isporuke, broj 3-strike eskalacija). U `FACTORY.md` poredimo izmerene rezultate između Run #1, #2 i #3.
 
 ### Zvanični odgovori organizatora sa Discorda (7. decembar 2026 — zaključano)
 
@@ -30,17 +30,26 @@ Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski p
 - [x] **Dodatni artefakti u predajnom repou:** Test skripte (`Spec-Auditor`), beleške agenata (`MEMORY.md`), `metrics.json` i run logovi su **dobrodošli** u javnom GitHub repozitorijumu.
 - [x] **Predaja bez live demo URL-a & PDF preporuka:** Forma traži: ime tima, naziv projekta, opis, **PDF prezentaciju** (≤ 50 MB, bez limita strana i bez obaveznih sekcija; preporuka organizatora: *band & seat-ovi, kako ide handoff, koje faze su prošle i šta je puklo*), **demo video** (≤ 5 min) i **javni GitHub repo**. Live demo URL nije potreban.
 
-**Ažurirana strategija modela (11. decembar — `+100 CU` otključao `L4` / `A100` / `G4` na Colab-u + aktivni API ključevi):**
-- **Za *Starfield Small Models* (`≤ 32B` ukupnih parametara na svim seat-ovima, `$2,000`):** zahvaljujući novom `+100 CU` saldu (`~265.6 CU` ukupno) i otključanim **`L4` (24 GB)** / **`A100`** / **`G4`** karticama, možemo pokretati **`Qwen/Qwen2.5-Coder-32B-Instruct-AWQ`** ili **`Qwen/Qwen3-32B-AWQ`** (`32B ≤ 32B` — tačno na gornjoj granici Small Models praga!) na `L4`/`A100` bez ikakvih API rate limita, uparene sa drugom `≤ 32B` familijom (`nemotron-30b-verifier`, `gpt-oss-20b` ili `Meta-Llama-3.1-8B`).
-- **Za *BAND Overall* (`$1,500`) i brze iteracije (`0 CU`):** `DeepSeek API` (`deepseek-flash` za `Coordinator`/`Builder`) + unapređeni `Spec-Auditor` (`mistral-large-4`, `kimi-k3.1-pro` ili `Qwen3-32B-AWQ` na Colab `L4`/`A100`) + `Verifier` (`nemotron-30b-verifier` / `gpt-oss-20b`). *(Napomena iz 11. dec `ad-hoc-live` forenzike: `nemotron-30b` je solidan za `Verifier`, ali u `Spec-Auditor` ulozi pravi sistematske `pytest`/Playwright greške — zato `Spec-Auditor` prebacujemo na jači model pre zamrzavanja!)*
+### VELIKA PROMENA PRAVILA (`wbz` & `Steve`, Discord + sajt — 10. decembar 2026)
+
+- [x] **Ukinuta kategorija malih modela (`≤ 32B` prag više NE važi):** `wbz` (10. dec, 13:14 CET) i ažurirani sajt potvrđuju: *"All models are allowed. Focus on open-weight models through an API, and running a model locally is optional."* / *"No more small-model category. You can pick whichever model fits your idea best. If you asked about small models earlier, you no longer need to use one."*
+- [x] **Starfield `$2,000` sada su *General Prizes* (`$1,000 / $600 / $400`) + BAND `$1,500` (`$750 / $500 / $250`):** `Steve` (10. dec, 16:22 CET) potvrdio da se open-weight i zatvoreni modeli ocenjuju jednako (*"It doesn't matter, whichever option works for you"*).
+- [x] **Kick-off & Live Q&A, BAND Pro kod i YouTube video:** Kick-off je **ponedeljak, 14. decembar u 18:00 CET (`17:00 UTC`)** na Starfield Labs Discord **Main Stage**-u (dele se faze, testovi i težine bodovanja; `ofermend` daje **BAND Pro promo kod** na kick-offu). Zadatak još nije objavljen zaključno sa 11. dec uveče (očekuje se ~12. dec uz email + site notifikaciju). Demo video (≤ 5 min, sa obaveznim snimkom BAND Desktop sobe) prihvata **YouTube link ili direktan upload**. Proglašenje pobednika: kraj prve nedelje januara.
+- [x] **Struktura mandata iz tutorijala (`write-agent-mandate-ai-hackathon-team`):** organizatori preporučuju 4 jasna naslova (`## Owns`, `## Picks up work`, `## Passes work on`, `## Says no when`) + strogi generički test (*„da li drugi tim za potpuno drugačiji zadatak može koristiti mandate kakvi jesu”*).
+
+**Prilagođena frontier multi-family strategija (11. decembar — bez `≤ 32B` ograničenja):**
+- **`Coordinator` + `Builder` (Familija #1 — DeepSeek API):** `deepseek-flash` / **`deepseek-v4-pro`** (frontier coding snaga bez veštačkog 32B limita).
+- **`Spec-Auditor` (Familija #2 — nezavisna frontier familija za 0 korelisanih slepih tačaka):** prebaciti sa `nemotron-30b` (`lightning`) na jači model druge familije — **`moonshotai/kimi-k3.1-pro`**, **`mistralai/mistral-large-4-1t-a52b`** ili **`nvidia/nemotron-3.5-super-vl-120b-a12b`** na NVIDIA NIM (`$0`, bez SSE hang-a), ili **`Qwen/Qwen3-32B-AWQ`** / **`Qwen/Qwen2.5-Coder-32B-Instruct-AWQ`** na otključanom Colab **`A100` / `L4`** (`~265.6 CU`, nula API rate limita).
+- **`Verifier` (Familija #2/#3):** `nemotron-30b-verifier` (`968 ms`, 0× `429`, provereno pouzdan za `dfmcp_verify`/`dfmcp_seal` na `4/4 toy`). *(Napomena: `twilightster` pitao 11. dec da li BAND routine od strane Lead agenta spada u steering — bez odgovora organizatora, ne oslanjamo se na to.)*
 
 ### Tabela izvora pravila i status provere
 
 | Pravilo / Referenca | Izvor | Status | Datum / Napomena |
 | --- | --- | --- | --- |
-| Datumi, nagrade ($3,500), 3 kriterijuma bodovanja, opšti diskvalifikatori | `starfieldlabs.ai/ai-hackathons/dark-factory-hackathon` | **[V]** Verifikovano | 6. dec 2026 |
-| Opšta pravila predaje (MP4/WebM ≤ 5 min, editovan OK, mora pokazati BAND Desktop sobu, < 300 MB upload, PDF ≤ 50 MB) | `starfieldlabs.ai/hackathon-rules` + Discord | **[V]** Verifikovano | 7. dec 2026 |
-| Small Models prag `<= 32B` ukupnih parametara (MoE = total), svi seat-ovi mali, jedna prijava može osvojiti oba fonda, deklaracija u `FACTORY.md` vs `room.json` | Organizator, Discord | **[V]** Verifikovano | 7. dec 2026 |
+| Datumi, nagrade ($3,500), 3 kriterijuma bodovanja, opšti diskvalifikatori | `starfieldlabs.ai/ai-hackathons/dark-factory-hackathon` | **[V]** Verifikovano i ažurirano | 11. dec 2026 |
+| Opšta pravila predaje (YouTube link ili MP4/WebM upload ≤ 5 min, editovan OK, mora pokazati BAND Desktop sobu, PDF ≤ 50 MB) | `starfieldlabs.ai/ai-hackathons/dark-factory-hackathon` + `/hackathon-rules` | **[V]** Verifikovano | 11. dec 2026 |
+| Small Models prag `<= 32B` ukupnih parametara | `wbz`, Discord (7. dec) | **[ZASTARELO — 10. dec]** | Ukinuto odlukom organizatora 10. dec! |
+| **Ukinuta Small Models kategorija; svi modeli dozvoljeni (API open-weight fokus, lokalno opciono; open vs closed jednako bodovani); Starfield $2,000 = General prizes; Main Stage kick-off (14. dec 18:00 CET)** | `wbz` & `Steve` (Discord) + `starfieldlabs.ai` | **[V]** Verifikovano | **10.–11. dec 2026** |
 | **`docker build --network=none`** (i build i runtime bez mreže — spakovati sve zavisnosti ili čist stdlib) | Organizator, Discord | **[V]** Verifikovano | 7. dec 2026 — **kritična razlika u odnosu na `tlv-buildathon-2026`!** |
 | Restart srušenog seat-a/daemona dozvoljen bez slanja poruka i bez izmene mandata; BAND free plan bez kartice | Organizator, Discord | **[V]** Verifikovano | 7. dec 2026 |
 | Više run-ova tokom nedelje, vežbanje na zadatku 2 dana ranije (predati run kreće posle kick-offa u čistoj sobi), zadatak u fajlu (< 5.000 char BAND limit), bez live demo URL-a, dodatni testovi/logovi dobrodošli u repou, PDF preporuka | Steve (Organizator), Discord | **[V]** Verifikovano | 9. dec 2026 |
@@ -205,7 +214,7 @@ Dark-Factory/
 #### Dan 6 — Petak, 11. decembar: Izolacija Chat Zadataka, Auditor Upgrade, Soak Test & Zamrzavanje Mandata
 - [x] **[Anti-Leakage & Ad-Hoc Izolacija (`0 CU`)]** Ugrađeni: (1) `dfmcp_prepare({ stage, spec_text })` za čisto pokretanje proizvoljnog chat zadatka bez mešanja projekata, (2) `scripts/reset-live-room.sh` (briše stare sobe/kontejnere, resetuje `runs/ad-hoc-live`, restartuje `df-llm-proxy.service` + `band-desktop-df.service` i sinhronizuje 4 seat-a), (3) `stripThinkTags` zakrpa za nezatvorene `<think>` blokove u `llm-proxy.mjs` (sprečava curenje razmišljanja u glavni BAND chat), (4) `py_compile`, zabrana `pytest.skip`/`xfail` i Playwright `expect` import garda u `dfmcp_register_tests` (`6e8eaf1`), (5) stroga zabrana čitanja `scratch/checks`/`scratch/auditor` u `builder.md` i zabrana savijanja koda prema pogrešnom testu.
 - [x] **[Colab `+100 CU` nadogradnja & Auditor forenzika]** Uplaćeno `+100 CU` na Colab (otključani **`L4`**, **`A100`**, **`G4`** GPU + TPU; ukupan fond **`~265.6 CU`**). Live test `runs/ad-hoc-live` zapečatio `stage-1-green` na novom ad-hoc zadatku i empirijski dokazao da `nemotron-30b` (`lightning`) u `Spec-Auditor` ulozi pravi sistematske `pytest`/Playwright greške (`assert_locator`, `requests`, `page.goto("/")`, `is_visible()` na praznom `<ul>`) → spreman upgrade `Spec-Auditor`-a (`mistral-large-4`, `kimi-k3.1-pro` ili `Qwen3-32B-AWQ` / `Qwen2.5-Coder-32B-AWQ` na Colab `L4`/`A100`).
-- [ ] **Zamena `Spec-Auditor` modela + Stage 2 UI provera** (`Qwen3-32B-AWQ` / `Qwen2.5-Coder-32B-AWQ` na Colab `L4`/`A100` za `≤ 32B` Small Models, ili `mistral-large-4` / `kimi-k3.1-pro` na NVIDIA NIM za API Overall) i finalna odluka o zvaničnoj postavi modela.
+- [ ] **Zamena `Spec-Auditor` modela + Stage 2 UI provera (bez `≤ 32B` limita):** testirati najbolji frontier model druge familije (`mistralai/mistral-large-4-1t-a52b`, `moonshotai/kimi-k3.1-pro` ili `nvidia/nemotron-3.5-super-vl-120b-a12b` na NVIDIA NIM `$0`, ili `Qwen/Qwen3-32B-AWQ`/`Qwen2.5-Coder-32B-Instruct-AWQ` na Colab `A100`/`L4`, uz opcioni test `deepseek-v4-pro` za `Builder`) i zaključati zvaničnu postavu modela.
 - [ ] **[RT-10]** 60-minutni *soak test* sa BAND Desktopom, 4 seat-a, Docker-om i `gpu-screen-recorder` pod `systemd-inhibit` (merenje RAM-a, swap-a, diska i integriteta snimka).
 - [ ] Probni Stage 1 na istorijskom `dispatch` zadatku + `harness check` sa realnim eksportovanim `room.json` i `usage.json`.
 - [ ] Zamrzavanje mandata git tagom **`mandates-frozen-pre-reveal`** pre objave zvaničnog zadatka (12. dec).
