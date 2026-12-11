@@ -386,6 +386,21 @@ async function handlePrepare(args, config) {
   }
 
   const runRoot = requireRunRoot(config, 'dfmcp_prepare');
+  const hasInlineSpec = typeof args.spec_text === 'string' && args.spec_text.trim().length > 0;
+  const cfgSpecPath = config.specDir
+    ? path.join(path.resolve(config.specDir), `stage-${args.stage}.md`)
+    : null;
+  const hasDiskSpec = Boolean(cfgSpecPath && fs.existsSync(cfgSpecPath) && fs.statSync(cfgSpecPath).isFile());
+
+  if (!hasInlineSpec && !hasDiskSpec) {
+    return toolJsonResult({
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      stage: args.stage,
+      error: `ACTION_REQUIRED: No specification file exists on disk for Stage ${args.stage}. Call dfmcp_prepare({ stage: ${args.stage}, spec_text: "<verbatim Stage ${args.stage} specification>" }) so stage-${args.stage}-spec.md is written on disk for Builder and Spec-Auditor.`,
+    });
+  }
+
   const dirs = initRunDirectories({ runRoot });
   const prepared = prepareStageWorkspace({
     resultDir: dirs.resultDir,
@@ -401,22 +416,19 @@ async function handlePrepare(args, config) {
   const auditorSpecPath = path.join(specDestDir, `stage-${args.stage}.md`);
   const worktreeSpecPath = path.join(dirs.worktreesDir, `stage-${args.stage}-spec.md`);
 
-  if (typeof args.spec_text === 'string' && args.spec_text.trim().length > 0) {
+  if (hasInlineSpec) {
     specText = args.spec_text.trim();
     atomicWriteFileSync(auditorSpecPath, `${specText}\n`);
     atomicWriteFileSync(worktreeSpecPath, `${specText}\n`);
     builderSpecPath = worktreeSpecPath;
     specSource = 'inline';
-  } else if (config.specDir) {
-    const cfgSpecPath = path.join(path.resolve(config.specDir), `stage-${args.stage}.md`);
-    if (fs.existsSync(cfgSpecPath) && fs.statSync(cfgSpecPath).isFile()) {
-      fs.mkdirSync(specDestDir, { recursive: true });
-      fs.copyFileSync(cfgSpecPath, auditorSpecPath);
-      fs.copyFileSync(cfgSpecPath, worktreeSpecPath);
-      builderSpecPath = worktreeSpecPath;
-      specText = fs.readFileSync(cfgSpecPath, 'utf8').trim();
-      specSource = 'spec-dir';
-    }
+  } else if (hasDiskSpec) {
+    fs.mkdirSync(specDestDir, { recursive: true });
+    fs.copyFileSync(cfgSpecPath, auditorSpecPath);
+    fs.copyFileSync(cfgSpecPath, worktreeSpecPath);
+    builderSpecPath = worktreeSpecPath;
+    specText = fs.readFileSync(cfgSpecPath, 'utf8').trim();
+    specSource = 'spec-dir';
   }
 
   return toolJsonResult({
@@ -757,7 +769,7 @@ async function handleVerify(args, config) {
       code: 'PRECONDITION_FAILED',
       stage: args.stage,
       commit_sha: args.commit_sha,
-      error: `Stage ${args.stage} has no registered spec tests. Call dfmcp_register_tests first.`,
+      error: `WAIT_FOR_AUDITOR: Stage ${args.stage} has no registered spec tests yet (Spec-Auditor has not called dfmcp_register_tests). Do NOT message peers or retry in a loop — wait until Spec-Auditor or Coordinator sends spec_tests_sha256, reply 'Waiting for Spec-Auditor.' now and end your turn.`,
     });
   }
 
@@ -1008,13 +1020,17 @@ async function handleSeal(args, config) {
   const separator = existingMemory.endsWith('\n') || existingMemory.length === 0 ? '' : '\n';
   atomicWriteFileSync(memoryPath, `${existingMemory}${separator}${entry}`);
 
+  const followUp = args.stage < 4
+    ? `starts Stage ${args.stage + 1}`
+    : 'confirms all stages are complete';
+
   return toolJsonResult({
     ok: true,
     stage: args.stage,
     main_commit_sha: sealed.mainCommitSha,
     candidate_commit_sha: sealed.candidateCommitSha,
     tag: sealed.tag,
-    next_action: `Stage ${args.stage} is SEALED (${sealed.tag}, main=${sealed.mainCommitSha})! Immediately send ONE jam_send to Coordinator's exact @handle (NOT Builder) reporting tag=${sealed.tag} and main_commit_sha=${sealed.mainCommitSha} so Coordinator starts Stage ${args.stage + 1}, then reply 'Done.'.`,
+    next_action: `Stage ${args.stage} is SEALED (${sealed.tag}, main=${sealed.mainCommitSha})! Immediately send ONE jam_send to Coordinator's exact @handle (NOT Builder) reporting tag=${sealed.tag} and main_commit_sha=${sealed.mainCommitSha} so Coordinator ${followUp}, then reply 'Done.'.`,
   });
 }
 

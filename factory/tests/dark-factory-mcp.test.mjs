@@ -476,9 +476,21 @@ test('dfmcp_write_file writes atomically inside role-scoped stage directories an
     assert.equal(beforePrep.payload.ok, false);
     assert.equal(beforePrep.payload.code, 'PRECONDITION_FAILED');
 
-    // Coordinator prepares Stage 1.
-    const prep = await coord.callTool('dfmcp_prepare', { stage: 1 });
+    // Coordinator calling dfmcp_prepare without --spec-dir and without spec_text must return PRECONDITION_FAILED
+    // before creating worktrees, then succeed once spec_text is supplied.
+    const missingSpec = await coord.callTool('dfmcp_prepare', { stage: 1 });
+    assert.equal(missingSpec.payload.ok, false);
+    assert.equal(missingSpec.payload.code, 'PRECONDITION_FAILED');
+    assert.match(missingSpec.payload.error, /spec_text/);
+    assert.equal(fs.existsSync(path.join(runRoot, 'scratch', 'worktrees', 'stage-1-builder')), false);
+
+    // Coordinator prepares Stage 1 with inline spec_text.
+    const prep = await coord.callTool('dfmcp_prepare', {
+      stage: 1,
+      spec_text: '# Stage 1 Test Spec\nGET /health -> 200 {"status":"ok"}\n',
+    });
     assert.equal(prep.payload.ok, true);
+    assert.ok(fs.existsSync(prep.payload.builderSpecPath));
 
     // Builder writes files directly and with redundant stage-1/ prefix.
     const w1 = await builder.callTool('dfmcp_write_file', {
