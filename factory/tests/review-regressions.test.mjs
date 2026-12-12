@@ -977,3 +977,93 @@ test('P1-6b: production launcher enables --strict-roles and wrappers enforce DF_
     fs.rmSync(runRoot, { recursive: true, force: true });
   }
 });
+
+test('boundary: official prepare keeps the selected track spec on first call', async () => {
+  const { tmpDir, runRoot } = makeTempRun('df-official-spec-');
+  try {
+    const specDir = path.join(HARNESS_ROOT, 'challenges', 'dispatch', 'spec');
+    const original = fs.readFileSync(path.join(specDir, 'stage-1.md'), 'utf8');
+    const cfg = roleCfg(parseConfig([
+      '--run-root', runRoot,
+      '--strict-roles',
+      '--track', 'dispatch',
+      '--harness-root', HARNESS_ROOT,
+      '--spec-dir', specDir,
+      '--harness-python', path.join(HARNESS_ROOT, '.venv/bin/python'),
+    ], {}), 'coordinator');
+    assert.equal(cfg.verificationMode, 'official');
+
+    const { scratchDir, worktreesDir } = initRunDirectories({ runRoot });
+    const stored = path.join(scratchDir, 'specs', 'stage-1.md');
+    fs.mkdirSync(path.dirname(stored), { recursive: true });
+    fs.writeFileSync(stored, original);
+
+    const conflict = await callJson('dfmcp_prepare', {
+      stage: 1,
+      spec_text: 'Intentionally different inline test spec.',
+    }, cfg);
+    assert.equal(conflict.ok, false, 'Different official spec was accepted');
+    assert.equal(conflict.code, 'SPEC_CONFLICT');
+    assert.equal(fs.readFileSync(stored, 'utf8'), original);
+    assert.equal(fs.existsSync(path.join(scratchDir, 'stage-1-state.json')), false);
+    assert.equal(fs.existsSync(path.join(worktreesDir, 'stage-1-builder')), false);
+
+    const first = await callJson('dfmcp_prepare', { stage: 1, spec_text: original }, cfg);
+    assert.equal(first.ok, true);
+    const resume = await callJson('dfmcp_prepare', { stage: 1 }, cfg);
+    assert.equal(resume.ok, true);
+    const spec = await callJson('dfmcp_read_spec', { stage: 1 }, cfg);
+    assert.equal(spec.spec_sha256, sha256(original));
+  } finally {
+    makeWritable(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('boundary: completed single-stage run refuses a second stage', async () => {
+  const { tmpDir, runRoot } = makeTempRun('df-stage-limit-');
+  try {
+    const cfg = parseConfig(['--run-root', runRoot, '--strict-roles', '--max-stages', '1'], {});
+    const coord = roleCfg(cfg, 'coordinator');
+    const builder = roleCfg(cfg, 'builder');
+    const auditor = roleCfg(cfg, 'spec-auditor');
+    const verifier = roleCfg(cfg, 'verifier', { _isolatedGateRunner: okGateRunner(1) });
+
+    const invoke = async (name, args, role) => {
+      const res = await callJson(name, { stage: 1, ...args }, role);
+      assert.equal(res.ok, true, name + ' ' + (res.code || ''));
+      return res;
+    };
+
+    await invoke('dfmcp_prepare', { spec_text: 'GET /health' }, coord);
+    for (const [file, content] of Object.entries({
+      'server.py': validServerPy(),
+      'Dockerfile': 'FROM python:3.12-alpine\nCMD ["python","server.py"]\n',
+      'RUN.md': '# Run\n',
+    })) {
+      await invoke('dfmcp_write_file', { path: file, content }, builder);
+    }
+    const c = await invoke('dfmcp_commit', { summary: 'single stage' }, builder);
+    await invoke('dfmcp_write_file', { path: 'test_stage_1.py', content: validTestPy() }, auditor);
+    const t = await invoke('dfmcp_register_tests', { clauses_count: 2 }, auditor);
+    const pair = { commit_sha: c.commit_sha, spec_tests_sha256: t.spec_tests_sha256 };
+    await invoke('dfmcp_verify', pair, verifier);
+    await invoke('dfmcp_seal', pair, verifier);
+
+    const status = await callJson('dfmcp_status', {}, coord);
+    assert.equal(status.run_complete, true);
+    assert.equal(status.allowed_actions.includes('dfmcp_prepare'), false);
+
+    const extra = await callJson('dfmcp_prepare', { stage: 2, spec_text: 'extra stage' }, coord);
+    assert.equal(extra.ok, false, 'Stage 2 started after 1/1 was complete');
+    const readExtra = await callJson('dfmcp_read_spec', { stage: 2 }, coord);
+    assert.equal(readExtra.ok, false, 'Stage 2 spec opened beyond max_stages=1');
+    const { scratchDir, worktreesDir } = initRunDirectories({ runRoot });
+    assert.equal(fs.existsSync(path.join(scratchDir, 'stage-2-state.json')), false);
+    assert.equal(fs.existsSync(path.join(worktreesDir, 'stage-2-builder')), false);
+    assert.equal((await callJson('dfmcp_status', {}, coord)).run_complete, true);
+  } finally {
+    makeWritable(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

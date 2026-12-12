@@ -889,6 +889,49 @@ async function handlePrepare(args, config) {
   const hasDiskSpec = Boolean(cfgSpecPath && fs.existsSync(cfgSpecPath) && fs.statSync(cfgSpecPath).isFile());
   const persistedFile = persistedSpecPath(dirs.scratchDir, args.stage);
   const hasPersistedSpec = Boolean(fs.existsSync(persistedFile) && fs.statSync(persistedFile).isFile());
+  const isOfficialMode = config.verificationMode === 'official' || Boolean(config.track);
+
+  const diskSpecText = hasDiskSpec ? fs.readFileSync(cfgSpecPath, 'utf8') : null;
+  const persistedSpecText = hasPersistedSpec ? fs.readFileSync(persistedFile, 'utf8') : null;
+
+  if (isOfficialMode) {
+    if (hasInlineSpec) {
+      const providedSha = sha256Hex(args.spec_text);
+      if (diskSpecText !== null && sha256Hex(diskSpecText) !== providedSha) {
+        const expectedSha = sha256Hex(diskSpecText);
+        return toolJsonResult({
+          ok: false,
+          code: 'SPEC_CONFLICT',
+          stage: args.stage,
+          existing_spec_sha256: expectedSha,
+          provided_spec_sha256: providedSha,
+          error: `SPEC_CONFLICT: Official track '${config.track || 'official'}' Stage ${args.stage} specification on disk (${expectedSha}) differs from provided inline spec_text (${providedSha}). Pass identical spec text or omit spec_text.`,
+        });
+      }
+      if (persistedSpecText !== null && sha256Hex(persistedSpecText) !== providedSha) {
+        const expectedSha = sha256Hex(persistedSpecText);
+        return toolJsonResult({
+          ok: false,
+          code: 'SPEC_CONFLICT',
+          stage: args.stage,
+          existing_spec_sha256: expectedSha,
+          provided_spec_sha256: providedSha,
+          error: `SPEC_CONFLICT: Persisted official Stage ${args.stage} specification (${expectedSha}) differs from provided inline spec_text (${providedSha}). Pass identical spec text or omit spec_text.`,
+        });
+      }
+    } else if (diskSpecText !== null && persistedSpecText !== null && sha256Hex(diskSpecText) !== sha256Hex(persistedSpecText)) {
+      const expectedSha = sha256Hex(diskSpecText);
+      const persistedSha = sha256Hex(persistedSpecText);
+      return toolJsonResult({
+        ok: false,
+        code: 'SPEC_CONFLICT',
+        stage: args.stage,
+        existing_spec_sha256: expectedSha,
+        provided_spec_sha256: persistedSha,
+        error: `SPEC_CONFLICT: Official track Stage ${args.stage} source spec (${expectedSha}) conflicts with persisted copy (${persistedSha}).`,
+      });
+    }
+  }
 
   if (!hasInlineSpec && !hasDiskSpec && !hasPersistedSpec) {
     return toolJsonResult({
@@ -902,8 +945,8 @@ async function handlePrepare(args, config) {
   const rawSpecExact = hasInlineSpec
     ? args.spec_text
     : hasDiskSpec
-      ? fs.readFileSync(cfgSpecPath, 'utf8')
-      : fs.readFileSync(persistedFile, 'utf8');
+      ? diskSpecText
+      : persistedSpecText;
   const specSource = hasInlineSpec ? 'inline' : hasDiskSpec ? 'spec-dir' : 'persisted';
   const specSha256 = sha256Hex(rawSpecExact);
   const specBytes = Buffer.byteLength(rawSpecExact, 'utf8');
@@ -3014,6 +3057,18 @@ export async function handleToolCall(params, config) {
         error: `Seat role '${role}' is not allowed to call '${String(name)}'. Allowed tools: ${ROLE_ALLOWED_TOOLS[role].join(', ')}`,
       });
     }
+  }
+
+  const maxStages = config?.maxStages || DEFAULT_MAX_STAGES;
+  if (args && args.stage !== undefined && Number.isInteger(args.stage) && args.stage > maxStages) {
+    return toolJsonResult({
+      ok: false,
+      code: 'STAGE_OUT_OF_RANGE',
+      stage: args.stage,
+      max_stages: maxStages,
+      tool: String(name),
+      error: `STAGE_OUT_OF_RANGE: Stage ${args.stage} exceeds configured max_stages=${maxStages} for this run.`,
+    });
   }
 
   switch (name) {
