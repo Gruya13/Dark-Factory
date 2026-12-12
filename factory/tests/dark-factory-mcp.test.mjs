@@ -691,3 +691,37 @@ test('dfmcp_prepare inline spec_text overrides --spec-dir and dfmcp_register_tes
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('re-calling dfmcp_prepare clears stale stage state and registered checks from prior sessions', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'df-mcp-prep-clean-'));
+  const runRoot = path.join(tmpRoot, 'run');
+  const coord = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SEAT_ROLE: 'coordinator' } });
+
+  try {
+    await coord.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'prep-clean', version: '1.0.0' } });
+    coord.notify('notifications/initialized');
+
+    // Seed stale stage-1 state & registered checks from a simulated previous session.
+    const scratchDir = path.join(runRoot, 'scratch');
+    const staleChecksDir = path.join(scratchDir, 'checks', 'stage-1');
+    const staleAuditorChecksDir = path.join(scratchDir, 'auditor', 'stage-1', 'checks');
+    fs.mkdirSync(staleChecksDir, { recursive: true });
+    fs.mkdirSync(staleAuditorChecksDir, { recursive: true });
+    fs.writeFileSync(path.join(scratchDir, 'stage-1-state.json'), '{"spec_tests_sha256":"stale"}\n');
+    fs.writeFileSync(path.join(staleChecksDir, 'test_stage_1.py'), 'def test_old():\n    assert False\n');
+    fs.writeFileSync(path.join(staleAuditorChecksDir, 'test_stage_1.py'), 'def test_old():\n    assert False\n');
+
+    const prep = await coord.callTool('dfmcp_prepare', {
+      stage: 1,
+      spec_text: '# Fresh Stage 1 Spec\nGET /health -> 200\n',
+    });
+    assert.equal(prep.payload.ok, true);
+    assert.equal(fs.existsSync(path.join(scratchDir, 'stage-1-state.json')), false);
+    assert.equal(fs.existsSync(path.join(staleChecksDir, 'test_stage_1.py')), false);
+    assert.equal(fs.existsSync(path.join(staleAuditorChecksDir, 'test_stage_1.py')), false);
+    assert.equal(fs.existsSync(staleAuditorChecksDir), true);
+  } finally {
+    await coord.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

@@ -450,6 +450,15 @@ async function handlePrepare(args, config) {
     scaffoldDir: config.scaffoldDir || undefined,
   });
 
+  // Clear any stale stage state or previously registered tests so re-preparing a stage
+  // never verifies a new candidate against leftover tests from an earlier session.
+  fs.rmSync(stageStatePath(dirs.scratchDir, args.stage), { force: true });
+  fs.rmSync(path.join(dirs.scratchDir, `stage-${args.stage}-state.lock`), { force: true });
+  fs.rmSync(path.join(dirs.checksDir, `stage-${args.stage}`), { recursive: true, force: true });
+  const auditorChecksDir = path.join(prepared.auditorDir, 'checks');
+  fs.rmSync(auditorChecksDir, { recursive: true, force: true });
+  fs.mkdirSync(auditorChecksDir, { recursive: true });
+
   let builderSpecPath = null;
   let specText = null;
   let specSource = null;
