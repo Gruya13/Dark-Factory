@@ -81,3 +81,60 @@ test('collectRunMetrics aggregates stage states, auditor catches, 3-strike escal
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('collectRunMetrics supports dark-factory-mcp snake_case schema and MEMORY.md sealed fallback', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-metrics-snake-'));
+  const scratchDir = path.join(tmpDir, 'scratch');
+  fs.mkdirSync(path.join(scratchDir, 'logs'), { recursive: true });
+
+  try {
+    fs.writeFileSync(
+      path.join(scratchDir, 'stage-1-state.json'),
+      JSON.stringify({
+        stage: 1,
+        clauses_count: 10,
+        spec_tests_sha256: 'sha111',
+        verifications: {
+          'bad::sha111': { ok: false, failure_phase: 'suites', suites: [{ stage: 1, passed: false }] },
+          'good::sha111': { ok: true, failure_phase: null, suites: [{ stage: 1, passed: true }] },
+        },
+        sealed: {
+          main_commit_sha: 'aaaa1111bbbb2222cccc3333dddd4444eeee5555',
+          tag: 'stage-1-green',
+        },
+      }),
+    );
+
+    fs.writeFileSync(
+      path.join(scratchDir, 'stage-2-state.json'),
+      JSON.stringify({
+        stage: 2,
+        clauses_count: 16,
+        spec_tests_sha256: 'sha222',
+        verifications: {
+          'good2::sha222': { ok: true, failure_phase: null, suites: [{ stage: 1, passed: true }, { stage: 2, passed: true }] },
+        },
+      }),
+    );
+
+    fs.writeFileSync(
+      path.join(scratchDir, 'MEMORY.md'),
+      '# Dark Factory Memory\n\n- Stage 2 sealed: main=ffff00001111 candidate=222233334444 tag=stage-2-green tests=sha222 (2026-12-11T20:30:00.000Z)\n',
+    );
+
+    const { metrics } = collectRunMetrics({ scratchDir, runId: 'snake-run' });
+    assert.equal(metrics.stagesPassed, 2);
+    assert.equal(metrics.totalAuditorCatches, 1);
+    assert.equal(metrics.stages['1'].sealed, true);
+    assert.equal(metrics.stages['1'].tag, 'stage-1-green');
+    assert.equal(metrics.stages['1'].clausesCount, 10);
+    assert.equal(metrics.stages['1'].specTestsSha256, 'sha111');
+    assert.equal(metrics.stages['1'].auditorCatches, 1);
+    assert.equal(metrics.stages['2'].sealed, true);
+    assert.equal(metrics.stages['2'].tag, 'stage-2-green');
+    assert.equal(metrics.stages['2'].clausesCount, 16);
+    assert.equal(metrics.stages['2'].specTestsSha256, 'sha222');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

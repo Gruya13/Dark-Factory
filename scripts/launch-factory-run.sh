@@ -32,6 +32,7 @@ STAGE_LIST="1 2 3 4"
 SEAT_PREFIX=""
 OWNER_HANDLE="grujovic.igor89"
 DRY_RUN="0"
+PREPARE_ONLY="0"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -57,6 +58,7 @@ while [[ $# -gt 0 ]]; do
     --seat-prefix) SEAT_PREFIX="$2"; shift 2 ;;
     --owner) OWNER_HANDLE="$2"; shift 2 ;;
     --dry-run) DRY_RUN="1"; shift 1 ;;
+    --prepare-only) PREPARE_ONLY="1"; shift 1 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -77,7 +79,7 @@ else
 fi
 
 if [[ -z "$RUN_ID" ]]; then
-  RUN_ID="${TRACK}-$(date +%Y%m%d-%H%M%S)"
+  RUN_ID="${TRACK:-run}-$(date +%Y%m%d-%H%M%S)"
 fi
 if [[ -z "$ROOM_TITLE" ]]; then
   ROOM_TITLE="Dark Factory — ${RUN_ID}"
@@ -131,10 +133,11 @@ else
   FACTORY_DESC="Four-seat local BAND Desktop Codex factory (\`${SEAT_PREFIX}-coordinator\`, \`${SEAT_PREFIX}-builder\`, \`${SEAT_PREFIX}-spec-auditor\`, \`${VERIFIER_SEAT_NAME}\`) backed by deterministic proof-gated MCP tools (\`dfmcp_*\`)."
 fi
 
+TRACK_LABEL="${TRACK:-custom}"
 cat > "${RESULT_DIR}/README.md" <<EOF
-# Proof-Gated Dark Factory — ${TRACK}
+# Proof-Gated Dark Factory — ${TRACK_LABEL}
 
-Automated submission repository for track \`${TRACK}\` (\`${RUN_ID}\`).
+Automated submission repository for track \`${TRACK_LABEL}\` (\`${RUN_ID}\`).
 EOF
 
 cat > "${RESULT_DIR}/FACTORY.md" <<EOF
@@ -152,11 +155,15 @@ git -C "$RESULT_DIR" commit -m "Initialize submission repository and mandates" >
 
 COMMON_MCP_ARGS=(
   --mcp-arg "--run-root" --mcp-arg "$RUN_ROOT"
-  --mcp-arg "--spec-dir" --mcp-arg "$SPEC_DIR"
-  --mcp-arg "--track" --mcp-arg "$TRACK"
   --mcp-arg "--harness-root" --mcp-arg "$HARNESS_ROOT"
   --mcp-arg "--harness-python" --mcp-arg "$HARNESS_PYTHON"
 )
+if [[ -n "$SPEC_DIR" ]]; then
+  COMMON_MCP_ARGS+=(--mcp-arg "--spec-dir" --mcp-arg "$SPEC_DIR")
+fi
+if [[ -n "$TRACK" ]]; then
+  COMMON_MCP_ARGS+=(--mcp-arg "--track" --mcp-arg "$TRACK")
+fi
 if [[ -n "$SCAFFOLD_DIR" ]]; then
   COMMON_MCP_ARGS+=(--mcp-arg "--scaffold-dir" --mcp-arg "$SCAFFOLD_DIR")
 fi
@@ -211,20 +218,24 @@ if [[ "$PRESET" == "3-frontier" ]]; then
   fi
 
   # 3. Isolated Antigravity ACP home for Builder.
-  AGY_SCAFFOLD_ARGS=()
+  AGY_EXTRA_ARGS=()
+  if [[ -n "$SPEC_DIR" ]]; then
+    AGY_EXTRA_ARGS+=(--spec-dir "$SPEC_DIR")
+  fi
+  if [[ -n "$TRACK" ]]; then
+    AGY_EXTRA_ARGS+=(--track "$TRACK")
+  fi
   if [[ -n "$SCAFFOLD_DIR" ]]; then
-    AGY_SCAFFOLD_ARGS=(--scaffold-dir "$SCAFFOLD_DIR")
+    AGY_EXTRA_ARGS+=(--scaffold-dir "$SCAFFOLD_DIR")
   fi
   "${ROOT_DIR}/scripts/setup-agy-home.sh" \
     --gemini-dir "$AGY_GEMINI_DIR" \
     --model-label "Gemini 4 Hydrogen (High)" \
     --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
     --run-root "$RUN_ROOT" \
-    --spec-dir "$SPEC_DIR" \
-    --track "$TRACK" \
     --harness-root "$HARNESS_ROOT" \
     --harness-python "$HARNESS_PYTHON" \
-    "${AGY_SCAFFOLD_ARGS[@]}" \
+    "${AGY_EXTRA_ARGS[@]}" \
     --seat-role "builder" \
     --instructions-file "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md" \
     --trust-dir "${SCRATCH_DIR}/worktrees" \
@@ -349,6 +360,11 @@ else
   create_or_update_codex_seat "${VERIFIER_SEAT_NAME}"        "${SCRATCH_DIR}/seats/verifier"    "inherit" "$PROXY_WRAPPER" "read-only"       "$MODEL_B" "" "${RESULT_DIR}/mandates/${VERIFIER_SEAT_NAME}.md"
 fi
 
+if [[ "$PREPARE_ONLY" == "1" ]]; then
+  echo "PREPARED_OK preset=${PRESET} run_root=${RUN_ROOT} result_dir=${RESULT_DIR} scratch_dir=${SCRATCH_DIR}"
+  exit 0
+fi
+
 ROOM_ID=$("$BAND_BIN" chat new \
   --as "${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator" \
   --with "${OWNER_HANDLE}/${SEAT_PREFIX}-builder" \
@@ -360,13 +376,15 @@ ROOM_ID=$("$BAND_BIN" chat new \
 
 COORD_ID=$("$BAND_BIN" room participants "$ROOM_ID" | awk -v h="${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator" '$1==h {for(i=1;i<=NF;i++) if($i ~ /^id=/) {sub(/^id=/,"",$i); sub(/\)$/,"",$i); print $i}}')
 
-COORD_SPECS_DIR="${SCRATCH_DIR}/seats/coordinator/task-specs"
-mkdir -p "$COORD_SPECS_DIR"
-for s in $STAGE_LIST; do
-  if [[ -f "${SPEC_DIR}/stage-${s}.md" ]]; then
-    cp "${SPEC_DIR}/stage-${s}.md" "${COORD_SPECS_DIR}/stage-${s}.md"
-  fi
-done
+if [[ -n "$SPEC_DIR" ]]; then
+  COORD_SPECS_DIR="${SCRATCH_DIR}/seats/coordinator/task-specs"
+  mkdir -p "$COORD_SPECS_DIR"
+  for s in $STAGE_LIST; do
+    if [[ -f "${SPEC_DIR}/stage-${s}.md" ]]; then
+      cp "${SPEC_DIR}/stage-${s}.md" "${COORD_SPECS_DIR}/stage-${s}.md"
+    fi
+  done
+fi
 
 PROMPT_FILE="${SCRATCH_DIR}/initial-prompt.md"
 cat > "$PROMPT_FILE" <<EOF

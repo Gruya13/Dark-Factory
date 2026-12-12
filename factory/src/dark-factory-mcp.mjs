@@ -821,7 +821,7 @@ async function handleVerify(args, config) {
       code: 'PRECONDITION_FAILED',
       stage: args.stage,
       commit_sha: args.commit_sha,
-      error: `WAIT_FOR_AUDITOR: Stage ${args.stage} has no registered spec tests yet (Spec-Auditor has not called dfmcp_register_tests). Do NOT message peers or retry in a loop — wait until Spec-Auditor or Coordinator sends spec_tests_sha256, reply 'Waiting for Spec-Auditor.' now and end your turn.`,
+      error: `WAIT_FOR_AUDITOR: Stage ${args.stage} has no registered spec tests yet (Spec-Auditor has not called dfmcp_register_tests). Send at most ONE brief reminder to Spec-Auditor (if not already sent) and do NOT retry in a loop — wait until Spec-Auditor or Coordinator sends spec_tests_sha256, reply 'Waiting for Spec-Auditor.' now and end your turn.`,
     });
   }
 

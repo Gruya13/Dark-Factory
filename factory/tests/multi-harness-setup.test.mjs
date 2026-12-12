@@ -138,3 +138,43 @@ test('launch-factory-run.sh --preset 3-frontier --dry-run syncs multi-harness ma
     fs.rmSync(runRoot, { recursive: true, force: true });
   }
 });
+
+test('launch-factory-run.sh --spec-dir "" --track "" omits spec-dir and track from MCP args', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-empty-spec-dry-'));
+  const runId = `test-emptyspec-${Date.now()}`;
+  const runRoot = `/home/gru/Projects/Dark-Factory/runs/${runId}`;
+  const proxyHome = path.join(tmpDir, 'codex-proxy');
+  const chatgptHome = path.join(tmpDir, 'codex-chatgpt');
+  const agyDir = path.join(tmpDir, 'gemini-builder');
+
+  try {
+    const out = execFileSync(
+      LAUNCH_SCRIPT,
+      [
+        '--preset', '3-frontier',
+        '--run-id', runId,
+        '--track', '',
+        '--spec-dir', '',
+        '--codex-home', proxyHome,
+        '--chatgpt-codex-home', chatgptHome,
+        '--agy-gemini-dir', agyDir,
+        '--dry-run',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.match(out, /DRY_RUN_OK preset=3-frontier/);
+
+    const codexCfg = fs.readFileSync(path.join(proxyHome, 'config.toml'), 'utf8');
+    assert.match(codexCfg, /"--run-root"/);
+    assert.doesNotMatch(codexCfg, /"--spec-dir"/);
+    assert.doesNotMatch(codexCfg, /"--track"/);
+
+    const agyCfg = JSON.parse(fs.readFileSync(path.join(agyDir, 'config', 'mcp_config.json'), 'utf8'));
+    assert.ok(agyCfg.mcpServers.factory.args.includes('--run-root'));
+    assert.ok(!agyCfg.mcpServers.factory.args.includes('--spec-dir'));
+    assert.ok(!agyCfg.mcpServers.factory.args.includes('--track'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(runRoot, { recursive: true, force: true });
+  }
+});

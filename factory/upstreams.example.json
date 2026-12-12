@@ -1,57 +1,54 @@
 {
   "models": {
-    "qwen2.5-coder-14b": {
+    "deepseek-flash": {
       "primary": {
+        "baseUrl": "https://api.deepseek.com",
+        "apiKeyEnv": "DEEPSEEK_API_KEY",
+        "model": "deepseek-chat",
+        "wire": "responses",
+        "stripNamespacePrefix": true,
+        "excludeToolNamespaces": ["multi_agent_v1", "mcp__jam_tasks"],
+        "excludeTools": [
+          "jam_ask_user",
+          "jam_reply_to_message",
+          "get_goal",
+          "create_goal",
+          "update_goal",
+          "list_mcp_resources",
+          "list_mcp_resource_templates",
+          "read_mcp_resource",
+          "request_user_input",
+          "view_image"
+        ],
+        "maxRetries": 2,
+        "retryBaseMs": 500,
+        "timeoutMs": 120000
+      },
+      "fallback": {
         "baseUrl": "https://df-l4-a.ig-systems.rs/v1",
         "model": "qwen2.5-coder-14b",
         "wire": "chat",
         "stripSystemBlocks": true,
         "stripNamespacePrefix": true,
         "rescueTextToolCalls": true,
-        "compactSystemPrompt": "You are an autonomous coding agent in a 4-seat BAND room. Follow your seat role strictly. Use exec_command to read/write files inside your assigned directory, dfmcp_* tools for stage prepare/commit/register_tests/verify/seal, and jam_send to message the next peer by @handle. Never write preambles or ask the user questions. Call jam_no_reply after sending your handoff.",
-        "excludeToolNamespaces": ["multi_agent_v1", "mcp__jam_tasks"],
-        "excludeTools": [
-          "jam_ask_user",
-          "jam_reply_to_message",
-          "get_goal",
-          "create_goal",
-          "update_goal",
-          "list_mcp_resources",
-          "list_mcp_resource_templates",
-          "read_mcp_resource",
-          "request_user_input",
-          "view_image"
-        ],
-        "maxRetries": 1,
-        "retryBaseMs": 300,
-        "timeoutMs": 120000
-      },
-      "fallback": {
-        "baseUrl": "https://replace-with-fallback-endpoint/v1",
-        "apiKeyEnv": "DF_FALLBACK_PROVIDER_CRED",
-        "model": "qwen/qwen2.5-14b-instruct",
-        "wire": "chat",
-        "stripSystemBlocks": true,
-        "stripNamespacePrefix": true,
         "excludeToolNamespaces": ["multi_agent_v1", "mcp__jam_tasks"],
         "excludeTools": ["jam_ask_user"],
         "maxRetries": 1,
         "retryBaseMs": 500,
-        "maxRetryAfterMs": 2000,
         "timeoutMs": 120000
       }
     },
-    "qwen2.5-7b": {
+    "deepseek-flash-verifier": {
       "primary": {
-        "baseUrl": "https://df-l4-b.ig-systems.rs/v1",
-        "model": "qwen2.5-7b",
-        "wire": "chat",
-        "stripSystemBlocks": true,
+        "baseUrl": "https://api.deepseek.com",
+        "apiKeyEnv": "DEEPSEEK_API_KEY",
+        "model": "deepseek-chat",
+        "wire": "responses",
         "stripNamespacePrefix": true,
-        "rescueTextToolCalls": true,
-        "compactSystemPrompt": "You are an autonomous coding agent in a 4-seat BAND room. Follow your seat role strictly. Use exec_command to read/write files inside your assigned directory, dfmcp_* tools for stage prepare/commit/register_tests/verify/seal, and jam_send to message the next peer by @handle. Never write preambles or ask the user questions. Call jam_no_reply after sending your handoff.",
         "excludeToolNamespaces": ["multi_agent_v1", "mcp__jam_tasks"],
         "excludeTools": [
+          "exec_command",
+          "write_stdin",
           "jam_ask_user",
           "jam_reply_to_message",
           "get_goal",
@@ -63,8 +60,8 @@
           "request_user_input",
           "view_image"
         ],
-        "maxRetries": 1,
-        "retryBaseMs": 300,
+        "maxRetries": 2,
+        "retryBaseMs": 500,
         "timeoutMs": 120000
       }
     }

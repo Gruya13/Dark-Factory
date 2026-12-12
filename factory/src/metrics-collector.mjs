@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 function atomicWriteJson(filePath, data) {
   const absPath = path.resolve(filePath);
@@ -8,6 +9,19 @@ function atomicWriteJson(filePath, data) {
   const tmpPath = `${absPath}.tmp-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
   fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
   fs.renameSync(tmpPath, absPath);
+}
+
+function readMemorySealedStages(scratchDir) {
+  const memoryPath = path.join(scratchDir, 'MEMORY.md');
+  const map = new Map();
+  if (!fs.existsSync(memoryPath)) return map;
+  const content = fs.readFileSync(memoryPath, 'utf8');
+  const regex = /^-\s+Stage\s+(\d+)\s+sealed:\s+main=([0-9a-f]+).*?\btag=(\S+)/gm;
+  for (const match of content.matchAll(regex)) {
+    const stageNum = Number(match[1]);
+    map.set(stageNum, { mainCommitSha: match[2], tag: match[3] });
+  }
+  return map;
 }
 
 /**
@@ -33,6 +47,7 @@ export function collectRunMetrics({
   let stagesPassed = 0;
   let totalAuditorCatches = 0;
   let totalEscalations3Strike = 0;
+  const memorySealedByStage = readMemorySealedStages(absScratch);
 
   for (let stage = 1; stage <= 4; stage += 1) {
     const statePath = path.join(absScratch, `stage-${stage}-state.json`);
@@ -44,20 +59,23 @@ export function collectRunMetrics({
     const failedVerifies = verifications.filter((v) => v && v.ok === false);
     // An auditor catch is a verify run where isolated blind suite(s) failed before seal.
     const auditorCatches = failedVerifies.filter((v) => (
-      v.failurePhase === 'suites'
+      v.failure_phase === 'suites'
+      || v.failurePhase === 'suites'
       || (Array.isArray(v.suites) && v.suites.some((s) => s.passed === false))
     )).length;
     const escalations3Strike = failedVerifies.length >= 3 ? Math.floor(failedVerifies.length / 3) : 0;
-    const sealed = Boolean(state.sealed && state.sealed.mainCommitSha);
+    const memorySealed = memorySealedByStage.get(stage);
+    const sealedCommit = state.sealed?.main_commit_sha || state.sealed?.mainCommitSha || memorySealed?.mainCommitSha || null;
+    const sealed = Boolean(sealedCommit);
     if (sealed) stagesPassed += 1;
     totalAuditorCatches += auditorCatches;
     totalEscalations3Strike += escalations3Strike;
 
     stagesSummary[String(stage)] = {
       sealed,
-      tag: state.sealed?.tag ?? null,
-      clausesCount: state.tests?.clausesCount ?? 0,
-      specTestsSha256: state.tests?.specTestsSha256 ?? null,
+      tag: state.sealed?.tag ?? memorySealed?.tag ?? null,
+      clausesCount: state.clauses_count ?? state.tests?.clausesCount ?? 0,
+      specTestsSha256: state.spec_tests_sha256 ?? state.tests?.specTestsSha256 ?? null,
       verifyAttempts,
       failedVerifies: failedVerifies.length,
       auditorCatches,
@@ -173,4 +191,34 @@ export function collectRunMetrics({
   const targetOut = outPath ? path.resolve(outPath) : path.join(absScratch, 'metrics.json');
   atomicWriteJson(targetOut, metrics);
   return { metrics, outPath: targetOut };
+}
+
+function parseCliArgs(argv) {
+  const opts = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--scratch-dir') {
+      opts.scratchDir = argv[++i];
+    } else if (arg === '--usage-log') {
+      opts.usageLogPath = argv[++i];
+    } else if (arg === '--room-transcript') {
+      opts.roomTranscriptPath = argv[++i];
+    } else if (arg === '--run-id') {
+      opts.runId = argv[++i];
+    } else if (arg === '--out') {
+      opts.outPath = argv[++i];
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  if (!opts.scratchDir) {
+    throw new Error('Missing required argument: --scratch-dir <dir>');
+  }
+  return opts;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  const opts = parseCliArgs(process.argv.slice(2));
+  const { metrics, outPath } = collectRunMetrics(opts);
+  process.stdout.write(JSON.stringify({ outPath, ...metrics }, null, 2) + '\n');
 }

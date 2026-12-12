@@ -167,7 +167,9 @@ Dark-Factory/
     setup-agy-home.sh         # Izolovani ~/.gemini-df-builder (factory MCP + GEMINI.md mandat)
     agy-df-builder.sh         # Antigravity ACP wrapper za Builder seat
     reset-live-room.sh        # Reset runs/ad-hoc-live + sinhronizacija sva 4 BAND seat-a
-    launch-factory-run.sh     # Pokretač izolovanih run-ova (--preset 3-frontier|proxy-only)
+    launch-factory-run.sh     # Pokretač izolovanih run-ova (--preset 3-frontier|proxy-only, --prepare-only)
+    judge-verify.sh           # Jednokomandna "Judge Simulation" provera iz čistog klona
+    ensure-services.sh        # Idempotentni podizač/provera llm-proxy, BAND Desktop-a i Docker-a
   factory/
     package.json            # Node ESM (>=22), 0 spoljnih zavisnosti za jezgro
     spike/                  # Day 1 spike-mcp.mjs za testiranje timeouta i alata
@@ -227,7 +229,12 @@ Dark-Factory/
 - [x] **Red Team P0/P1/P2 Hardening (`41/41` testova zeleno, `0` `vocabulary.py` prekršaja):** zatvoreno svih 9 rupa iz forenzičkog pregleda: (1) `result/.git/hooks/pre-commit` blokira direktan `git commit` van `dfmcp_commit`, (2) fizička slepoća zaključana na OS/konfig nivou (`--disable-shell` `shell_tool = false` za `Spec-Auditor`, `--sandbox` + `allowNonWorkspaceAccess: false` + uklonjen `RESULT_DIR` iz `Builder` workspace-a), (3) `acpContextUsage` u `metrics-collector.mjs` za ACP potrošnju konteksta, (4) `withStageStateLock` protiv trke 4 MCP procesa + idempotentni `dfmcp_verify` (`cached: true`) i `dfmcp_seal` (`already_sealed: true` + `SEAL_HYGIENE_FAILED`), (5) proširene ekstenzije i extensionless `#!` skripte u `validateSubmissionHygiene`, (6) `unset PYTHONHOME PYTHONPATH LD_LIBRARY_PATH` u svim wrapperima, (7) ojačani mandati (zabrana duplog `@` taga iz `Builder`-a, zabrana diktiranja `HTMLParser`-a iz `Coordinator`-a, podskup provere JSON polja u `Spec-Auditor`-u i obavezni `@Verifier` ack na završetku za `check.py` Gate 2), i (8) zakrpa mrtve tačke u `verifier.md` (obavezan re-verify istog `commit_sha` čim stigne **nov** `spec_tests_sha256`) + automatsko čišćenje zastarelog `stage-N-state.json` i `checks/stage-N/` u `dfmcp_prepare`.
 - [x] **[RT-10] 60-minutni *soak test* završen (`121` uzorak, `121 MB` H.264 1080p MP4):** detalji izmereni iznad (`memAvailMb ≥ 6,655 MB`, `diskFreeMb` delta `154 MB`, svi servisi i sva 4 BAND seat-a ostala `Connected running=true`).
 - [x] **`harness check` & `harness usage` nad realnim BAND Web eksportima (`room.json` + `usage.json`, `0` grešaka):** `runs/toy-4of4-green` + `Dark-Factory-toy-4-4-GREEN-DeepSeek-Nemotron-30B.json` (`9` sesija, `usage.review` `'model_flags': ''`) i `runs/3frontier-4of4-green` + `leager.json` (`518` poruka, `scope: full`) prošli **`harness check --track toy`** sa izlaznim kodom **`0`** (*"ok — gates 1, 2 and the mandate part of gate 4 pass"*).
-- [x] **Zamrzavanje mandata git tagom `mandates-frozen-pre-reveal` (`HEAD`):** kreiran anotirani tag pre objave zvaničnog zadatka (`41/41` testova zeleno, `0` `vocabulary.py` prekršaja, sve zakrpe i `verifier.md` re-verify izuzetak uključeni). *(Dodatni `dispatch` Stage 1 probni run ostaje opcion ako ostane vremena pre objave zadatka.)*
+- [x] **Finalno celokupno zatezanje sistema, `metrics-collector.mjs` fix, `judge-verify.sh`, `ensure-services.sh` i kvalitet koda (`43/43` testova, `0` prekršaja):**
+  - Popravljen `factory/src/metrics-collector.mjs` (podrška za stvarnu `snake_case` šemu iz `dark-factory-mcp.mjs`, `MEMORY.md` fallback za istorijske run-ove i direktan CLI režim); izmereno na `runs/3frontier-4of4-green` (`stagesPassed: 4`, klauzule `10/16/32/48`, `acpContextUsage` `135,200 / 1,048,576`) i `runs/toy-4of4-green` (`stagesPassed: 4`, `totalAuditorCatches: 12`, `totalEscalations3Strike: 3`).
+  - Dodat `--prepare-only` i čist prazan `--spec-dir ""` / `--track ""` u `scripts/launch-factory-run.sh`, kreiran `scripts/judge-verify.sh` (čist klon u `/tmp`, higijena, `harness check`, `usage.review()`, `metrics.json`, `docker build --network=none --no-cache`, `harness run --all --mode isolated` — potvrđen **`JUDGE_VERIFY_OK`** nad `runs/toy-4of4-green` i `runs/3frontier-4of4-green`) i `scripts/ensure-services.sh` (oporavak posle restarta), ažuriran `factory/upstreams.example.json` (bez tajni) i usklađena `WAIT_FOR_AUDITOR` poruka u `dark-factory-mcp.mjs`.
+  - Unapređen kvalitet koda u `factory/mandates/builder.md` (`0` `vocabulary.py` prekršaja: `EXPOSE 8080`, modularna podela fajlova kada faza poraste umesto monolita, bezbedan DOM bez `innerHTML` + `AbortController`/request-seq garda za `fetch`).
+  - Svučene bazne slike `python:3.12-alpine` (`75.5 MB`) i `python:3.12-slim` (`178 MB`) i uklonjene stare testne `df-stage/*` slike.
+- [x] **Zamrzavanje mandata git tagom `mandates-frozen-pre-reveal` (`HEAD`):** osvežen anotirani tag posle finalnog zatezanja i poliranja `builder.md` pre objave zadatka (`43/43` testova zeleno, `0` `vocabulary.py` prekršaja). *(Dodatni `dispatch` Stage 1 probni run ostaje opcion ako ostane vremena pre objave zadatka.)*
 
 ---
 
@@ -237,7 +244,7 @@ Dark-Factory/
 - [ ] Čitanje objavljenog zadatka (~12. dec) **bez dodavanja task-specifičnih detalja u mandate**
 - [ ] **[RT-08]** `diff` zvaničnog `harness/` paketa naspram `arena/tlv-buildathon-2026/harness/` i provera svih pravila u tabeli izvora
 - [ ] **[RT-11]** *Post-reveal lint* mandata protiv rečnika novog zadatka (dozvoljene samo generičke izmene uz novi git tag)
-- [ ] `docker pull` baznih slika i proba snimanja BAND Desktop prozora
+- [x] `docker pull` baznih Python slika (`python:3.12-alpine`, `python:3.12-slim` uz postojeće `node:22-alpine`/`node:22-bookworm-slim` i `df-harness-runner`); ostaje proba snimanja BAND Desktop prozora posle objave zadatka / pre Run #1
 
 ---
 
