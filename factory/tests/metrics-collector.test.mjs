@@ -65,6 +65,18 @@ test('collectRunMetrics aggregates stage states, auditor catches, 3-strike escal
     assert.equal(metrics.llm.wallClockSec, 120);
     assert.equal(metrics.llm.byModel['qwen2.5-14b'].inputTokens, 2000);
     assert.equal(metrics.llm.byModel['qwen2.5-7b'].fallbackCount, 1);
+
+    fs.writeFileSync(
+      path.join(scratchDir, 'logs', 'room-messages.txt'),
+      [
+        '2026-12-11T20:20:46Z [task] df14-builder (Agent): context 21400/1048576 tokens',
+        '2026-12-11T20:28:15Z [task] df14-builder (Agent): context 42150/1048576 tokens',
+      ].join('\n') + '\n',
+    );
+    const { metrics: m2 } = collectRunMetrics({ scratchDir, runId: 'run-test-acp' });
+    assert.equal(m2.acpContextUsage['df14-builder'].turns, 2);
+    assert.equal(m2.acpContextUsage['df14-builder'].peakContextTokens, 42150);
+    assert.equal(m2.acpContextUsage['df14-builder'].lastContextTokens, 42150);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

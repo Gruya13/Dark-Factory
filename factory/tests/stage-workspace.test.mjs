@@ -224,3 +224,43 @@ test('validateSubmissionHygiene rejects empty Dockerfile, invalid Dockerfile wit
     cleanupTemp(tmpDir);
   }
 });
+
+test('pre-commit hook blocks direct git commit while commitStageCandidate succeeds, and extensionless shebang scripts pass hygiene', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ws-hook-'));
+  try {
+    const runRoot = path.join(tmpDir, 'run');
+    const { resultDir, scratchDir } = initRunDirectories({ runRoot });
+    const prep = prepareStageWorkspace({ resultDir, scratchDir, stage: 1 });
+
+    fs.writeFileSync(path.join(prep.stageDir, 'Dockerfile'), 'FROM python:3.12-alpine\nWORKDIR /app\nCOPY . .\nCMD ["./server"]\n');
+    fs.writeFileSync(path.join(prep.stageDir, 'RUN.md'), '# Run\n`./server` on `$PORT`\n');
+    fs.writeFileSync(
+      path.join(prep.stageDir, 'server'),
+      '#!/usr/bin/env python3\nimport os\n# /health and PORT binding\nport = int(os.environ.get("PORT", "8080"))\n',
+      { mode: 0o755 },
+    );
+
+    const hygiene = validateSubmissionHygiene({
+      worktreeDir: prep.builderWorktreeDir,
+      stage: 1,
+      baseCommitSha: prep.baseCommitSha,
+    });
+    assert.equal(hygiene.ok, true, `Unexpected hygiene problems: ${hygiene.problems.join(', ')}`);
+
+    execFileSync('git', ['-C', prep.builderWorktreeDir, 'add', '--all', '--', 'stage-1']);
+    assert.throws(
+      () => execFileSync('git', ['-C', prep.builderWorktreeDir, 'commit', '-m', 'direct bypass'], { stdio: ['ignore', 'pipe', 'pipe'] }),
+      /Direct git commit is blocked/,
+    );
+
+    const committed = commitStageCandidate({
+      resultDir,
+      scratchDir,
+      stage: 1,
+      message: 'Via commitStageCandidate',
+    });
+    assert.match(committed.commitSha, /^[0-9a-f]{40}$/);
+  } finally {
+    cleanupTemp(tmpDir);
+  }
+});

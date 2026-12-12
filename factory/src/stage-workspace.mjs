@@ -24,7 +24,16 @@ const SKIP_SCAN_DIRS = new Set([
 
 const TEXT_SUFFIXES = new Set([
   '.md', '.py', '.txt', '.json', '.jsonl', '.yml', '.yaml', '.toml',
-  '.env', '.cfg', '.ini', '.js', '.ts', '.sh', '.go', '.rb', '.rs', '.java',
+  '.env', '.cfg', '.ini', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
+  '.sh', '.bash', '.go', '.rb', '.rs', '.java', '.kt', '.c', '.cc', '.cpp',
+  '.h', '.hpp', '.php', '.ex', '.exs', '.zig', '.cs', '.lua', '.pl',
+]);
+
+const SOURCE_SUFFIXES = new Set([
+  '.py', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
+  '.go', '.rs', '.java', '.kt', '.rb', '.sh', '.bash',
+  '.c', '.cc', '.cpp', '.h', '.hpp', '.php', '.ex', '.exs',
+  '.zig', '.cs', '.lua', '.pl',
 ]);
 
 const TEXT_NAMES = new Set(['Dockerfile', '.env', '.envrc', 'Makefile']);
@@ -40,11 +49,12 @@ const SECRETS = [
   ['url-credentials', /(?<=:\/\/)[^/\s:@"'\\]+:(?!\[redacted\]@)[^/\s@"'\\]+(?=@)/, false],
 ];
 
-function git(repoDir, args, { allowFail = false } = {}) {
+function git(repoDir, args, { allowFail = false, env = undefined } = {}) {
   try {
     return execFileSync('git', ['-C', repoDir, ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      ...(env ? { env: { ...process.env, ...env } } : {}),
     }).trimEnd();
   } catch (err) {
     if (allowFail) {
@@ -55,6 +65,22 @@ function git(repoDir, args, { allowFail = false } = {}) {
     error.stderr = stderr;
     throw error;
   }
+}
+
+function installPreCommitGuard(resultDir) {
+  const hooksDir = path.join(resultDir, '.git', 'hooks');
+  fs.mkdirSync(hooksDir, { recursive: true });
+  const hookPath = path.join(hooksDir, 'pre-commit');
+  const script = [
+    '#!/bin/sh',
+    'if [ "${DF_MCP_INTERNAL_COMMIT:-}" != "1" ]; then',
+    '  echo "ERROR: Direct git commit is blocked. Call MCP tool dfmcp_commit instead." >&2',
+    '  exit 1',
+    'fi',
+    '',
+  ].join('\n');
+  fs.writeFileSync(hookPath, script, { mode: 0o755 });
+  fs.chmodSync(hookPath, 0o755);
 }
 
 function validateStageNumber(stage) {
@@ -199,9 +225,13 @@ function ensureInitialCommitOnMain(resultDir) {
   const untrackedOrStaged = fs.readdirSync(resultDir).filter((name) => name !== '.git');
   if (untrackedOrStaged.length > 0) {
     git(resultDir, ['add', '--all']);
-    git(resultDir, ['commit', '-m', 'Initialize submission repository']);
+    git(resultDir, ['commit', '-m', 'Initialize submission repository'], {
+      env: { DF_MCP_INTERNAL_COMMIT: '1' },
+    });
   } else {
-    git(resultDir, ['commit', '--allow-empty', '-m', 'Initialize submission repository']);
+    git(resultDir, ['commit', '--allow-empty', '-m', 'Initialize submission repository'], {
+      env: { DF_MCP_INTERNAL_COMMIT: '1' },
+    });
   }
   return git(resultDir, ['rev-parse', 'HEAD']);
 }
@@ -214,6 +244,7 @@ export function prepareStageWorkspace({ resultDir, scratchDir, stage, scaffoldDi
   const absResult = path.resolve(resultDir);
   const absScratch = path.resolve(scratchDir);
   const baseCommitSha = ensureInitialCommitOnMain(absResult);
+  installPreCommitGuard(absResult);
 
   if (stage >= 2) {
     const prevStageDir = path.join(absResult, `stage-${stage - 1}`);
@@ -357,9 +388,23 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
       if (!stat.isFile() || stat.isSymbolicLink()) return;
       if (baseName === 'Dockerfile' || baseName === 'RUN.md' || baseName === 'README.md') return;
       const ext = path.extname(baseName).toLowerCase();
-      if (['.py', '.js', '.mjs', '.cjs', '.ts', '.go', '.rs', '.java', '.rb', '.sh'].includes(ext) && stat.size > 0) {
+      let isSourceCandidate = SOURCE_SUFFIXES.has(ext) && stat.size > 0;
+      let srcText = null;
+      if (!isSourceCandidate && ext === '' && stat.size > 0 && stat.size <= 512 * 1024) {
+        const buf = fs.readFileSync(fullPath);
+        if (!buf.includes(0)) {
+          const text = buf.toString('utf8');
+          if (text.startsWith('#!') || (stat.mode & 0o111) !== 0) {
+            isSourceCandidate = true;
+            srcText = text;
+          }
+        }
+      }
+      if (isSourceCandidate) {
         hasSourceFile = true;
-        const srcText = fs.readFileSync(fullPath, 'utf8');
+        if (srcText === null) {
+          srcText = fs.readFileSync(fullPath, 'utf8');
+        }
         if (/\/health\b/.test(srcText)) hasHealthRoute = true;
         if (/\bPORT\b/.test(srcText)) hasPortBinding = true;
       }
@@ -543,7 +588,7 @@ export function commitStageCandidate({
     '-c', 'commit.gpgsign=false',
     'commit',
     '-m', message,
-  ]);
+  ], { env: { DF_MCP_INTERNAL_COMMIT: '1' } });
 
   const commitSha = git(builderWorktreeDir, ['rev-parse', 'HEAD']);
   const treeLines = git(builderWorktreeDir, ['ls-tree', '-r', 'HEAD', '--', stagePrefix]);
@@ -607,7 +652,7 @@ export function sealStageToMain({ resultDir, scratchDir, stage, commitSha }) {
     '--no-ff',
     '-m', `Seal stage-${stage} (${verifiedSha.slice(0, 12)})`,
     verifiedSha,
-  ]);
+  ], { env: { DF_MCP_INTERNAL_COMMIT: '1' } });
 
   const mainCommitSha = git(absResult, ['rev-parse', 'HEAD']);
   const tag = `stage-${stage}-green`;

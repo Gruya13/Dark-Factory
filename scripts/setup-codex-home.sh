@@ -6,6 +6,7 @@ PROXY_URL="http://127.0.0.1:8080/v1"
 MODEL_NAME="qwen2.5-14b"
 AUTH_MODE="proxy"
 REASONING_EFFORT=""
+DISABLE_SHELL="0"
 SOURCE_AUTH="${HOME}/.codex/auth.json"
 MCP_SCRIPT="/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs"
 MCP_ARGS=()
@@ -23,6 +24,7 @@ Options:
   --proxy-url <url>         Local LLM proxy base URL (default: http://127.0.0.1:8080/v1)
   --model <name>            Default model name (default: qwen2.5-14b)
   --reasoning-effort <lvl>  Optional model_reasoning_effort (e.g. low|medium|high)
+  --disable-shell           Disable built-in shell_tool in Codex [features]
   --source-auth <path>      Source auth.json for subscription mode (default: $HOME/.codex/auth.json)
   --mcp-script <path>       Path to dark-factory-mcp.mjs (default: /home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs)
   --mcp-arg <arg>           Extra CLI argument appended to dark-factory-mcp.mjs (repeatable)
@@ -64,6 +66,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "Error: --reasoning-effort requires a value" >&2; exit 2; }
       REASONING_EFFORT="$2"
       shift 2
+      ;;
+    --disable-shell)
+      DISABLE_SHELL="1"
+      shift 1
       ;;
     --source-auth)
       [[ $# -ge 2 ]] || { echo "Error: --source-auth requires a value" >&2; exit 2; }
@@ -134,6 +140,11 @@ trap 'rm -f "$TMP_CONFIG"' EXIT
     printf 'name = "Dark Factory Proxy"\n'
     printf 'base_url = "%s"\n' "$(toml_escape "$PROXY_URL")"
     printf 'wire_api = "responses"\n'
+  fi
+  if [[ "$DISABLE_SHELL" == "1" ]]; then
+    printf '\n'
+    printf '[features]\n'
+    printf 'shell_tool = false\n'
   fi
   printf '\n'
   printf '[mcp_servers.factory]\n'

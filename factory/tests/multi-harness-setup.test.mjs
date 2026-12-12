@@ -26,6 +26,7 @@ test('setup-codex-home.sh --auth-mode subscription writes OpenAI config without 
         '--codex-home', codexHome,
         '--model', 'gpt-6.2-sol',
         '--reasoning-effort', 'high',
+        '--disable-shell',
         '--mcp-script', '/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs',
         '--mcp-arg', '--run-root',
         '--mcp-arg', tmpDir,
@@ -39,6 +40,7 @@ test('setup-codex-home.sh --auth-mode subscription writes OpenAI config without 
     assert.doesNotMatch(cfg, /\[model_providers\.factory\]/);
     assert.match(cfg, /^model = "gpt-6\.2-sol"$/m);
     assert.match(cfg, /^model_reasoning_effort = "high"$/m);
+    assert.match(cfg, /\[features\]\nshell_tool = false/);
     assert.match(cfg, /\[mcp_servers\.factory\]/);
     assert.match(cfg, /"--run-root"/);
 
@@ -84,6 +86,7 @@ test('setup-agy-home.sh creates isolated factory-only MCP config, GEMINI.md mand
     const settings = JSON.parse(fs.readFileSync(path.join(dstGemini, 'antigravity-cli', 'settings.json'), 'utf8'));
     assert.equal(settings.model, 'Gemini 4 Hydrogen (High)');
     assert.equal(settings.toolPermission, 'always-proceed');
+    assert.equal(settings.allowNonWorkspaceAccess, false);
 
     const geminiMd = fs.readFileSync(path.join(dstGemini, 'config', 'GEMINI.md'), 'utf8');
     assert.match(geminiMd, /^Harness: Antigravity$/m);

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset PYTHONHOME PYTHONPATH LD_LIBRARY_PATH
 export CODEX_HOME="${DF_CODEX_HOME:-$HOME/.codex-dark-factory}"
 if [[ -z "${DF_SEAT_ROLE:-}" ]]; then
   case "$(basename "$PWD")" in

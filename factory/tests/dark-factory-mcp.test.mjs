@@ -425,6 +425,107 @@ test('dark-factory-mcp enforces PRECONDITION_FAILED, PROOF_REQUIRED, and complet
   }
 });
 
+test('dfmcp_verify caches ok=true verdicts, dfmcp_seal is idempotent, and Stage 4 seal next_action never mentions Stage 5', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'df-mcp-idemp-'));
+  const runRoot = path.join(tmpRoot, 'run');
+  const client = createMcpClient({ env: { DF_RUN_ROOT: runRoot } });
+
+  try {
+    await client.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'idemp-test', version: '1.0.0' } });
+    client.notify('notifications/initialized');
+
+    const resultDir = path.join(runRoot, 'result');
+    const scratchDir = path.join(runRoot, 'scratch');
+    fs.mkdirSync(resultDir, { recursive: true });
+    fs.mkdirSync(scratchDir, { recursive: true });
+
+    // Bootstrap result repo with valid stage-1..4 and a clean builder/stage-4 candidate commit.
+    execFileSync('git', ['-C', resultDir, 'init', '-b', 'main']);
+    execFileSync('git', ['-C', resultDir, 'config', 'user.name', 'dark-factory']);
+    execFileSync('git', ['-C', resultDir, 'config', 'user.email', 'factory@dark-factory.local']);
+    execFileSync('git', ['-C', resultDir, 'config', 'commit.gpgsign', 'false']);
+    for (const s of [1, 2, 3, 4]) {
+      const sDir = path.join(resultDir, `stage-${s}`);
+      fs.mkdirSync(sDir, { recursive: true });
+      fs.writeFileSync(path.join(sDir, 'Dockerfile'), 'FROM python:3.12-alpine\nWORKDIR /app\nCOPY . .\nCMD ["python","-u","server.py"]\n');
+      fs.writeFileSync(path.join(sDir, 'RUN.md'), '# Run\n`python -u server.py` on `$PORT`\n');
+      fs.writeFileSync(path.join(sDir, 'server.py'), 'import os\nPORT=8080\n# /health\n');
+    }
+    execFileSync('git', ['-C', resultDir, 'add', '--all']);
+    execFileSync('git', ['-C', resultDir, 'commit', '-m', 'base']);
+
+    execFileSync('git', ['-C', resultDir, 'checkout', '-b', 'builder/stage-4']);
+    fs.writeFileSync(path.join(resultDir, 'stage-4', 'server.py'), 'import os\nPORT=int(os.environ.get("PORT",8080))\n# /health v2\n');
+    execFileSync('git', ['-C', resultDir, 'add', '--all', '--', 'stage-4']);
+    execFileSync('git', ['-C', resultDir, 'commit', '-m', 'candidate stage 4']);
+    const candSha = execFileSync('git', ['-C', resultDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    execFileSync('git', ['-C', resultDir, 'checkout', 'main']);
+
+    const stageChecksDir = path.join(scratchDir, 'checks', 'stage-4');
+    fs.mkdirSync(stageChecksDir, { recursive: true });
+    fs.writeFileSync(path.join(stageChecksDir, 'test_stage_4.py'), 'import os\ndef test_a():\n    assert os.environ.get("BASE_URL")\ndef test_b():\n    assert 1 == 1 and 2 == 2\n');
+    const { createHash } = await import('node:crypto');
+    const h = createHash('sha256');
+    h.update('test_stage_4.py\0');
+    h.update(fs.readFileSync(path.join(stageChecksDir, 'test_stage_4.py')));
+    h.update('\0');
+    const specSha = h.digest('hex');
+
+    fs.writeFileSync(
+      path.join(scratchDir, 'stage-4-state.json'),
+      JSON.stringify({
+        stage: 4,
+        clauses_count: 2,
+        test_files: ['test_stage_4.py'],
+        spec_tests_sha256: specSha,
+        verifications: {
+          [`${candSha}::${specSha}`]: {
+            ok: true,
+            stage: 4,
+            commit_sha: candSha,
+            spec_tests_sha256: specSha,
+            verified_at: new Date().toISOString(),
+            network_isolated: true,
+            health_ready_ms: 100,
+            failure_phase: null,
+            suites: [{ stage: 4, passed: true, exit_code: 0, duration_ms: 10 }],
+            official_harness: null,
+            distilled_logs: '',
+          },
+        },
+      }),
+    );
+
+    // Cached ok:true verify returns cached=true immediately.
+    const cachedVerify = await client.callTool('dfmcp_verify', { stage: 4, commit_sha: candSha });
+    assert.equal(cachedVerify.payload.ok, true);
+    assert.equal(cachedVerify.payload.cached, true);
+
+    // First seal succeeds and never tells Coordinator to start Stage 5.
+    const seal1 = await client.callTool('dfmcp_seal', { stage: 4, commit_sha: candSha, spec_tests_sha256: specSha });
+    assert.equal(seal1.payload.ok, true);
+    assert.equal(seal1.payload.tag, 'stage-4-green');
+    assert.doesNotMatch(seal1.payload.next_action, /Stage 5/);
+    assert.match(seal1.payload.next_action, /all stages are complete/);
+
+    // Second verify & seal are cleanly idempotent and do not duplicate MEMORY.md.
+    const verifyAfterSeal = await client.callTool('dfmcp_verify', { stage: 4, commit_sha: candSha });
+    assert.equal(verifyAfterSeal.payload.ok, true);
+    assert.equal(verifyAfterSeal.payload.already_sealed, true);
+
+    const seal2 = await client.callTool('dfmcp_seal', { stage: 4, commit_sha: candSha, spec_tests_sha256: specSha });
+    assert.equal(seal2.payload.ok, true);
+    assert.equal(seal2.payload.already_sealed, true);
+    assert.equal(seal2.payload.main_commit_sha, seal1.payload.main_commit_sha);
+
+    const memLines = fs.readFileSync(path.join(scratchDir, 'MEMORY.md'), 'utf8').trim().split('\n').filter((l) => l.includes('Stage 4 sealed'));
+    assert.equal(memLines.length, 1);
+  } finally {
+    await client.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 test('dark-factory-mcp scopes exposed tools and enforces ROLE_FORBIDDEN when DF_SEAT_ROLE is set', async () => {
   const cases = [
     { role: 'coordinator', expected: ['dfmcp_prepare'], forbidden: 'dfmcp_write_file' },

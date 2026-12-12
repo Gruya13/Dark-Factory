@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset PYTHONHOME PYTHONPATH LD_LIBRARY_PATH
 
 export DF_SEAT_ROLE="${DF_SEAT_ROLE:-builder}"
 export PATH="${HOME}/.local/share/mise/shims:${HOME}/.local/share/mise/command-wrappers/bin:${HOME}/.local/bin:${PATH}"
@@ -21,6 +22,7 @@ done
 
 exec "$AGY_BIN" acp \
   --stdio \
+  --sandbox \
   --dangerously-skip-permissions \
   --include-default-customizations=false \
   --gemini-dir "$AGY_GEMINI_DIR" \

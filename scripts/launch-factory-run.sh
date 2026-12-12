@@ -196,6 +196,7 @@ if [[ "$PRESET" == "3-frontier" ]]; then
       --codex-home "$CHATGPT_CODEX_HOME" \
       --model "$AUDITOR_MODEL" \
       --reasoning-effort "$AUDITOR_EFFORT" \
+      --disable-shell \
       --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
       "${COMMON_MCP_ARGS[@]}" \
       --trust-dir "$RESULT_DIR" \
@@ -226,7 +227,6 @@ if [[ "$PRESET" == "3-frontier" ]]; then
     "${AGY_SCAFFOLD_ARGS[@]}" \
     --seat-role "builder" \
     --instructions-file "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md" \
-    --trust-dir "$RESULT_DIR" \
     --trust-dir "${SCRATCH_DIR}/worktrees" \
     --trust-dir "${SCRATCH_DIR}/worktrees/stage-1-builder" \
     --trust-dir "${SCRATCH_DIR}/worktrees/stage-2-builder" \

@@ -172,7 +172,7 @@ for line in trust_raw.splitlines():
         trusted.append(d)
 
 settings = {
-    "allowNonWorkspaceAccess": True,
+    "allowNonWorkspaceAccess": False,
     "artifactReviewPolicy": "agent-decides",
     "model": model_label,
     "pickerGrouping": "grouped",

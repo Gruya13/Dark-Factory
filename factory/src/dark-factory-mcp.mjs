@@ -301,6 +301,47 @@ function writeStageState(scratchDir, stage, state) {
   atomicWriteFileSync(stageStatePath(scratchDir, stage), JSON.stringify(state, null, 2) + '\n');
 }
 
+function withStageStateLock(scratchDir, stage, fn) {
+  const lockPath = path.join(scratchDir, `stage-${stage}-state.lock`);
+  fs.mkdirSync(scratchDir, { recursive: true });
+  const deadline = Date.now() + 5000;
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(fd, `${process.pid}\n`, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > 30_000) {
+          fs.rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for stage-${stage}-state.lock`);
+      }
+      Atomics.wait(sleepBuf, 0, 0, 15);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    fs.rmSync(lockPath, { force: true });
+  }
+}
+
 function codePointSort(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -707,19 +748,21 @@ async function handleRegisterTests(args, config) {
   const registeredTestFiles = filterTestPyFiles(registeredPyFiles);
   const specTestsSha256 = computeFilesSha256(targetChecksDir, registeredPyFiles);
 
-  const prevState = readStageState(dirs.scratchDir, args.stage) || {};
-  const nextState = {
-    ...prevState,
-    stage: args.stage,
-    clauses_count: args.clauses_count,
-    test_files: registeredTestFiles,
-    spec_tests_sha256: specTestsSha256,
-    registered_at: new Date().toISOString(),
-    verifications: prevState.verifications && typeof prevState.verifications === 'object'
-      ? prevState.verifications
-      : {},
-  };
-  writeStageState(dirs.scratchDir, args.stage, nextState);
+  withStageStateLock(dirs.scratchDir, args.stage, () => {
+    const prevState = readStageState(dirs.scratchDir, args.stage) || {};
+    const nextState = {
+      ...prevState,
+      stage: args.stage,
+      clauses_count: args.clauses_count,
+      test_files: registeredTestFiles,
+      spec_tests_sha256: specTestsSha256,
+      registered_at: new Date().toISOString(),
+      verifications: prevState.verifications && typeof prevState.verifications === 'object'
+        ? prevState.verifications
+        : {},
+    };
+    writeStageState(dirs.scratchDir, args.stage, nextState);
+  });
 
   const wsMetaPath = path.join(dirs.scratchDir, `stage-${args.stage}-workspace.json`);
   let builderCommitSha = null;
@@ -831,6 +874,17 @@ async function handleVerify(args, config) {
 
   const specTestsSha256 = state.spec_tests_sha256;
   const existingVerdict = state.verifications?.[verdictKey(resolvedSha, specTestsSha256)];
+  if (existingVerdict && existingVerdict.ok === true) {
+    const alreadySealed = Boolean(state.sealed?.tag && state.sealed?.candidate_commit_sha === resolvedSha);
+    return toolJsonResult({
+      ...existingVerdict,
+      cached: true,
+      ...(alreadySealed ? { already_sealed: true } : {}),
+      next_action: alreadySealed
+        ? `Stage ${args.stage} is ALREADY sealed (${state.sealed.tag}, main=${state.sealed.main_commit_sha}). Do NOT call dfmcp_seal again; notify Coordinator only if needed, then reply 'Done.'.`
+        : `Verification PASSED for Stage ${args.stage}! Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${resolvedSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`,
+    });
+  }
   if (existingVerdict && existingVerdict.ok === false) {
     if (hasNewerBuilderCommit) {
       return toolJsonResult({
@@ -951,14 +1005,16 @@ async function handleVerify(args, config) {
     distilled_logs: distilledLogs,
   };
 
-  const latestState = readStageState(dirs.scratchDir, args.stage) || state;
-  const verifications = latestState.verifications && typeof latestState.verifications === 'object'
-    ? { ...latestState.verifications }
-    : {};
-  verifications[verdictKey(resolvedSha, specTestsSha256)] = verdictRecord;
-  writeStageState(dirs.scratchDir, args.stage, {
-    ...latestState,
-    verifications,
+  withStageStateLock(dirs.scratchDir, args.stage, () => {
+    const latestState = readStageState(dirs.scratchDir, args.stage) || state;
+    const verifications = latestState.verifications && typeof latestState.verifications === 'object'
+      ? { ...latestState.verifications }
+      : {};
+    verifications[verdictKey(resolvedSha, specTestsSha256)] = verdictRecord;
+    writeStageState(dirs.scratchDir, args.stage, {
+      ...latestState,
+      verifications,
+    });
   });
 
   return toolJsonResult({
@@ -993,6 +1049,24 @@ async function handleSeal(args, config) {
   }
 
   const state = readStageState(dirs.scratchDir, args.stage);
+  const followUp = args.stage < 4
+    ? `starts Stage ${args.stage + 1}`
+    : 'confirms all stages are complete';
+
+  if (state?.sealed?.tag && (state.sealed.main_commit_sha || state.sealed.mainCommitSha)) {
+    const sealedMain = state.sealed.main_commit_sha || state.sealed.mainCommitSha;
+    const sealedCand = state.sealed.candidate_commit_sha || resolvedSha;
+    return toolJsonResult({
+      ok: true,
+      already_sealed: true,
+      stage: args.stage,
+      main_commit_sha: sealedMain,
+      candidate_commit_sha: sealedCand,
+      tag: state.sealed.tag,
+      next_action: `Stage ${args.stage} is ALREADY SEALED (${state.sealed.tag}, main=${sealedMain})! Do NOT seal again; send ONE jam_send to Coordinator's exact @handle if not already notified so Coordinator ${followUp}, then reply 'Done.'.`,
+    });
+  }
+
   const record = state?.verifications?.[verdictKey(resolvedSha, args.spec_tests_sha256)];
   if (!record || record.ok !== true) {
     return toolJsonResult({
@@ -1005,11 +1079,41 @@ async function handleSeal(args, config) {
     });
   }
 
-  const sealed = sealStageToMain({
-    resultDir: dirs.resultDir,
-    scratchDir: dirs.scratchDir,
-    stage: args.stage,
-    commitSha: resolvedSha,
+  let sealed;
+  try {
+    sealed = sealStageToMain({
+      resultDir: dirs.resultDir,
+      scratchDir: dirs.scratchDir,
+      stage: args.stage,
+      commitSha: resolvedSha,
+    });
+  } catch (err) {
+    const msg = err?.message || String(err);
+    const isHygiene = msg.includes('SEAL_HYGIENE_FAILED');
+    return toolJsonResult({
+      ok: false,
+      code: isHygiene ? 'SEAL_HYGIENE_FAILED' : 'SEAL_FAILED',
+      stage: args.stage,
+      commit_sha: resolvedSha,
+      spec_tests_sha256: args.spec_tests_sha256,
+      error: msg,
+      next_action: `Sealing failed for Stage ${args.stage}. Send ONE concise jam_send to Builder's exact @handle with this error so Builder fixes it using dfmcp_write_file and calls dfmcp_commit, then reply 'Done.'.`,
+    });
+  }
+
+  withStageStateLock(dirs.scratchDir, args.stage, () => {
+    const latestState = readStageState(dirs.scratchDir, args.stage) || state || {};
+    writeStageState(dirs.scratchDir, args.stage, {
+      ...latestState,
+      sealed: {
+        mainCommitSha: sealed.mainCommitSha,
+        main_commit_sha: sealed.mainCommitSha,
+        candidate_commit_sha: sealed.candidateCommitSha,
+        tag: sealed.tag,
+        spec_tests_sha256: args.spec_tests_sha256,
+        sealed_at: new Date().toISOString(),
+      },
+    });
   });
 
   const memoryPath = path.join(dirs.scratchDir, 'MEMORY.md');
@@ -1019,10 +1123,6 @@ async function handleSeal(args, config) {
   const entry = `- Stage ${args.stage} sealed: main=${sealed.mainCommitSha.slice(0, 12)} candidate=${sealed.candidateCommitSha.slice(0, 12)} tag=${sealed.tag} tests=${args.spec_tests_sha256.slice(0, 12)} (${new Date().toISOString()})\n`;
   const separator = existingMemory.endsWith('\n') || existingMemory.length === 0 ? '' : '\n';
   atomicWriteFileSync(memoryPath, `${existingMemory}${separator}${entry}`);
-
-  const followUp = args.stage < 4
-    ? `starts Stage ${args.stage + 1}`
-    : 'confirms all stages are complete';
 
   return toolJsonResult({
     ok: true,

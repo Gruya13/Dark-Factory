@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset PYTHONHOME PYTHONPATH LD_LIBRARY_PATH
 
 export CODEX_HOME="${DF_CHATGPT_CODEX_HOME:-$HOME/.codex-df-chatgpt}"
 export PATH="${HOME}/.local/share/mise/command-wrappers/bin:${HOME}/.local/share/mise/shims:${HOME}/.local/bin:${PATH}"

@@ -17,6 +17,7 @@ function atomicWriteJson(filePath, data) {
 export function collectRunMetrics({
   scratchDir,
   usageLogPath = null,
+  roomTranscriptPath = null,
   runId = '',
   outPath = null,
 } = {}) {
@@ -24,6 +25,9 @@ export function collectRunMetrics({
   const resolvedUsageLog = usageLogPath
     ? path.resolve(usageLogPath)
     : path.join(absScratch, 'logs', 'llm-usage.jsonl');
+  const resolvedTranscript = roomTranscriptPath
+    ? path.resolve(roomTranscriptPath)
+    : path.join(absScratch, 'logs', 'room-messages.txt');
 
   const stagesSummary = {};
   let stagesPassed = 0;
@@ -118,6 +122,32 @@ export function collectRunMetrics({
     ? Math.max(0, Math.round((Date.parse(lastTs) - Date.parse(firstTs)) / 1000))
     : 0;
 
+  const acpContextByAgent = {};
+  if (fs.existsSync(resolvedTranscript)) {
+    const transcriptLines = fs.readFileSync(resolvedTranscript, 'utf8').split('\n');
+    const acpRegex = /^(\S+)\s+\[task\]\s+(.+?)\s+\(Agent\):\s+context\s+(\d+)\/(\d+)\s+tokens/;
+    for (const line of transcriptLines) {
+      const m = acpRegex.exec(line.trim());
+      if (!m) continue;
+      const [, , agentName, usedStr, limitStr] = m;
+      const used = Number(usedStr);
+      const limit = Number(limitStr);
+      if (!acpContextByAgent[agentName]) {
+        acpContextByAgent[agentName] = {
+          turns: 0,
+          peakContextTokens: 0,
+          lastContextTokens: 0,
+          contextLimitTokens: limit,
+        };
+      }
+      const entry = acpContextByAgent[agentName];
+      entry.turns += 1;
+      entry.lastContextTokens = used;
+      if (used > entry.peakContextTokens) entry.peakContextTokens = used;
+      entry.contextLimitTokens = limit;
+    }
+  }
+
   const metrics = {
     runId: runId || path.basename(path.dirname(absScratch)),
     generatedAt: new Date().toISOString(),
@@ -137,6 +167,7 @@ export function collectRunMetrics({
       wallClockSec,
       byModel,
     },
+    ...(Object.keys(acpContextByAgent).length > 0 ? { acpContextUsage: acpContextByAgent } : {}),
   };
 
   const targetOut = outPath ? path.resolve(outPath) : path.join(absScratch, 'metrics.json');
