@@ -6,7 +6,7 @@
 
 ## 1. Cilj, Merljiva Strategija i Izvori Pravila
 
-Izgradnja determinističke, dokazno zaključane **Dark Factory** arhitekture unutar **BAND Desktop** okruženja sa lokalnim `Codex` (`codex-app-server`) seat-ovima i determinističkim MCP dokaznim motorom (`dark-factory-mcp`), pokretane **najjačim dostupnim open-weight modelima iz više nezavisnih familija** (API + Colab `L4`/`A100`) radi ravnopravnog učešća u oba nagradna fonda *(napomena: 10. decembra organizatori su ukinuli `≤ 32B` Small Models ograničenje i otvorili oba fonda za sve modele)*:
+Izgradnja determinističke, dokazno zaključane **Dark Factory** arhitekture unutar **BAND Desktop** okruženja u **3-Frontier Multi-Harness** postavi (`Codex` / DeepSeek + `Antigravity` ACP / `Gemini 4 Hydrogen (High)` + `Codex` ChatGPT pretplata / `gpt-6.2-sol High`) sa determinističkim MCP dokaznim motorom (`dark-factory-mcp`) i Colab `~265.6 CU` (`L4`/`A100`/`G4`) kao rezervom za samohostovane modele, radi ravnopravnog učešća u oba nagradna fonda *(napomena: 10. decembra organizatori su ukinuli `≤ 32B` Small Models ograničenje i otvorili oba fonda za sve modele)*:
 
 - **$2,000 Starfield General Prizes** ($1,000 / $600 / $400) *(ranije „Small Models”, od 10. dec otvoreno za sve modele)*
 - **$1,500 BAND Overall** ($750 / $500 / $250)
@@ -248,20 +248,20 @@ Dark-Factory/
 
 ---
 
-### FAZA IV — Zvanični Build Window: 3 Glavna + 1 Rezervni Dual-L4 Run (`~140 CU`)
+### FAZA IV — Zvanični Build Window: 3 Glavna + 1 Rezervni 3-Frontier Run (Colab `~265.6 CU` kao rezerva)
 
-#### Dan 9 — Ponedeljak, 14. decembar (od 18:00 CET): Kick-off i Zvanični Run #1 (`~35 CU`)
+#### Dan 9 — Ponedeljak, 14. decembar (od 18:00 CET): Kick-off i Zvanični Run #1
 - [ ] Kick-off stream: preuzimanje zvaničnih faza/testova, unos BAND Pro promo koda, usklađivanje težina bodovanja (stages / app quality / collaboration)
-- [ ] Pre-Run Checklist: odvojeni browser profili za `L4-A` i `L4-B`, zaključan `upstreams.json`, **Reset/Unbind `Codex` seat-ova**, nova prazna soba, izolovan `runs/official-run-1/result/` repo (nedostupan pomoćnim agentima), prazan `MEMORY.md`, `systemd-inhibit` + `gpu-screen-recorder`
-- [ ] Pokretanje i završetak Zvaničnog Run-a #1 + čuvanje `metrics.json` i `cu-ledger.md`
+- [ ] Pre-Run Checklist: `scripts/ensure-services.sh` (proxy, BAND Desktop, Docker), zaključan `upstreams.json` (sa tačnim deklarisanim `Model:` ID-evima), `scripts/launch-factory-run.sh --preset 3-frontier --prepare-only --run-id official-run-1` (uz `--spec-dir` ili `--spec-dir ""`), nova prazna BAND soba, čist `runs/official-run-1/result/` repo + prazan `MEMORY.md`, `systemd-inhibit` + `scripts/record-run.sh` (`h264_vaapi`)
+- [ ] Pokretanje i završetak Zvaničnog Run-a #1 (`0` intervencija) + čuvanje `metrics.json`, `usage.json`, `room.json` i `cu-ledger.md`
 
-#### Dan 10–11 — Utorak–Sreda, 15.–16. decembar: Forenzika i Zvanični Run #2 (`~35 CU`)
+#### Dan 10–11 — Utorak–Sreda, 15.–16. decembar: Forenzika i Zvanični Run #2
 - [ ] Analiza padova iz Run-a #1 i isključivo **generička** unapređenja fabrike uz obavezni `harness check`
-- [ ] Čist Zvanični Run #2 od nule (`runs/official-run-2/`, nova soba, prazan `MEMORY.md`, `systemd-inhibit`, snimanje)
+- [ ] Čist Zvanični Run #2 od nule (`scripts/launch-factory-run.sh --preset 3-frontier --prepare-only --run-id official-run-2`, nova soba, prazan `MEMORY.md`, `systemd-inhibit`, snimanje)
 
-#### Dan 12–13 — Četvrtak–Petak, 17.–18. decembar: Optimizacija Brzine, Run #3 i Rezervni Slot (`~35–70 CU`)
-- [ ] Fino podešavanje paralelizma (`Builder` na `L4-A` || `Spec-Auditor` na `L4-B`) radi kraćeg *delivery time*-a u `room.json`
-- [ ] Čist Zvanični Run #3 (i po potrebi Run #4 iz rezervnog slota od ~35 CU) + izbor jednog najboljeg kompletnog run-a (njegov repo sa neizmenjenom git istorijom + njegov `room.json` + njegov video)
+#### Dan 12–13 — Četvrtak–Petak, 17.–18. decembar: Optimizacija Brzine, Run #3 i Rezervni Slot
+- [ ] Fino podešavanje paralelizma (`Builder` || `Spec-Auditor`, ili po potrebi Colab `L4`/`A100` iz `~265.6 CU` rezerve) radi kraćeg *delivery time*-a u `room.json`
+- [ ] Čist Zvanični Run #3 (i po potrebi Run #4 iz rezervnog slota) + izbor jednog najboljeg kompletnog run-a (njegov repo sa neizmenjenom git istorijom + njegov `room.json` + njegov video)
 
 ---
 
@@ -269,10 +269,10 @@ Dark-Factory/
 
 #### Dan 14 — Subota, 19. decembar: `FACTORY.md` i „Judge Simulation“ nad Čistim Klonom
 - [ ] Pisanje `README.md`, `FACTORY.md` (arhitektura, tabela `metrics.json` Run #1 vs #2 vs #3, troškovi iz `llm-usage.jsonl` + `usage.json`, poreklo modula iz `Agent 2.0` i `Palimpsest`, dokazani primeri klauzula → auditorov test → uhvaćeni bag → zelen commit)
-- [ ] Čist klon sa GitHub-a u `/tmp/judge-clean-clone` (provera da `manifest.md` nije u predajnom repou):
-  - `harness check` → `0 problem(s)`
-  - `docker build --no-cache --pull` za svaki `stage-N/Dockerfile`
-  - `harness run --all --mode isolated` + ručni UI/API test prema `stage-N/RUN.md`
+- [ ] Jednokomandna **Judge Simulation** provera nad čistim klonom (`scripts/judge-verify.sh --run-root runs/official-run-N --room-json <path> --track <track>`):
+  - `harness check` → `0 problem(s)` i `usage.review()` bez `disallowed` zastavica
+  - `docker build --network=none --no-cache` za svaki `stage-N/Dockerfile`
+  - `harness run --all --mode isolated` + ručni UI/API test prema `stage-N/RUN.md` (i provera da `manifest.md` nije u predajnom repou)
 
 #### Dan 15 — Nedelja, 20. decembar: Demo Video i PDF Prezentacija
 - [ ] Montaža `demo.mp4` (≤ 5 min, < 300 MB) sa obaveznim snimkom BAND Desktop sobe u radu + demonstracijom izolovanog servisa i uhvaćenog baga
