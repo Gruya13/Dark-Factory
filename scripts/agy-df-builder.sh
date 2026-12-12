@@ -3,6 +3,7 @@ set -euo pipefail
 unset PYTHONHOME PYTHONPATH LD_LIBRARY_PATH
 
 export DF_SEAT_ROLE="${DF_SEAT_ROLE:-builder}"
+export DF_STRICT_ROLES="${DF_STRICT_ROLES:-1}"
 export PATH="${HOME}/.local/share/mise/shims:${HOME}/.local/share/mise/command-wrappers/bin:${HOME}/.local/bin:${PATH}"
 
 AGY_GEMINI_DIR="${DF_AGY_GEMINI_DIR:-${HOME}/.gemini-df-builder}"

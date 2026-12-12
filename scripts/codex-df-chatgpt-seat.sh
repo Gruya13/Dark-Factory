@@ -3,6 +3,7 @@ set -euo pipefail
 unset PYTHONHOME PYTHONPATH LD_LIBRARY_PATH
 
 export CODEX_HOME="${DF_CHATGPT_CODEX_HOME:-$HOME/.codex-df-chatgpt}"
+export DF_STRICT_ROLES="${DF_STRICT_ROLES:-1}"
 export PATH="${HOME}/.local/share/mise/command-wrappers/bin:${HOME}/.local/share/mise/shims:${HOME}/.local/bin:${PATH}"
 
 if [[ -z "${DF_SEAT_ROLE:-}" ]]; then
@@ -25,7 +26,7 @@ if [[ -z "$CODEX_BIN" ]]; then
   exit 127
 fi
 
-if [[ "${DF_SEAT_ROLE:-}" == "coordinator" || "${DF_SEAT_ROLE:-}" == "spec-auditor" ]]; then
+if [[ "${DF_SEAT_ROLE:-}" == "coordinator" || "${DF_SEAT_ROLE:-}" == "spec-auditor" || "${DF_SEAT_ROLE:-}" == "verifier" ]]; then
   exec_args=(-c "features.shell_tool=false" "${exec_args[@]}")
 fi
 

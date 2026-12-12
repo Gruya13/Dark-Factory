@@ -242,12 +242,36 @@ export function checkStageDockerPrerequisites(stageDir) {
   return { ok: problems.length === 0, problems };
 }
 
+function isDockerInfrastructureError(errOrText) {
+  if (!errOrText) return false;
+  if (typeof errOrText === 'object') {
+    const code = String(errOrText.code || '').toUpperCase();
+    if (code === 'ENOENT' || code === 'EACCES' || code === 'EPERM' || code === 'ECONNREFUSED') {
+      return true;
+    }
+  }
+  const msg = String(
+    typeof errOrText === 'string'
+      ? errOrText
+      : `${errOrText.message || ''}\n${errOrText.stderr || ''}\n${errOrText.stdout || ''}`,
+  ).toLowerCase();
+  return (
+    msg.includes('cannot connect to the docker daemon')
+    || msg.includes('is the docker daemon running')
+    || msg.includes('docker.sock')
+    || msg.includes('docker: command not found')
+    || msg.includes('spawn docker enoent')
+    || msg.includes('error during connect')
+    || msg.includes('permission denied while trying to connect to the docker daemon')
+  );
+}
+
 /**
  * Build a stage Docker image (`--network=none` by default per official Dark Factory hackathon offline build rule).
  */
 export async function buildStageImage(
   stageDir,
-  { tag, noCache = false, pull = false, offlineBuild = true, timeoutSec = DEFAULT_BUILD_TIMEOUT_SEC } = {},
+  { tag, noCache = false, pull = false, offlineBuild = true, timeoutSec = DEFAULT_BUILD_TIMEOUT_SEC, dockerBin = 'docker' } = {},
 ) {
   const absDir = path.resolve(stageDir);
   const imageTag = tag || `df-stage/${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
@@ -260,10 +284,12 @@ export async function buildStageImage(
   const startedAt = Date.now();
   let proc;
   try {
-    proc = await execCmd('docker', args, { timeoutMs: Math.max(1000, Math.round(timeoutSec * 1000)) });
+    proc = await execCmd(dockerBin, args, { timeoutMs: Math.max(1000, Math.round(timeoutSec * 1000)) });
   } catch (err) {
     if (err.timedOut) {
       err.resultCode = GATE_RESULT_CODES.TIMEOUT;
+    } else if (isDockerInfrastructureError(err)) {
+      err.resultCode = GATE_RESULT_CODES.INFRASTRUCTURE_ERROR;
     }
     throw err;
   }
@@ -273,7 +299,9 @@ export async function buildStageImage(
     const err = new Error(`docker build failed (exit ${proc.exitCode}):\n${proc.stdout}\n${proc.stderr}`);
     err.stdout = proc.stdout;
     err.stderr = proc.stderr;
-    err.resultCode = GATE_RESULT_CODES.BUILD_FAILURE;
+    err.resultCode = isDockerInfrastructureError(proc)
+      ? GATE_RESULT_CODES.INFRASTRUCTURE_ERROR
+      : GATE_RESULT_CODES.BUILD_FAILURE;
     throw err;
   }
 
@@ -457,6 +485,7 @@ export async function runIsolatedServiceGate({
   keepImage = false,
   env = {},
   verifyNoInternet = true,
+  dockerBin = 'docker',
 }) {
   if (!Number.isInteger(stage) || stage < 1 || stage > 4) {
     throw new Error(`Invalid stage ${String(stage)}: expected integer 1..4`);
@@ -577,11 +606,12 @@ export async function runIsolatedServiceGate({
         noCache,
         pull,
         timeoutSec: buildCap,
+        dockerBin,
       });
       imageTag = built.imageTag;
     } catch (err) {
-      result.resultCode = err.timedOut ? GATE_RESULT_CODES.TIMEOUT : GATE_RESULT_CODES.BUILD_FAILURE;
-      result.failurePhase = 'build';
+      result.resultCode = err.resultCode || (err.timedOut ? GATE_RESULT_CODES.TIMEOUT : GATE_RESULT_CODES.BUILD_FAILURE);
+      result.failurePhase = result.resultCode === GATE_RESULT_CODES.INFRASTRUCTURE_ERROR ? 'docker' : 'build';
       result.error = err.message;
       return result;
     }

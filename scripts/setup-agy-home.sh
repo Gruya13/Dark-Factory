@@ -13,6 +13,8 @@ HARNESS_PYTHON=""
 SCAFFOLD_DIR=""
 SEAT_ROLE="builder"
 INSTRUCTIONS_FILE=""
+STRICT_ROLES="0"
+MAX_STAGES=""
 TRUST_DIRS=()
 
 usage() {
@@ -34,6 +36,8 @@ Options:
   --scaffold-dir <path>      Optional scaffold directory
   --seat-role <role>         DF_SEAT_ROLE for factory MCP server (default: builder)
   --instructions-file <path> Optional mandate/instructions markdown copied to config/GEMINI.md
+  --strict-roles             Enforce strict role fail-closed mode on factory MCP
+  --max-stages <n>           Maximum configured stages for the run (1..4)
   --trust-dir <path>         Trusted workspace directory (repeatable)
   -h, --help                 Show this help message
 EOF
@@ -77,6 +81,11 @@ while [[ $# -gt 0 ]]; do
     --instructions-file)
       [[ $# -ge 2 ]] || { echo "Error: --instructions-file requires a value" >&2; exit 2; }
       INSTRUCTIONS_FILE="$2"; shift 2 ;;
+    --strict-roles)
+      STRICT_ROLES="1"; shift 1 ;;
+    --max-stages)
+      [[ $# -ge 2 ]] || { echo "Error: --max-stages requires a value" >&2; exit 2; }
+      MAX_STAGES="$2"; shift 2 ;;
     --trust-dir)
       [[ $# -ge 2 ]] || { echo "Error: --trust-dir requires a value" >&2; exit 2; }
       TRUST_DIRS+=("$2"); shift 2 ;;
@@ -114,7 +123,7 @@ else
 fi
 
 TRUST_JSON="$(printf '%s\n' "${TRUST_DIRS[@]:-}")"
-python3 - "$GEMINI_DIR" "$MODEL_LABEL" "$MCP_SCRIPT" "$RUN_ROOT" "$SPEC_DIR" "$TRACK" "$HARNESS_ROOT" "$HARNESS_PYTHON" "$SCAFFOLD_DIR" "$SEAT_ROLE" "$TRUST_JSON" <<'PY'
+python3 - "$GEMINI_DIR" "$MODEL_LABEL" "$MCP_SCRIPT" "$RUN_ROOT" "$SPEC_DIR" "$TRACK" "$HARNESS_ROOT" "$HARNESS_PYTHON" "$SCAFFOLD_DIR" "$SEAT_ROLE" "$STRICT_ROLES" "$MAX_STAGES" "$TRUST_JSON" <<'PY'
 import json
 import pathlib
 import sys
@@ -130,8 +139,10 @@ import sys
     harness_python,
     scaffold_dir,
     seat_role,
+    strict_roles,
+    max_stages,
     trust_raw,
-) = sys.argv[1:12]
+) = sys.argv[1:14]
 
 root = pathlib.Path(gemini_dir)
 args = [mcp_script]
@@ -147,15 +158,23 @@ if harness_python:
     args.extend(["--harness-python", harness_python])
 if scaffold_dir:
     args.extend(["--scaffold-dir", scaffold_dir])
+if max_stages:
+    args.extend(["--max-stages", max_stages])
+if strict_roles == "1":
+    args.append("--strict-roles")
+
+mcp_env = {
+    "DF_SEAT_ROLE": seat_role,
+}
+if strict_roles == "1":
+    mcp_env["DF_STRICT_ROLES"] = "1"
 
 mcp_cfg = {
     "mcpServers": {
         "factory": {
             "command": "node",
             "args": args,
-            "env": {
-                "DF_SEAT_ROLE": seat_role,
-            },
+            "env": mcp_env,
         }
     }
 }

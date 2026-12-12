@@ -6,6 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {
+  STAGE_STATES,
+  bindingDigest,
+  computeInputBinding,
+  createInitialStageState,
+} from '../src/stage-state-machine.mjs';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.resolve(__dirname, '../src/dark-factory-mcp.mjs');
 
@@ -406,7 +413,18 @@ test('dark-factory-mcp enforces PRECONDITION_FAILED, PROOF_REQUIRED, and complet
     assert.equal(sealBadCommit.payload.ok, false);
     assert.equal(sealBadCommit.payload.code, 'PROOF_REQUIRED');
 
-    // 9. Seal exact verified (commit_sha, spec_tests_sha256) pair -> succeeds!
+    // 9a. Sealing while worktree has unsaved edits must fail with DIRTY_WORKTREE without losing work.
+    const sealDirty = await client.callTool('dfmcp_seal', {
+      stage: 1,
+      commit_sha: commitSha,
+      spec_tests_sha256: passSha256,
+    });
+    assert.equal(sealDirty.payload.ok, false);
+    assert.equal(sealDirty.payload.code, 'DIRTY_WORKTREE');
+    assert.match(fs.readFileSync(path.join(prep.payload.stageDir, 'server.py'), 'utf8'), /uncommitted breakage/);
+
+    // Discard synthetic uncommitted edit, then seal exact verified (commit_sha, spec_tests_sha256) pair -> succeeds!
+    execFileSync('git', ['-C', prep.payload.builderWorktreeDir, 'checkout', '--', 'stage-1/server.py']);
     const sealOk = await client.callTool('dfmcp_seal', {
       stage: 1,
       commit_sha: commitSha,
@@ -470,47 +488,93 @@ test('dfmcp_verify caches ok=true verdicts, dfmcp_seal is idempotent, and Stage 
     const candSha = execFileSync('git', ['-C', resultDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     execFileSync('git', ['-C', resultDir, 'checkout', 'main']);
 
+    const baseMainSha = execFileSync('git', ['-C', resultDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const { createHash } = await import('node:crypto');
+    const hashSinglePy = (fileName, filePath) => {
+      const h = createHash('sha256');
+      h.update(`${fileName}\0`);
+      h.update(fs.readFileSync(filePath));
+      h.update('\0');
+      return h.digest('hex');
+    };
+
+    const cumulDigests = {};
     for (const s of [1, 2, 3]) {
       const sChecks = path.join(scratchDir, 'checks', `stage-${s}`);
       fs.mkdirSync(sChecks, { recursive: true });
-      fs.writeFileSync(path.join(sChecks, `test_stage_${s}.py`), `import os\ndef test_s${s}_a():\n    assert os.environ.get("BASE_URL")\ndef test_s${s}_b():\n    assert True\n`);
+      const pyPath = path.join(sChecks, `test_stage_${s}.py`);
+      fs.writeFileSync(pyPath, `import os\ndef test_s${s}_a():\n    assert os.environ.get("BASE_URL")\ndef test_s${s}_b():\n    assert True\n`);
+      cumulDigests[String(s)] = hashSinglePy(`test_stage_${s}.py`, pyPath);
       execFileSync('git', ['-C', resultDir, 'tag', `stage-${s}-green`, 'HEAD']);
     }
 
     const stageChecksDir = path.join(scratchDir, 'checks', 'stage-4');
     fs.mkdirSync(stageChecksDir, { recursive: true });
-    fs.writeFileSync(path.join(stageChecksDir, 'test_stage_4.py'), 'import os\ndef test_a():\n    assert os.environ.get("BASE_URL")\ndef test_b():\n    assert 1 == 1 and 2 == 2\n');
-    const { createHash } = await import('node:crypto');
-    const h = createHash('sha256');
-    h.update('test_stage_4.py\0');
-    h.update(fs.readFileSync(path.join(stageChecksDir, 'test_stage_4.py')));
-    h.update('\0');
-    const specSha = h.digest('hex');
+    const py4Path = path.join(stageChecksDir, 'test_stage_4.py');
+    fs.writeFileSync(py4Path, 'import os\ndef test_a():\n    assert os.environ.get("BASE_URL")\ndef test_b():\n    assert 1 == 1 and 2 == 2\n');
+    const specSha = hashSinglePy('test_stage_4.py', py4Path);
+    cumulDigests['4'] = specSha;
 
-    fs.writeFileSync(
-      path.join(scratchDir, 'stage-4-state.json'),
-      JSON.stringify({
+    const binding = computeInputBinding({
+      runId: 'run',
+      stage: 4,
+      generation: 1,
+      specSha256: null,
+      candidateCommitSha: candSha,
+      baseCommitSha: baseMainSha,
+      cumulativeTestDigests: cumulDigests,
+      verificationMode: 'internal',
+      challengeTrack: null,
+      harnessIdentity: 'internal-offline-gate',
+      harnessVersion: '2',
+    });
+    const bDigest = bindingDigest(binding);
+    const v2State = {
+      ...createInitialStageState({
+        runId: 'run',
         stage: 4,
-        clauses_count: 2,
-        test_files: ['test_stage_4.py'],
-        spec_tests_sha256: specSha,
-        verifications: {
-          [`${candSha}::${specSha}`]: {
-            ok: true,
-            stage: 4,
-            commit_sha: candSha,
-            spec_tests_sha256: specSha,
-            verified_at: new Date().toISOString(),
-            network_isolated: true,
-            health_ready_ms: 100,
-            failure_phase: null,
-            suites: [{ stage: 4, passed: true, exit_code: 0, duration_ms: 10 }],
-            official_harness: null,
-            distilled_logs: '',
-          },
-        },
+        generation: 1,
+        baseCommitSha: baseMainSha,
       }),
-    );
+      current_state: STAGE_STATES.VERIFIED,
+      candidate_commit_sha: candSha,
+      clauses_count: 2,
+      test_files: ['test_stage_4.py'],
+      spec_tests_sha256: specSha,
+      cumulative_test_digests: cumulDigests,
+      valid_proof: {
+        attempt_id: 'att-4-cached',
+        binding_digest: bDigest,
+        input_binding: binding,
+        verified_at: new Date().toISOString(),
+        commit_sha: candSha,
+        spec_tests_sha256: specSha,
+        cumulative_test_digests: cumulDigests,
+        verification_mode: 'internal',
+        challenge_track: null,
+        harness_identity: 'internal-offline-gate',
+        harness_version: '2',
+      },
+      verifications: {
+        [`${candSha}::${specSha}`]: {
+          ok: true,
+          stage: 4,
+          attempt_id: 'att-4-cached',
+          commit_sha: candSha,
+          spec_tests_sha256: specSha,
+          binding_digest: bDigest,
+          result_code: 'PASS',
+          verified_at: new Date().toISOString(),
+          network_isolated: true,
+          health_ready_ms: 100,
+          failure_phase: null,
+          suites: [{ stage: 4, passed: true, exit_code: 0, duration_ms: 10 }],
+          official_harness: null,
+          distilled_logs: '',
+        },
+      },
+    };
+    fs.writeFileSync(path.join(scratchDir, 'stage-4-state.json'), JSON.stringify(v2State, null, 2));
 
     // Cached ok:true verify returns cached=true immediately.
     const cachedVerify = await client.callTool('dfmcp_verify', { stage: 4, commit_sha: candSha });

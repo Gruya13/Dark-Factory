@@ -352,6 +352,14 @@ export function replayEventLog({ eventsPath, strict = false } = {}) {
 
         case 'VERIFICATION_COMPLETED': {
           const currentBindingDigest = d.current_binding_digest || cur.active_verification?.binding_digest;
+          const replayedDiagnosis = d.diagnosis ?? (
+            d.diagnosis_category || Array.isArray(d.diagnosis_failing_tests)
+              ? {
+                category: d.diagnosis_category || null,
+                failing_tests: Array.isArray(d.diagnosis_failing_tests) ? d.diagnosis_failing_tests : [],
+              }
+              : null
+          );
           stages[key] = transition(cur, {
             type: 'VERIFICATION_COMPLETED',
             attempt_id: ev.verification_attempt_id,
@@ -365,7 +373,7 @@ export function replayEventLog({ eventsPath, strict = false } = {}) {
             official_harness: d.official_harness ?? null,
             distilled_logs: d.distilled_logs ?? '',
             error: d.error ?? '',
-            diagnosis: d.diagnosis ?? null,
+            diagnosis: replayedDiagnosis,
             timestamp: ev.timestamp,
           }).state;
           break;

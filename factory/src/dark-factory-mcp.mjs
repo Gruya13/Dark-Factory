@@ -44,6 +44,8 @@ import { appendEvent } from './event-log.mjs';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const SERVER_INFO = { name: 'dark-factory-mcp', version: '0.2.0' };
 const DEFAULT_MAX_RECOVERIES = 3;
+const DEFAULT_MAX_STAGES = 4;
+const activeSeals = new Set();
 
 export const TOOLS = [
   {
@@ -299,6 +301,7 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     totalVerifyTimeoutSec: parsePositiveInt(env.DF_VERIFY_TIMEOUT_SEC, DEFAULT_TOTAL_VERIFY_TIMEOUT_SEC),
     heartbeatIntervalMs: parsePositiveInt(env.DF_HEARTBEAT_INTERVAL_MS, DEFAULT_HEARTBEAT_INTERVAL_MS),
     maxRecoveries: parsePositiveInt(env.DF_MAX_RECOVERIES, DEFAULT_MAX_RECOVERIES),
+    maxStages: Math.min(4, Math.max(1, parsePositiveInt(env.DF_MAX_STAGES, DEFAULT_MAX_STAGES))),
     strictRoles: env.DF_STRICT_ROLES === '1' || env.NODE_ENV === 'production',
   };
 
@@ -319,6 +322,7 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     '--verify-timeout-sec': 'totalVerifyTimeoutSec',
     '--heartbeat-ms': 'heartbeatIntervalMs',
     '--max-recoveries': 'maxRecoveries',
+    '--max-stages': 'maxStages',
   };
 
   const intKeys = new Set([
@@ -330,6 +334,7 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     'totalVerifyTimeoutSec',
     'heartbeatIntervalMs',
     'maxRecoveries',
+    'maxStages',
   ]);
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -355,6 +360,7 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
   }
 
   cfg.seatRole = normalizeRole(cfg.seatRole);
+  cfg.maxStages = Math.min(4, Math.max(1, parsePositiveInt(cfg.maxStages, DEFAULT_MAX_STAGES)));
   if (!cfg.verificationMode) {
     cfg.verificationMode = cfg.track ? 'official' : 'internal';
   }
@@ -794,28 +800,11 @@ function loadNormalizedState(dirs, stage, harnessMeta) {
       if (files.length > 0) cumul[String(k)] = computeFilesSha256(d, files);
     }
   }
-  const hasPass = Boolean(candidateCommit && testsSha && raw.verifications?.[verdictKey(candidateCommit, testsSha)]?.ok === true);
+  const hasSealed = Boolean(raw.sealed?.tag);
   let stateEnum = STAGE_STATES.PREPARED;
-  if (raw.sealed?.tag) stateEnum = STAGE_STATES.SEALED;
-  else if (hasPass) stateEnum = STAGE_STATES.VERIFIED;
+  if (hasSealed) stateEnum = STAGE_STATES.SEALED;
   else if (candidateCommit && testsSha) stateEnum = STAGE_STATES.READY;
   else if (candidateCommit || testsSha) stateEnum = STAGE_STATES.COLLECTING;
-
-  const binding = candidateCommit && testsSha && harnessMeta?.ok
-    ? computeInputBinding({
-      runId: path.basename(dirs.runRoot),
-      stage,
-      generation: 1,
-      specSha256: specSha,
-      candidateCommitSha: candidateCommit,
-      baseCommitSha: wsMeta.baseCommitSha || null,
-      cumulativeTestDigests: cumul,
-      verificationMode: harnessMeta.verificationMode,
-      challengeTrack: harnessMeta.challengeTrack,
-      harnessIdentity: harnessMeta.harnessIdentity,
-      harnessVersion: harnessMeta.harnessVersion,
-    })
-    : null;
 
   return {
     ...createInitialStageState({
@@ -833,17 +822,23 @@ function loadNormalizedState(dirs, stage, harnessMeta) {
     spec_tests_sha256: testsSha,
     cumulative_test_digests: cumul,
     verifications: raw.verifications || {},
-    valid_proof: hasPass && binding ? {
-      attempt_id: 'legacy-migrated',
-      binding_digest: bindingDigest(binding),
-      input_binding: binding,
-      verified_at: raw.verifications[verdictKey(candidateCommit, testsSha)]?.verified_at || new Date().toISOString(),
-      commit_sha: candidateCommit,
-      spec_tests_sha256: testsSha,
-      cumulative_test_digests: cumul,
-    } : null,
+    // Legacy v1 internal passes must NOT synthesize a v2 proof binding for the current verification mode/track.
+    valid_proof: null,
     sealed: raw.sealed || null,
   };
+}
+
+function isOfficialProofSatisfied(state, harnessMeta) {
+  if (!harnessMeta || harnessMeta.verificationMode !== 'official') {
+    return true;
+  }
+  const proof = state?.valid_proof;
+  return Boolean(
+    proof
+    && proof.verification_mode === 'official'
+    && proof.challenge_track === harnessMeta.challengeTrack
+    && proof.official_harness?.ok === true,
+  );
 }
 
 function buildCurrentBindingForState(dirs, state, harnessMeta) {
@@ -876,21 +871,6 @@ async function handlePrepare(args, config) {
   }
 
   const runRoot = requireRunRoot(config, 'dfmcp_prepare');
-  const hasInlineSpec = typeof args.spec_text === 'string' && args.spec_text.trim().length > 0;
-  const cfgSpecPath = config.specDir
-    ? path.join(path.resolve(config.specDir), `stage-${args.stage}.md`)
-    : null;
-  const hasDiskSpec = Boolean(cfgSpecPath && fs.existsSync(cfgSpecPath) && fs.statSync(cfgSpecPath).isFile());
-
-  if (!hasInlineSpec && !hasDiskSpec) {
-    return toolJsonResult({
-      ok: false,
-      code: 'PRECONDITION_FAILED',
-      stage: args.stage,
-      error: `ACTION_REQUIRED: No specification file exists on disk for Stage ${args.stage}. Call dfmcp_prepare({ stage: ${args.stage}, spec_text: "<verbatim Stage ${args.stage} specification>" }) so stage-${args.stage}-spec.md is written on disk for Builder and Spec-Auditor.`,
-    });
-  }
-
   const dirs = initRunDirectories({ runRoot });
   const prevCheck = checkPreviousStageSealed(dirs, args.stage);
   if (!prevCheck.ok) {
@@ -902,10 +882,29 @@ async function handlePrepare(args, config) {
     });
   }
 
+  const hasInlineSpec = typeof args.spec_text === 'string' && args.spec_text.trim().length > 0;
+  const cfgSpecPath = config.specDir
+    ? path.join(path.resolve(config.specDir), `stage-${args.stage}.md`)
+    : null;
+  const hasDiskSpec = Boolean(cfgSpecPath && fs.existsSync(cfgSpecPath) && fs.statSync(cfgSpecPath).isFile());
+  const persistedFile = persistedSpecPath(dirs.scratchDir, args.stage);
+  const hasPersistedSpec = Boolean(fs.existsSync(persistedFile) && fs.statSync(persistedFile).isFile());
+
+  if (!hasInlineSpec && !hasDiskSpec && !hasPersistedSpec) {
+    return toolJsonResult({
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      stage: args.stage,
+      error: `ACTION_REQUIRED: No specification file exists on disk for Stage ${args.stage}. Call dfmcp_prepare({ stage: ${args.stage}, spec_text: "<verbatim Stage ${args.stage} specification>" }) so stage-${args.stage}-spec.md is written on disk for Builder and Spec-Auditor.`,
+    });
+  }
+
   const rawSpecExact = hasInlineSpec
     ? args.spec_text
-    : fs.readFileSync(cfgSpecPath, 'utf8');
-  const specSource = hasInlineSpec ? 'inline' : 'spec-dir';
+    : hasDiskSpec
+      ? fs.readFileSync(cfgSpecPath, 'utf8')
+      : fs.readFileSync(persistedFile, 'utf8');
+  const specSource = hasInlineSpec ? 'inline' : hasDiskSpec ? 'spec-dir' : 'persisted';
   const specSha256 = sha256Hex(rawSpecExact);
   const specBytes = Buffer.byteLength(rawSpecExact, 'utf8');
   const runId = path.basename(dirs.runRoot);
@@ -933,6 +932,23 @@ async function handlePrepare(args, config) {
         return {
           conflict: true,
           existingSpecSha256: existing.spec_sha256,
+        };
+      }
+
+      if (existing.current_state === STAGE_STATES.SEALED || existing.sealed?.tag) {
+        return {
+          conflict: false,
+          resumed: true,
+          alreadySealed: true,
+          state: existing,
+          prepared: {
+            stage: args.stage,
+            builderWorktreeDir: null,
+            stageDir: path.join(dirs.resultDir, `stage-${args.stage}`),
+            auditorDir: path.join(dirs.auditorRootDir, `stage-${args.stage}`),
+            baseCommitSha: existing.base_commit_sha || null,
+          },
+          worktreeSpecPath: null,
         };
       }
 
@@ -1045,6 +1061,7 @@ async function handlePrepare(args, config) {
     ok: true,
     stage: lockResult.prepared.stage,
     resumed: lockResult.resumed,
+    ...(lockResult.alreadySealed ? { already_sealed: true, sealed: lockResult.state.sealed || null } : {}),
     current_state: lockResult.state.current_state,
     spec_sha256: specSha256,
     spec_bytes: specBytes,
@@ -1068,102 +1085,112 @@ async function handleWriteFile(args, config) {
   const dirs = initRunDirectories({ runRoot });
   const role = normalizeRole(config?.seatRole);
 
-  const curState = readRawStageState(dirs.scratchDir, args.stage);
-  if (curState?.current_state === STAGE_STATES.SEALED) {
-    return toolJsonResult({
-      ok: false,
-      code: 'STAGE_SEALED',
-      stage: args.stage,
-      error: `Stage ${args.stage} is already SEALED and immutable.`,
-    });
-  }
-
-  let baseDir;
-  if (role === 'spec-auditor') {
-    const auditorDir = path.join(dirs.auditorRootDir, `stage-${args.stage}`);
-    if (!fs.existsSync(auditorDir) && !curState) {
+  return withStageStateLock(dirs.scratchDir, args.stage, () => {
+    const curState = readRawStageState(dirs.scratchDir, args.stage);
+    if (curState?.current_state === STAGE_STATES.SEALED || curState?.sealed?.tag) {
       return toolJsonResult({
         ok: false,
-        code: 'PRECONDITION_FAILED',
+        code: 'STAGE_SEALED',
         stage: args.stage,
-        error: `Stage ${args.stage} auditor workspace does not exist yet. Wait for Coordinator to call dfmcp_prepare(${args.stage}).`,
+        error: `Stage ${args.stage} is already SEALED and immutable.`,
       });
     }
-    baseDir = path.join(auditorDir, 'checks');
-  } else {
-    const builderWorktreeDir = path.join(dirs.worktreesDir, `stage-${args.stage}-builder`);
-    if (!fs.existsSync(builderWorktreeDir)) {
+    if (curState?.current_state === STAGE_STATES.SEALING) {
       return toolJsonResult({
         ok: false,
-        code: 'PRECONDITION_FAILED',
+        code: 'SEALING_IN_PROGRESS',
         stage: args.stage,
-        error: `Stage ${args.stage} builder worktree does not exist yet. Wait for Coordinator to call dfmcp_prepare(${args.stage}).`,
+        error: `SEALING_IN_PROGRESS: Stage ${args.stage} is currently being sealed; writes are temporarily locked.`,
       });
     }
-    baseDir = path.join(builderWorktreeDir, `stage-${args.stage}`);
-  }
 
-  let rawRel = args.path.trim().replace(/\\/g, '/');
-  if (rawRel.includes('\0') || rawRel.startsWith('/') || /^[a-zA-Z]:/.test(rawRel)) {
+    let baseDir;
+    if (role === 'spec-auditor') {
+      const auditorDir = path.join(dirs.auditorRootDir, `stage-${args.stage}`);
+      if (!fs.existsSync(auditorDir) && !curState) {
+        return toolJsonResult({
+          ok: false,
+          code: 'PRECONDITION_FAILED',
+          stage: args.stage,
+          error: `Stage ${args.stage} auditor workspace does not exist yet. Wait for Coordinator to call dfmcp_prepare(${args.stage}).`,
+        });
+      }
+      baseDir = path.join(auditorDir, 'checks');
+    } else {
+      const builderWorktreeDir = path.join(dirs.worktreesDir, `stage-${args.stage}-builder`);
+      if (!fs.existsSync(builderWorktreeDir)) {
+        return toolJsonResult({
+          ok: false,
+          code: 'PRECONDITION_FAILED',
+          stage: args.stage,
+          error: `Stage ${args.stage} builder worktree does not exist yet. Wait for Coordinator to call dfmcp_prepare(${args.stage}).`,
+        });
+      }
+      baseDir = path.join(builderWorktreeDir, `stage-${args.stage}`);
+    }
+
+    let rawRel = args.path.trim().replace(/\\/g, '/');
+    if (rawRel.includes('\0') || rawRel.startsWith('/') || /^[a-zA-Z]:/.test(rawRel)) {
+      return toolJsonResult({
+        ok: false,
+        code: 'INVALID_PATH',
+        stage: args.stage,
+        error: `dfmcp_write_file: path must be relative to your stage directory (got "${args.path}")`,
+      });
+    }
+    while (rawRel.startsWith('./')) {
+      rawRel = rawRel.slice(2);
+    }
+    if (role !== 'spec-auditor' && rawRel.startsWith(`stage-${args.stage}/`)) {
+      rawRel = rawRel.slice(`stage-${args.stage}/`.length);
+    }
+    if (role === 'spec-auditor' && rawRel.startsWith('checks/')) {
+      rawRel = rawRel.slice('checks/'.length);
+    }
+
+    const segments = rawRel.split('/');
+    if (
+      segments.length === 0
+      || segments.some((seg) => !seg || seg === '.' || seg === '..' || seg === '.git')
+    ) {
+      return toolJsonResult({
+        ok: false,
+        code: 'INVALID_PATH',
+        stage: args.stage,
+        error: `dfmcp_write_file: invalid or disallowed path "${args.path}" (no "..", empty segments, or ".git")`,
+      });
+    }
+
+    const normalizedRel = segments.join('/');
+    if (role !== 'spec-auditor' && /^stage-\d+-spec\.md$/i.test(path.posix.basename(normalizedRel))) {
+      return toolJsonResult({
+        ok: false,
+        code: 'INVALID_PATH',
+        stage: args.stage,
+        error: `dfmcp_write_file: do not create "${normalizedRel}" inside stage-${args.stage}/; read the real spec via dfmcp_read_spec(${args.stage}) or cat.`,
+      });
+    }
+
+    const resolvedBase = path.resolve(baseDir);
+    const targetPath = path.resolve(resolvedBase, normalizedRel);
+    if (targetPath !== resolvedBase && !targetPath.startsWith(resolvedBase + path.sep)) {
+      return toolJsonResult({
+        ok: false,
+        code: 'INVALID_PATH',
+        stage: args.stage,
+        error: `dfmcp_write_file: path "${args.path}" escapes target directory`,
+      });
+    }
+
+    atomicWriteFileSync(targetPath, args.content);
+
     return toolJsonResult({
-      ok: false,
-      code: 'INVALID_PATH',
+      ok: true,
       stage: args.stage,
-      error: `dfmcp_write_file: path must be relative to your stage directory (got "${args.path}")`,
+      path: normalizedRel,
+      full_path: targetPath,
+      bytes: Buffer.byteLength(args.content, 'utf8'),
     });
-  }
-  while (rawRel.startsWith('./')) {
-    rawRel = rawRel.slice(2);
-  }
-  if (role !== 'spec-auditor' && rawRel.startsWith(`stage-${args.stage}/`)) {
-    rawRel = rawRel.slice(`stage-${args.stage}/`.length);
-  }
-  if (role === 'spec-auditor' && rawRel.startsWith('checks/')) {
-    rawRel = rawRel.slice('checks/'.length);
-  }
-
-  const segments = rawRel.split('/');
-  if (
-    segments.length === 0
-    || segments.some((seg) => !seg || seg === '.' || seg === '..' || seg === '.git')
-  ) {
-    return toolJsonResult({
-      ok: false,
-      code: 'INVALID_PATH',
-      stage: args.stage,
-      error: `dfmcp_write_file: invalid or disallowed path "${args.path}" (no "..", empty segments, or ".git")`,
-    });
-  }
-
-  const normalizedRel = segments.join('/');
-  if (role !== 'spec-auditor' && /^stage-\d+-spec\.md$/i.test(path.posix.basename(normalizedRel))) {
-    return toolJsonResult({
-      ok: false,
-      code: 'INVALID_PATH',
-      stage: args.stage,
-      error: `dfmcp_write_file: do not create "${normalizedRel}" inside stage-${args.stage}/; read the real spec via dfmcp_read_spec(${args.stage}) or cat.`,
-    });
-  }
-
-  const resolvedBase = path.resolve(baseDir);
-  const targetPath = path.resolve(resolvedBase, normalizedRel);
-  if (targetPath !== resolvedBase && !targetPath.startsWith(resolvedBase + path.sep)) {
-    return toolJsonResult({
-      ok: false,
-      code: 'INVALID_PATH',
-      stage: args.stage,
-      error: `dfmcp_write_file: path "${args.path}" escapes target directory`,
-    });
-  }
-
-  atomicWriteFileSync(targetPath, args.content);
-
-  return toolJsonResult({
-    ok: true,
-    stage: args.stage,
-    path: normalizedRel,
-    full_path: targetPath,
-    bytes: Buffer.byteLength(args.content, 'utf8'),
   });
 }
 
@@ -1178,12 +1205,20 @@ async function handleCommit(args, config) {
 
   return withStageStateLock(dirs.scratchDir, args.stage, () => {
     const prevState = readRawStageState(dirs.scratchDir, args.stage);
-    if (prevState?.current_state === STAGE_STATES.SEALED) {
+    if (prevState?.current_state === STAGE_STATES.SEALED || prevState?.sealed?.tag) {
       return toolJsonResult({
         ok: false,
         code: 'STAGE_SEALED',
         stage: args.stage,
         error: `Stage ${args.stage} is SEALED and immutable.`,
+      });
+    }
+    if (prevState?.current_state === STAGE_STATES.SEALING) {
+      return toolJsonResult({
+        ok: false,
+        code: 'SEALING_IN_PROGRESS',
+        stage: args.stage,
+        error: `SEALING_IN_PROGRESS: Stage ${args.stage} is currently being sealed; commits are locked.`,
       });
     }
 
@@ -1311,149 +1346,165 @@ async function handleRegisterTests(args, config) {
   const runRoot = requireRunRoot(config, 'dfmcp_register_tests');
   const dirs = initRunDirectories({ runRoot });
   const runId = path.basename(dirs.runRoot);
-  const preState = readRawStageState(dirs.scratchDir, args.stage);
-  if (preState?.current_state === STAGE_STATES.SEALED) {
-    return toolJsonResult({
-      ok: false,
-      code: 'STAGE_SEALED',
-      stage: args.stage,
-      error: `Stage ${args.stage} is SEALED and immutable.`,
-    });
-  }
-
   const auditorChecksDir = path.join(dirs.auditorRootDir, `stage-${args.stage}`, 'checks');
   const targetChecksDir = path.join(dirs.checksDir, `stage-${args.stage}`);
 
-  const auditorPyFiles = listPythonFilesRelative(auditorChecksDir);
-  const auditorTestFiles = filterTestPyFiles(auditorPyFiles);
-
-  let sourceDir = null;
-  let sourcePyFiles = [];
-  let sourceTestFiles = [];
-
-  if (auditorTestFiles.length > 0) {
-    sourceDir = auditorChecksDir;
-    sourcePyFiles = auditorPyFiles;
-    sourceTestFiles = auditorTestFiles;
-  } else {
-    const existingPyFiles = listPythonFilesRelative(targetChecksDir);
-    const existingTestFiles = filterTestPyFiles(existingPyFiles);
-    if (existingTestFiles.length > 0) {
-      sourceDir = targetChecksDir;
-      sourcePyFiles = existingPyFiles;
-      sourceTestFiles = existingTestFiles;
-    }
-  }
-
-  if (!sourceDir || sourceTestFiles.length === 0) {
-    return toolJsonResult({
-      ok: false,
-      code: 'PRECONDITION_FAILED',
-      stage: args.stage,
-      error: `ACTION_REQUIRED: No test_*.py files found in ${auditorChecksDir} or ${targetChecksDir}. YOU (Spec-Auditor) must write pytest tests yourself using dfmcp_write_file({ stage: ${args.stage}, path: "test_stage_${args.stage}.py", content: "..." }) with httpx.Client and os.environ["BASE_URL"], then call dfmcp_register_tests again. Do not hand off until registration succeeds.`,
-    });
-  }
-
-  if (!hasDefTest(sourceDir, sourceTestFiles)) {
-    return toolJsonResult({
-      ok: false,
-      code: 'PRECONDITION_FAILED',
-      stage: args.stage,
-      error: `Test files in ${sourceDir} must contain at least one synchronous "def test_" definition`,
-    });
-  }
-
-  let totalTestDefs = 0;
-  let totalAsserts = 0;
-  let usesBaseUrl = false;
-
-  for (const rel of sourceTestFiles) {
-    const content = fs.readFileSync(path.join(sourceDir, rel), 'utf8');
-    if (/\basync\s+def\s+test_|pytest\.mark\.asyncio/.test(content)) {
-      return toolJsonResult({
-        ok: false,
-        code: 'PRECONDITION_FAILED',
-        stage: args.stage,
-        error: `ACTION_REQUIRED: ${rel} uses async def / pytest.mark.asyncio, which is NOT supported (pytest-asyncio is not installed in the runner). Rewrite ${path.join(sourceDir, rel)} using SYNCHRONOUS def test_*() functions with httpx.Client and concurrent.futures.ThreadPoolExecutor, then call dfmcp_register_tests again.`,
-      });
-    }
-    if (!/\bplaywright\b/.test(content) && /\b(?:resp|response|res|r)\.status\b(?!_code)/.test(content)) {
-      return toolJsonResult({
-        ok: false,
-        code: 'PRECONDITION_FAILED',
-        stage: args.stage,
-        error: `ACTION_REQUIRED: ${rel} uses .status on an httpx response, which raises AttributeError. httpx uses .status_code (NOT .status)! Replace .status with .status_code in ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
-      });
-    }
-    if (/\bpage\.status\b/.test(content)) {
-      return toolJsonResult({
-        ok: false,
-        code: 'PRECONDITION_FAILED',
-        stage: args.stage,
-        error: `ACTION_REQUIRED: ${rel} uses page.status, which raises AttributeError in Playwright (use resp = page.goto(...); resp.status, or remove Playwright if the stage is API-only). Fix ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
-      });
-    }
-    if (/\bpytest\.skip\s*\(/.test(content)) {
-      return toolJsonResult({
-        ok: false,
-        code: 'PRECONDITION_FAILED',
-        stage: args.stage,
-        error: `ACTION_REQUIRED: ${rel} uses pytest.skip(...), which can turn failing or broken UI checks into false passes. Remove pytest.skip(...) and try/except swallowers in ${path.join(sourceDir, rel)} so assertions actually run and fail loudly, then call dfmcp_register_tests again.`,
-      });
-    }
-    if (/\bexpect\s*\(/.test(content) && !/(?:from\s+playwright\.sync_api\s+import\b[^\n]*\bexpect\b|import\s+[^\n]*\bexpect\b)/.test(content)) {
-      return toolJsonResult({
-        ok: false,
-        code: 'PRECONDITION_FAILED',
-        stage: args.stage,
-        error: `ACTION_REQUIRED: ${rel} calls expect(...) without importing expect from playwright.sync_api. Import "from playwright.sync_api import sync_playwright, expect" in ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
-      });
-    }
-    totalTestDefs += (content.match(/^\s*def\s+test_\w+\s*\(/gm) || []).length;
-    totalAsserts += (content.match(/\bassert\b/g) || []).length;
-    if (/\b(?:BASE_URL|base_url)\b/.test(content)) {
-      usesBaseUrl = true;
-    }
-  }
-
-  if (totalTestDefs < 2 || totalAsserts < 3 || !usesBaseUrl) {
-    return toolJsonResult({
-      ok: false,
-      code: 'PRECONDITION_FAILED',
-      stage: args.stage,
-      error: `ACTION_REQUIRED: Test suite in ${sourceDir} is too thin (found ${totalTestDefs} def test_ functions, ${totalAsserts} assert statements, usesBaseUrl=${usesBaseUrl}). Write at least 2 synchronous def test_*() functions with at least 3 assert statements exercising real HTTP endpoints via os.environ["BASE_URL"], then call dfmcp_register_tests again.`,
-    });
-  }
-
-  const pyCompileEnv = { ...process.env };
-  delete pyCompileEnv.PYTHONHOME;
-  delete pyCompileEnv.PYTHONPATH;
-  try {
-    execFileSync(
-      'python3',
-      ['-B', '-m', 'py_compile', ...sourcePyFiles.map((rel) => path.join(sourceDir, rel))],
-      {
-        encoding: 'utf8',
-        env: pyCompileEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    );
-  } catch (err) {
-    const syntaxDetail = sanitizeSecrets(String(err.stderr || err.stdout || err.message).trim());
-    return toolJsonResult({
-      ok: false,
-      code: 'PRECONDITION_FAILED',
-      stage: args.stage,
-      error: `ACTION_REQUIRED: Python syntax error in ${sourceDir} (${syntaxDetail}). Rewrite the failing test file cleanly using Python '#' comments only via dfmcp_write_file, then call dfmcp_register_tests again.`,
-    });
-  }
-
-  const specTestsSha256 = computeFilesSha256(sourceDir, sourcePyFiles);
-
   const lockOut = withStageStateLock(dirs.scratchDir, args.stage, () => {
     const prevState = readRawStageState(dirs.scratchDir, args.stage);
-    if (prevState?.current_state === STAGE_STATES.SEALED) {
-      return { sealed: true };
+    if (prevState?.current_state === STAGE_STATES.SEALED || prevState?.sealed?.tag) {
+      return { earlyPayload: { ok: false, code: 'STAGE_SEALED', stage: args.stage, error: `Stage ${args.stage} is SEALED and immutable.` } };
+    }
+    if (prevState?.current_state === STAGE_STATES.SEALING) {
+      return {
+        earlyPayload: {
+          ok: false,
+          code: 'SEALING_IN_PROGRESS',
+          stage: args.stage,
+          error: `SEALING_IN_PROGRESS: Stage ${args.stage} is currently being sealed; test registration is locked.`,
+        },
+      };
+    }
+
+    const auditorPyFiles = listPythonFilesRelative(auditorChecksDir);
+    const auditorTestFiles = filterTestPyFiles(auditorPyFiles);
+
+    let sourceDir = null;
+    let sourcePyFiles = [];
+    let sourceTestFiles = [];
+
+    if (auditorTestFiles.length > 0) {
+      sourceDir = auditorChecksDir;
+      sourcePyFiles = auditorPyFiles;
+      sourceTestFiles = auditorTestFiles;
+    } else {
+      const existingPyFiles = listPythonFilesRelative(targetChecksDir);
+      const existingTestFiles = filterTestPyFiles(existingPyFiles);
+      if (existingTestFiles.length > 0) {
+        sourceDir = targetChecksDir;
+        sourcePyFiles = existingPyFiles;
+        sourceTestFiles = existingTestFiles;
+      }
+    }
+
+    if (!sourceDir || sourceTestFiles.length === 0) {
+      return {
+        earlyPayload: {
+          ok: false,
+          code: 'PRECONDITION_FAILED',
+          stage: args.stage,
+          error: `ACTION_REQUIRED: No test_*.py files found in ${auditorChecksDir} or ${targetChecksDir}. YOU (Spec-Auditor) must write pytest tests yourself using dfmcp_write_file({ stage: ${args.stage}, path: "test_stage_${args.stage}.py", content: "..." }) with httpx.Client and os.environ["BASE_URL"], then call dfmcp_register_tests again. Do not hand off until registration succeeds.`,
+        },
+      };
+    }
+
+    if (!hasDefTest(sourceDir, sourceTestFiles)) {
+      return {
+        earlyPayload: {
+          ok: false,
+          code: 'PRECONDITION_FAILED',
+          stage: args.stage,
+          error: `Test files in ${sourceDir} must contain at least one synchronous "def test_" definition`,
+        },
+      };
+    }
+
+    let totalTestDefs = 0;
+    let totalAsserts = 0;
+    let usesBaseUrl = false;
+
+    for (const rel of sourceTestFiles) {
+      const content = fs.readFileSync(path.join(sourceDir, rel), 'utf8');
+      if (/\basync\s+def\s+test_|pytest\.mark\.asyncio/.test(content)) {
+        return {
+          earlyPayload: {
+            ok: false,
+            code: 'PRECONDITION_FAILED',
+            stage: args.stage,
+            error: `ACTION_REQUIRED: ${rel} uses async def / pytest.mark.asyncio, which is NOT supported (pytest-asyncio is not installed in the runner). Rewrite ${path.join(sourceDir, rel)} using SYNCHRONOUS def test_*() functions with httpx.Client and concurrent.futures.ThreadPoolExecutor, then call dfmcp_register_tests again.`,
+          },
+        };
+      }
+      if (!/\bplaywright\b/.test(content) && /\b(?:resp|response|res|r)\.status\b(?!_code)/.test(content)) {
+        return {
+          earlyPayload: {
+            ok: false,
+            code: 'PRECONDITION_FAILED',
+            stage: args.stage,
+            error: `ACTION_REQUIRED: ${rel} uses .status on an httpx response, which raises AttributeError. httpx uses .status_code (NOT .status)! Replace .status with .status_code in ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
+          },
+        };
+      }
+      if (/\bpage\.status\b/.test(content)) {
+        return {
+          earlyPayload: {
+            ok: false,
+            code: 'PRECONDITION_FAILED',
+            stage: args.stage,
+            error: `ACTION_REQUIRED: ${rel} uses page.status, which raises AttributeError in Playwright (use resp = page.goto(...); resp.status, or remove Playwright if the stage is API-only). Fix ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
+          },
+        };
+      }
+      if (/\bpytest\.skip\s*\(/.test(content)) {
+        return {
+          earlyPayload: {
+            ok: false,
+            code: 'PRECONDITION_FAILED',
+            stage: args.stage,
+            error: `ACTION_REQUIRED: ${rel} uses pytest.skip(...), which can turn failing or broken UI checks into false passes. Remove pytest.skip(...) and try/except swallowers in ${path.join(sourceDir, rel)} so assertions actually run and fail loudly, then call dfmcp_register_tests again.`,
+          },
+        };
+      }
+      if (/\bexpect\s*\(/.test(content) && !/(?:from\s+playwright\.sync_api\s+import\b[^\n]*\bexpect\b|import\s+[^\n]*\bexpect\b)/.test(content)) {
+        return {
+          earlyPayload: {
+            ok: false,
+            code: 'PRECONDITION_FAILED',
+            stage: args.stage,
+            error: `ACTION_REQUIRED: ${rel} calls expect(...) without importing expect from playwright.sync_api. Import "from playwright.sync_api import sync_playwright, expect" in ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
+          },
+        };
+      }
+      totalTestDefs += (content.match(/^\s*def\s+test_\w+\s*\(/gm) || []).length;
+      totalAsserts += (content.match(/\bassert\b/g) || []).length;
+      if (/\b(?:BASE_URL|base_url)\b/.test(content)) {
+        usesBaseUrl = true;
+      }
+    }
+
+    if (totalTestDefs < 2 || totalAsserts < 3 || !usesBaseUrl) {
+      return {
+        earlyPayload: {
+          ok: false,
+          code: 'PRECONDITION_FAILED',
+          stage: args.stage,
+          error: `ACTION_REQUIRED: Test suite in ${sourceDir} is too thin (found ${totalTestDefs} def test_ functions, ${totalAsserts} assert statements, usesBaseUrl=${usesBaseUrl}). Write at least 2 synchronous def test_*() functions with at least 3 assert statements exercising real HTTP endpoints via os.environ["BASE_URL"], then call dfmcp_register_tests again.`,
+        },
+      };
+    }
+
+    const pyCompileEnv = { ...process.env };
+    delete pyCompileEnv.PYTHONHOME;
+    delete pyCompileEnv.PYTHONPATH;
+    try {
+      execFileSync(
+        'python3',
+        ['-B', '-m', 'py_compile', ...sourcePyFiles.map((rel) => path.join(sourceDir, rel))],
+        {
+          encoding: 'utf8',
+          env: pyCompileEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+    } catch (err) {
+      const syntaxDetail = sanitizeSecrets(String(err.stderr || err.stdout || err.message).trim());
+      return {
+        earlyPayload: {
+          ok: false,
+          code: 'PRECONDITION_FAILED',
+          stage: args.stage,
+          error: `ACTION_REQUIRED: Python syntax error in ${sourceDir} (${syntaxDetail}). Rewrite the failing test file cleanly using Python '#' comments only via dfmcp_write_file, then call dfmcp_register_tests again.`,
+        },
+      };
     }
 
     if (path.resolve(sourceDir) !== path.resolve(targetChecksDir)) {
@@ -1564,13 +1615,8 @@ async function handleRegisterTests(args, config) {
     };
   });
 
-  if (lockOut.sealed) {
-    return toolJsonResult({
-      ok: false,
-      code: 'STAGE_SEALED',
-      stage: args.stage,
-      error: `Stage ${args.stage} is SEALED and immutable.`,
-    });
+  if (lockOut.earlyPayload) {
+    return toolJsonResult(lockOut.earlyPayload);
   }
 
   let builderCommitSha = lockOut.state?.candidate_commit_sha || null;
@@ -1896,7 +1942,7 @@ async function handleVerify(args, config) {
       });
       const bDigest = bindingDigest(binding);
 
-      if (isProofValidForBinding(state, bDigest)) {
+      if (isProofValidForBinding(state, bDigest) && isOfficialProofSatisfied(state, harnessMeta)) {
         const cachedVerdict = state.verifications?.[verdictKey(resolvedSha, specTestsSha256)] || {};
         return {
           immediatePayload: {
@@ -2008,8 +2054,12 @@ async function handleVerify(args, config) {
   let isolatedRes = null;
   let officialRes = null;
   let lastProgressAtMs = 0;
+  let lastDockerResources = null;
 
   const updateHeartbeat = (progress) => {
+    if (progress?.dockerResources) {
+      lastDockerResources = progress.dockerResources;
+    }
     const nowMs = Date.now();
     // Avoid lock chatter on rapid test lines while still persisting key phase/test checkpoints.
     if (!progress.progressed && nowMs - lastProgressAtMs < 2000) return;
@@ -2040,11 +2090,18 @@ async function handleVerify(args, config) {
     }
   };
 
+  const isolatedGateRunner = typeof config._isolatedGateRunner === 'function'
+    ? config._isolatedGateRunner
+    : runIsolatedServiceGate;
+  const officialGateRunner = typeof config._officialGateRunner === 'function'
+    ? config._officialGateRunner
+    : runOfficialHarnessGate;
+
   try {
     git(dirs.resultDir, ['worktree', 'add', '--detach', tmpWorktree, resolvedSha]);
     const stageDir = path.join(tmpWorktree, `stage-${args.stage}`);
 
-    isolatedRes = await runIsolatedServiceGate({
+    isolatedRes = await isolatedGateRunner({
       stageDir,
       stage: args.stage,
       checksRootDir: dirs.checksDir,
@@ -2057,6 +2114,10 @@ async function handleVerify(args, config) {
       heartbeatIntervalMs: config.heartbeatIntervalMs,
       onProgress: updateHeartbeat,
     });
+
+    if (isolatedRes?.dockerResources) {
+      lastDockerResources = isolatedRes.dockerResources;
+    }
 
     if (isolatedRes.ok && harnessMeta.verificationMode === 'official') {
       const remSec = Math.max(
@@ -2078,7 +2139,7 @@ async function handleVerify(args, config) {
         remainingBudgetMs: remSec * 1000,
         progressed: true,
       });
-      officialRes = await runOfficialHarnessGate({
+      officialRes = await officialGateRunner({
         harnessRoot: config.harnessRoot,
         pythonBin: config.harnessPython || 'python3',
         track: harnessMeta.challengeTrack,
@@ -2089,6 +2150,25 @@ async function handleVerify(args, config) {
         timeoutSec: remSec,
       });
     }
+  } catch (execErr) {
+    if (lastDockerResources) {
+      await reconcileDockerResources(lastDockerResources).catch(() => {});
+    }
+    const curState = readRawStageState(dirs.scratchDir, args.stage);
+    if (curState?.active_verification?.docker_resources) {
+      await reconcileDockerResources(curState.active_verification.docker_resources).catch(() => {});
+    }
+    const isTimeout = Boolean(execErr?.timedOut || execErr?.resultCode === RESULT_CODES.TIMEOUT);
+    isolatedRes = {
+      ok: false,
+      resultCode: isTimeout ? GATE_RESULT_CODES.TIMEOUT : GATE_RESULT_CODES.INFRASTRUCTURE_ERROR,
+      failurePhase: isTimeout ? 'timeout' : 'executor',
+      networkIsolated: false,
+      healthReadyMs: null,
+      suites: [],
+      containerLogs: '',
+      error: sanitizeSecrets(execErr?.message || String(execErr)),
+    };
   } finally {
     chmodRecursiveWritable(tmpWorktree);
     git(dirs.resultDir, ['worktree', 'remove', '--force', tmpWorktree], { allowFail: true });
@@ -2215,26 +2295,9 @@ async function handleVerify(args, config) {
         health_ready_ms: lastHist.health_ready_ms,
         network_isolated: lastHist.network_isolated,
         diagnosis_category: finalDiagnosis?.category || null,
+        diagnosis_failing_tests: finalDiagnosis?.failing_tests?.slice(0, 5) || [],
       },
     });
-
-    if (nextState.current_state === STAGE_STATES.NEEDS_FIX && nextState.consecutive_failure_count === 3) {
-      const escRes = transition(nextState, { type: 'ESCALATION_RECORDED', timestamp: ts }).state;
-      writeStageState(dirs.scratchDir, args.stage, escRes);
-      appendEvent(dirs.scratchDir, {
-        run_id: escRes.run_id || runId,
-        stage: args.stage,
-        generation: escRes.generation,
-        revision: escRes.revision,
-        acting_role: 'system',
-        event_type: 'ESCALATION_RECORDED',
-        previous_state: nextState.current_state,
-        new_state: escRes.current_state,
-        verification_attempt_id: attemptId,
-        timestamp: ts,
-        details: { consecutive_failures: escRes.consecutive_failure_count },
-      });
-    }
 
     return {
       stale: lastHist.stale,
@@ -2280,6 +2343,9 @@ async function handleVerify(args, config) {
     network_isolated: completed.record.network_isolated,
     health_ready_ms: completed.record.health_ready_ms,
     failure_phase: completed.record.failure_phase,
+    consecutive_failure_count: completed.state.consecutive_failure_count || 0,
+    same_diagnosis_count: completed.state.same_diagnosis_count || 0,
+    escalation_recommended: Boolean(completed.state.escalation_recommended),
     suites: suitesSummary,
     official_harness: officialSummary,
     diagnosis: completed.diagnosis,
@@ -2287,8 +2353,10 @@ async function handleVerify(args, config) {
     next_action: ok
       ? `Verification PASSED for Stage ${args.stage}! Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${resolvedSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`
       : completed.state.current_state === STAGE_STATES.RECOVERY
-        ? `Verification hit ${completed.resultCode} (${completed.record.failure_phase}) for Stage ${args.stage}. Docker resources cleaned up; retry dfmcp_verify or escalate if limit reached.`
-        : `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}) for Stage ${args.stage}! Immediately call jam_send to Builder's exact @handle with failure_phase="${completed.record.failure_phase}" and the verbatim distilled_logs (or escalate to Coordinator on 3rd consecutive failure), then reply 'Done.'.`,
+        ? `Verification hit ${completed.resultCode} (${completed.record.failure_phase}) for Stage ${args.stage} (not an application test failure; Docker resources cleaned up). Send ONE concise jam_send to Coordinator's exact @handle reporting this infrastructure/recovery status and wait for updated inputs or Coordinator recovery instructions, then reply 'Done.'.`
+        : completed.state.escalation_recommended
+          ? `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}, consecutive=${completed.state.consecutive_failure_count}, same_diagnosis=${completed.state.same_diagnosis_count}) for Stage ${args.stage}. Escalate to Coordinator's exact @handle via jam_send with the repeated error pattern and attempted commit hashes (or wait for new Builder/Spec-Auditor inputs), then reply 'Done.'.`
+          : `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}) for Stage ${args.stage}! Immediately call jam_send to Builder's exact @handle with failure_phase="${completed.record.failure_phase}" and the verbatim distilled_logs, then reply 'Done.'.`,
   });
 }
 
@@ -2328,12 +2396,15 @@ async function handleSeal(args, config) {
     });
   }
 
-  const followUp = args.stage < 4
+  const maxStages = config.maxStages || DEFAULT_MAX_STAGES;
+  const followUp = args.stage < maxStages
     ? `starts Stage ${args.stage + 1}`
     : 'confirms all stages are complete';
+  const sealKey = `${dirs.runRoot}::${args.stage}`;
+  const sealToken = crypto.randomUUID().slice(0, 12);
 
   const sealPrep = withStageStateLock(dirs.scratchDir, args.stage, () => {
-    const state = loadNormalizedState(dirs, args.stage, harnessMeta);
+    let state = loadNormalizedState(dirs, args.stage, harnessMeta);
     if (!state) {
       return { error: { ok: false, code: 'PROOF_REQUIRED', error: `No stage state found for Stage ${args.stage}.` } };
     }
@@ -2379,6 +2450,20 @@ async function handleSeal(args, config) {
       };
     }
 
+    if (state.current_state === STAGE_STATES.SEALING) {
+      const liveHolder = activeSeals.has(sealKey)
+        || (state.active_seal?.pid && state.active_seal.pid !== process.pid && isPidAlive(state.active_seal.pid));
+      if (liveHolder) {
+        return {
+          error: {
+            ok: false,
+            code: 'SEALING_IN_PROGRESS',
+            error: `SEALING_IN_PROGRESS: Another seal operation is actively running for Stage ${args.stage}. Wait for it to finish.`,
+          },
+        };
+      }
+    }
+
     const latestCumul = collectCumulativeSuites(dirs, args.stage);
     if (!latestCumul.ok) {
       return { error: { ok: false, code: latestCumul.code, error: latestCumul.error } };
@@ -2403,13 +2488,15 @@ async function handleSeal(args, config) {
       };
     }
 
+    const wsMeta = readStageMetadataFallback(dirs.scratchDir, args.stage);
+    const expectedBase = state.base_commit_sha || wsMeta.baseCommitSha || null;
     const currentBinding = computeInputBinding({
       runId: state.run_id || runId,
       stage: args.stage,
       generation: state.generation || 1,
       specSha256: state.spec_sha256 || null,
       candidateCommitSha: resolvedSha,
-      baseCommitSha: state.base_commit_sha || readStageMetadataFallback(dirs.scratchDir, args.stage).baseCommitSha || null,
+      baseCommitSha: expectedBase,
       cumulativeTestDigests: latestCumul.digests,
       verificationMode: harnessMeta.verificationMode,
       challengeTrack: harnessMeta.challengeTrack,
@@ -2418,7 +2505,7 @@ async function handleSeal(args, config) {
     });
     const currentDigest = bindingDigest(currentBinding);
 
-    if (!isProofValidForBinding(state, currentDigest)) {
+    if (!isProofValidForBinding(state, currentDigest) || !isOfficialProofSatisfied(state, harnessMeta)) {
       return {
         error: {
           ok: false,
@@ -2428,11 +2515,61 @@ async function handleSeal(args, config) {
       };
     }
 
+    // Check Builder branch tip, worktree cleanliness, and main base BEFORE transitioning to SEALING.
+    const branchHead = git(dirs.resultDir, ['rev-parse', '--verify', `refs/heads/builder/stage-${args.stage}`], { allowFail: true });
+    if (branchHead && branchHead !== resolvedSha) {
+      return {
+        error: {
+          ok: false,
+          code: 'STALE_COMMIT',
+          error: `STALE_COMMIT: Builder branch builder/stage-${args.stage} is at ${branchHead}, not verified commit ${resolvedSha}.`,
+        },
+      };
+    }
+    const wtDir = wsMeta.builderWorktreeDir || path.join(dirs.worktreesDir, `stage-${args.stage}-builder`);
+    if (fs.existsSync(wtDir) && fs.existsSync(path.join(wtDir, '.git'))) {
+      const wtStatus = git(wtDir, ['status', '--porcelain', '--untracked-files=all'], { allowFail: true });
+      if (wtStatus && wtStatus.trim().length > 0) {
+        return {
+          error: {
+            ok: false,
+            code: 'DIRTY_WORKTREE',
+            error: `DIRTY_WORKTREE: Builder worktree has unsaved modifications (${wtStatus.split('\n')[0]}). Refusing to seal or delete unsaved work; Builder must dfmcp_commit and Verifier must re-verify.`,
+          },
+        };
+      }
+    }
+    if (expectedBase) {
+      const mainHead = git(dirs.resultDir, ['rev-parse', 'HEAD']);
+      const candTree = git(dirs.resultDir, ['rev-parse', `${resolvedSha}^{tree}`]);
+      const mainTree = git(dirs.resultDir, ['rev-parse', `${mainHead}^{tree}`]);
+      const p1 = git(dirs.resultDir, ['rev-parse', '--verify', `${mainHead}^1`], { allowFail: true });
+      const p2 = git(dirs.resultDir, ['rev-parse', '--verify', `${mainHead}^2`], { allowFail: true });
+      const isExpectedMerge = mainHead !== expectedBase && p1 === expectedBase && p2 === resolvedSha && mainTree === candTree;
+      if (mainHead !== expectedBase && !isExpectedMerge) {
+        return {
+          error: {
+            ok: false,
+            code: 'BASE_COMMIT_DRIFT',
+            error: `BASE_COMMIT_DRIFT: main HEAD is ${mainHead} (expected base ${expectedBase} or exact verified merge of ${resolvedSha}).`,
+          },
+        };
+      }
+    }
+
+    const activeSealMeta = {
+      pid: process.pid,
+      token: sealToken,
+      started_at: new Date().toISOString(),
+      binding_digest: currentDigest,
+    };
+
     if (state.current_state === STAGE_STATES.VERIFIED) {
-      const ts = new Date().toISOString();
+      const ts = activeSealMeta.started_at;
       const sealingState = transition(state, {
         type: 'SEALING_STARTED',
         binding: currentDigest,
+        active_seal: activeSealMeta,
         timestamp: ts,
       }).state;
       writeStageState(dirs.scratchDir, args.stage, sealingState);
@@ -2453,9 +2590,13 @@ async function handleSeal(args, config) {
           binding_digest: currentDigest,
         },
       });
+    } else if (state.current_state === STAGE_STATES.SEALING) {
+      state.active_seal = activeSealMeta;
+      writeStageState(dirs.scratchDir, args.stage, state);
     }
 
-    return { proceed: true, bindingDigest: currentDigest };
+    activeSeals.add(sealKey);
+    return { proceed: true, bindingDigest: currentDigest, expectedBaseCommitSha: expectedBase };
   });
 
   if (sealPrep.error) {
@@ -2472,93 +2613,106 @@ async function handleSeal(args, config) {
 
   let sealed;
   try {
-    sealed = sealStageToMain({
-      resultDir: dirs.resultDir,
-      scratchDir: dirs.scratchDir,
-      stage: args.stage,
-      commitSha: resolvedSha,
-    });
-  } catch (err) {
-    const msg = sanitizeSecrets(err?.message || String(err));
-    const isHygiene = msg.includes('SEAL_HYGIENE_FAILED');
-    const code = isHygiene ? 'SEAL_HYGIENE_FAILED' : (msg.includes('TAG_EXISTS:') ? 'TAG_EXISTS' : 'SEAL_FAILED');
+    try {
+      sealed = sealStageToMain({
+        resultDir: dirs.resultDir,
+        scratchDir: dirs.scratchDir,
+        stage: args.stage,
+        commitSha: resolvedSha,
+        expectedBaseCommitSha: sealPrep.expectedBaseCommitSha || undefined,
+      });
+    } catch (err) {
+      const msg = sanitizeSecrets(err?.message || String(err));
+      let code = 'SEAL_FAILED';
+      if (msg.includes('DIRTY_WORKTREE:')) code = 'DIRTY_WORKTREE';
+      else if (msg.includes('BASE_COMMIT_DRIFT:')) code = 'BASE_COMMIT_DRIFT';
+      else if (msg.includes('STALE_COMMIT:')) code = 'STALE_COMMIT';
+      else if (msg.includes('SEAL_TREE_MISMATCH:')) code = 'SEAL_TREE_MISMATCH';
+      else if (msg.includes('SEAL_HYGIENE_FAILED')) code = 'SEAL_HYGIENE_FAILED';
+      else if (msg.includes('TAG_EXISTS:')) code = 'TAG_EXISTS';
+
+      withStageStateLock(dirs.scratchDir, args.stage, () => {
+        const cur = loadNormalizedState(dirs, args.stage, harnessMeta);
+        if (cur && cur.current_state === STAGE_STATES.SEALING) {
+          const ts = new Date().toISOString();
+          const failed = transition(cur, {
+            type: 'SEALING_FAILED',
+            code,
+            error: msg,
+            timestamp: ts,
+          }).state;
+          writeStageState(dirs.scratchDir, args.stage, failed);
+          appendEvent(dirs.scratchDir, {
+            run_id: failed.run_id || runId,
+            stage: args.stage,
+            generation: failed.generation,
+            revision: failed.revision,
+            acting_role: config.seatRole || 'verifier',
+            event_type: 'SEALING_FAILED',
+            previous_state: STAGE_STATES.SEALING,
+            new_state: failed.current_state,
+            result_code: code,
+            timestamp: ts,
+            details: { code, error: msg },
+          });
+        }
+      });
+      return toolJsonResult({
+        ok: false,
+        code,
+        stage: args.stage,
+        commit_sha: resolvedSha,
+        spec_tests_sha256: args.spec_tests_sha256,
+        error: msg,
+        next_action: code === 'DIRTY_WORKTREE' || code === 'STALE_COMMIT' || code === 'SEAL_HYGIENE_FAILED'
+          ? `Sealing stopped (${code}) for Stage ${args.stage}. Send ONE concise jam_send to Builder's exact @handle to commit/fix in stage-${args.stage}/ and re-verify, then reply 'Done.'.`
+          : `Sealing failed (${code}) for Stage ${args.stage}. Report to Coordinator instead of retrying blindly, then reply 'Done.'.`,
+      });
+    }
+
     withStageStateLock(dirs.scratchDir, args.stage, () => {
       const cur = loadNormalizedState(dirs, args.stage, harnessMeta);
-      if (cur && cur.current_state === STAGE_STATES.SEALING) {
-        const ts = new Date().toISOString();
-        const failed = transition(cur, {
-          type: 'SEALING_FAILED',
-          code,
-          error: msg,
-          timestamp: ts,
-        }).state;
-        writeStageState(dirs.scratchDir, args.stage, failed);
-        appendEvent(dirs.scratchDir, {
-          run_id: failed.run_id || runId,
-          stage: args.stage,
-          generation: failed.generation,
-          revision: failed.revision,
-          acting_role: config.seatRole || 'verifier',
-          event_type: 'SEALING_FAILED',
-          previous_state: STAGE_STATES.SEALING,
-          new_state: failed.current_state,
-          result_code: code,
-          timestamp: ts,
-          details: { code, error: msg },
-        });
-      }
-    });
-    return toolJsonResult({
-      ok: false,
-      code,
-      stage: args.stage,
-      commit_sha: resolvedSha,
-      spec_tests_sha256: args.spec_tests_sha256,
-      error: msg,
-      next_action: `Sealing failed for Stage ${args.stage}. Send ONE concise jam_send to Builder's exact @handle with this error so Builder fixes it using dfmcp_write_file and calls dfmcp_commit, then reply 'Done.'.`,
-    });
-  }
-
-  withStageStateLock(dirs.scratchDir, args.stage, () => {
-    const cur = loadNormalizedState(dirs, args.stage, harnessMeta);
-    const ts = new Date().toISOString();
-    const prevName = cur?.current_state || STAGE_STATES.SEALING;
-    const finalState = cur?.current_state === STAGE_STATES.SEALING
-      ? transition(cur, {
-        type: 'STAGE_SEALED',
-        main_commit_sha: sealed.mainCommitSha,
-        candidate_commit_sha: sealed.candidateCommitSha,
-        tag: sealed.tag,
-        spec_tests_sha256: args.spec_tests_sha256,
-        timestamp: ts,
-      }).state
-      : cur;
-
-    if (finalState) {
-      writeStageState(dirs.scratchDir, args.stage, finalState);
-      appendEvent(dirs.scratchDir, {
-        run_id: finalState.run_id || runId,
-        stage: args.stage,
-        generation: finalState.generation,
-        revision: finalState.revision,
-        acting_role: config.seatRole || 'verifier',
-        event_type: 'STAGE_SEALED',
-        previous_state: prevName,
-        new_state: STAGE_STATES.SEALED,
-        result_code: RESULT_CODES.PASS,
-        verification_attempt_id: finalState.sealed?.attempt_id || null,
-        timestamp: ts,
-        artifact_ids: {
+      const ts = new Date().toISOString();
+      const prevName = cur?.current_state || STAGE_STATES.SEALING;
+      const finalState = cur?.current_state === STAGE_STATES.SEALING
+        ? transition(cur, {
+          type: 'STAGE_SEALED',
           main_commit_sha: sealed.mainCommitSha,
           candidate_commit_sha: sealed.candidateCommitSha,
           tag: sealed.tag,
           spec_tests_sha256: args.spec_tests_sha256,
-          binding_digest: sealPrep.bindingDigest,
-        },
-        details: { recovered: Boolean(sealed.recovered) },
-      });
-    }
-  });
+          timestamp: ts,
+        }).state
+        : cur;
+
+      if (finalState) {
+        writeStageState(dirs.scratchDir, args.stage, finalState);
+        appendEvent(dirs.scratchDir, {
+          run_id: finalState.run_id || runId,
+          stage: args.stage,
+          generation: finalState.generation,
+          revision: finalState.revision,
+          acting_role: config.seatRole || 'verifier',
+          event_type: 'STAGE_SEALED',
+          previous_state: prevName,
+          new_state: STAGE_STATES.SEALED,
+          result_code: RESULT_CODES.PASS,
+          verification_attempt_id: finalState.sealed?.attempt_id || null,
+          timestamp: ts,
+          artifact_ids: {
+            main_commit_sha: sealed.mainCommitSha,
+            candidate_commit_sha: sealed.candidateCommitSha,
+            tag: sealed.tag,
+            spec_tests_sha256: args.spec_tests_sha256,
+            binding_digest: sealPrep.bindingDigest,
+          },
+          details: { recovered: Boolean(sealed.recovered) },
+        });
+      }
+    });
+  } finally {
+    activeSeals.delete(sealKey);
+  }
 
   // Idempotent MEMORY.md entry (deduplicates/replaces by stage cleanly via memory-channel).
   const sealedNote = `main=${sealed.mainCommitSha.slice(0, 12)} tests=${args.spec_tests_sha256.slice(0, 12)}`;
@@ -2582,7 +2736,7 @@ async function handleSeal(args, config) {
   });
 }
 
-function buildRoleScopedNextAction(state, role) {
+function buildRoleScopedNextAction(state, role, { maxStages = DEFAULT_MAX_STAGES } = {}) {
   if (!state) {
     return role === 'coordinator' || role === 'all' || !role
       ? 'Call dfmcp_prepare({ stage: 1, spec_text: "..." }) to begin Stage 1.'
@@ -2590,9 +2744,12 @@ function buildRoleScopedNextAction(state, role) {
   }
   const s = state.current_state;
   if (s === STAGE_STATES.SEALED) {
-    return state.stage < 4
-      ? `Stage ${state.stage} is SEALED. Proceed to Stage ${state.stage + 1}.`
-      : 'All stages completed and sealed.';
+    if (state.stage < maxStages) {
+      return role === 'coordinator' || role === 'all' || !role
+        ? `Stage ${state.stage} is SEALED. Call dfmcp_prepare(${state.stage + 1}) to begin Stage ${state.stage + 1}.`
+        : `Stage ${state.stage} is SEALED. Wait for Coordinator to prepare Stage ${state.stage + 1}.`;
+    }
+    return `All requested stages (${maxStages}/${maxStages}) completed and sealed. Run complete.`;
   }
   if (s === STAGE_STATES.READY && (role === 'verifier' || role === 'all' || !role)) {
     return `Both inputs ready. Run dfmcp_verify(stage=${state.stage}, commit_sha="${state.candidate_commit_sha}", spec_tests_sha256="${state.spec_tests_sha256}").`;
@@ -2602,6 +2759,11 @@ function buildRoleScopedNextAction(state, role) {
   }
   if (s === STAGE_STATES.NEEDS_FIX && (role === 'builder' || role === 'all' || !role)) {
     return `Fix reported failure inside stage-${state.stage}/ via dfmcp_write_file and commit via dfmcp_commit.`;
+  }
+  if (s === STAGE_STATES.RECOVERY) {
+    return role === 'coordinator' || role === 'all' || !role
+      ? `Stage ${state.stage} is in RECOVERY (${state.last_error?.code || 'INFRASTRUCTURE_ERROR'}). Inspect error and coordinate recovery.`
+      : `Stage ${state.stage} is in RECOVERY (${state.last_error?.code || 'INFRASTRUCTURE_ERROR'}). Wait for Coordinator guidance or updated inputs.`;
   }
   if (s === STAGE_STATES.VERIFYING && state.active_verification) {
     return `Verification attempt ${state.active_verification.attempt_id} running in phase ${state.active_verification.phase}.`;
@@ -2618,24 +2780,35 @@ async function handleStatus(args, config) {
   const runRoot = requireRunRoot(config, 'dfmcp_status');
   const dirs = initRunDirectories({ runRoot });
   const role = normalizeRole(config?.seatRole);
+  const maxStages = config.maxStages || DEFAULT_MAX_STAGES;
+  const harnessMeta = resolveHarnessMetadata(config);
 
   const stagesOverview = {};
-  let detectedActiveStage = null;
-  for (let s = 1; s <= 4; s += 1) {
-    const st = readRawStageState(dirs.scratchDir, s);
+  let firstOpenStage = null;
+  let highestSealedStage = null;
+  for (let s = 1; s <= maxStages; s += 1) {
+    const st = loadNormalizedState(dirs, s, harnessMeta.ok ? harnessMeta : null);
     if (!st) continue;
+    const isSealed = Boolean(st.sealed?.tag || st.current_state === STAGE_STATES.SEALED);
     stagesOverview[String(s)] = {
-      current_state: st.current_state || (st.sealed ? STAGE_STATES.SEALED : 'LEGACY'),
-      sealed: Boolean(st.sealed?.tag || st.current_state === STAGE_STATES.SEALED),
+      current_state: st.current_state || (isSealed ? STAGE_STATES.SEALED : 'LEGACY'),
+      sealed: isSealed,
       tag: st.sealed?.tag ?? null,
     };
-    if (!stagesOverview[String(s)].sealed || detectedActiveStage === null) {
-      detectedActiveStage = s;
+    if (!isSealed && firstOpenStage === null) {
+      firstOpenStage = s;
+    }
+    if (isSealed) {
+      highestSealedStage = s;
     }
   }
 
-  const targetStage = args.stage || detectedActiveStage || 1;
-  const st = readRawStageState(dirs.scratchDir, targetStage);
+  const runComplete = Boolean(firstOpenStage === null && highestSealedStage !== null && highestSealedStage >= maxStages);
+  const nextStage = firstOpenStage === null
+    ? (highestSealedStage === null ? 1 : (highestSealedStage < maxStages ? highestSealedStage + 1 : null))
+    : null;
+  const targetStage = args.stage || firstOpenStage || highestSealedStage || 1;
+  const st = loadNormalizedState(dirs, targetStage, harnessMeta.ok ? harnessMeta : null);
   const specFile = persistedSpecPath(dirs.scratchDir, targetStage);
   const specExists = fs.existsSync(specFile);
 
@@ -2644,17 +2817,26 @@ async function handleStatus(args, config) {
       ok: true,
       run_id: path.basename(dirs.runRoot),
       stage: targetStage,
+      max_stages: maxStages,
+      run_complete: runComplete,
+      next_stage: nextStage,
       current_state: null,
       spec_available: specExists,
       readiness: { candidate_ready: false, tests_ready: false, ready_to_verify: false },
-      allowed_actions: getAllowedActions(null, role),
-      next_action: buildRoleScopedNextAction(null, role),
+      allowed_actions: getAllowedActions(null, role, { maxStages }),
+      next_action: buildRoleScopedNextAction(null, role, { maxStages }),
       stages_overview: stagesOverview,
     });
   }
 
   const candidateReady = Boolean(st.candidate_commit_sha);
   const testsReady = Boolean(st.spec_tests_sha256);
+  const currentState = st.current_state || STAGE_STATES.PREPARED;
+  const readyToVerify = Boolean(
+    candidateReady
+    && testsReady
+    && [STAGE_STATES.READY, STAGE_STATES.NEEDS_FIX, STAGE_STATES.RECOVERY].includes(currentState),
+  );
   const lastError = st.last_error
     ? {
       code: st.last_error.code || null,
@@ -2668,15 +2850,18 @@ async function handleStatus(args, config) {
     ok: true,
     run_id: st.run_id || path.basename(dirs.runRoot),
     stage: st.stage || targetStage,
+    max_stages: maxStages,
+    run_complete: runComplete,
+    next_stage: nextStage,
     generation: st.generation || 1,
     revision: st.revision || 1,
-    current_state: st.current_state || STAGE_STATES.PREPARED,
+    current_state: currentState,
     spec_sha256: st.spec_sha256 || null,
     spec_available: specExists,
     readiness: {
       candidate_ready: candidateReady,
       tests_ready: testsReady,
-      ready_to_verify: candidateReady && testsReady,
+      ready_to_verify: readyToVerify,
     },
     artifacts: {
       base_commit_sha: st.base_commit_sha || null,
@@ -2710,14 +2895,17 @@ async function handleStatus(args, config) {
     retries: {
       failure_count: st.failure_count || 0,
       consecutive_failure_count: st.consecutive_failure_count || 0,
+      same_diagnosis_count: st.same_diagnosis_count || 0,
+      escalation_recommended: Boolean(st.escalation_recommended),
       infrastructure_error_count: st.infrastructure_error_count || 0,
       timeout_count: st.timeout_count || 0,
       recovery_count: st.recovery_count || 0,
       successful_recovery_count: st.successful_recovery_count || 0,
+      confirmed_escalation_count: st.confirmed_escalation_count || 0,
     },
     last_error: lastError,
-    allowed_actions: getAllowedActions(st, role),
-    next_action: buildRoleScopedNextAction(st, role),
+    allowed_actions: getAllowedActions(st, role, { maxStages }),
+    next_action: buildRoleScopedNextAction(st, role, { maxStages }),
     stages_overview: stagesOverview,
   });
 }
@@ -2736,7 +2924,35 @@ async function handleReadSpec(args, config) {
 
   const runRoot = requireRunRoot(config, 'dfmcp_read_spec');
   const dirs = initRunDirectories({ runRoot });
+  const role = normalizeRole(config?.seatRole);
+  const prevCheck = checkPreviousStageSealed(dirs, args.stage);
+  if (!prevCheck.ok) {
+    return toolJsonResult({
+      ok: false,
+      code: 'STAGE_ORDER_VIOLATION',
+      stage: args.stage,
+      error: prevCheck.error,
+    });
+  }
+
+  const stageState = readRawStageState(dirs.scratchDir, args.stage);
+  const isCoordOrAll = role === 'coordinator' || role === 'all' || !role;
+  if (!isCoordOrAll && !stageState) {
+    return toolJsonResult({
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      stage: args.stage,
+      error: `Stage ${args.stage} has not been prepared yet. Wait for Coordinator to call dfmcp_prepare(${args.stage}).`,
+    });
+  }
+
   const specFile = persistedSpecPath(dirs.scratchDir, args.stage);
+  if (!fs.existsSync(specFile) && isCoordOrAll && config.specDir) {
+    const cfgSpecPath = path.join(path.resolve(config.specDir), `stage-${args.stage}.md`);
+    if (fs.existsSync(cfgSpecPath) && fs.statSync(cfgSpecPath).isFile()) {
+      atomicWriteFileSync(specFile, fs.readFileSync(cfgSpecPath, 'utf8'));
+    }
+  }
   if (!fs.existsSync(specFile)) {
     return toolJsonResult({
       ok: false,

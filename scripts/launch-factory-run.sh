@@ -11,10 +11,12 @@ set -euo pipefail
 ROOT_DIR="/home/gru/Projects/Dark-Factory"
 RUN_ID=""
 TRACK="toy"
-SPEC_DIR="${ROOT_DIR}/arena/tlv-buildathon-2026/challenges/toy/spec"
+SPEC_DIR=""
+SPEC_DIR_SET="0"
 SCAFFOLD_DIR=""
 HARNESS_ROOT="${ROOT_DIR}/arena/tlv-buildathon-2026"
-HARNESS_PYTHON="${ROOT_DIR}/arena/tlv-buildathon-2026/.venv/bin/python"
+HARNESS_PYTHON=""
+HARNESS_PYTHON_SET="0"
 UPSTREAMS_FILE="${ROOT_DIR}/factory/upstreams.json"
 CODEX_HOME_DIR="${HOME}/.codex-dark-factory"
 CHATGPT_CODEX_HOME="${HOME}/.codex-df-chatgpt"
@@ -38,10 +40,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --run-id) RUN_ID="$2"; shift 2 ;;
     --track) TRACK="$2"; shift 2 ;;
-    --spec-dir) SPEC_DIR="$2"; shift 2 ;;
+    --spec-dir) SPEC_DIR="$2"; SPEC_DIR_SET="1"; shift 2 ;;
     --scaffold-dir) SCAFFOLD_DIR="$2"; shift 2 ;;
     --harness-root) HARNESS_ROOT="$2"; shift 2 ;;
-    --harness-python) HARNESS_PYTHON="$2"; shift 2 ;;
+    --harness-python) HARNESS_PYTHON="$2"; HARNESS_PYTHON_SET="1"; shift 2 ;;
     --upstreams) UPSTREAMS_FILE="$2"; shift 2 ;;
     --codex-home) CODEX_HOME_DIR="$2"; shift 2 ;;
     --chatgpt-codex-home) CHATGPT_CODEX_HOME="$2"; shift 2 ;;
@@ -67,6 +69,48 @@ case "$PRESET" in
   3-frontier|proxy-only) ;;
   *) echo "Error: --preset must be '3-frontier' or 'proxy-only' (got: $PRESET)" >&2; exit 2 ;;
 esac
+
+if [[ "$HARNESS_PYTHON_SET" == "0" ]]; then
+  HARNESS_PYTHON="${HARNESS_ROOT}/.venv/bin/python"
+fi
+
+MAX_STAGES="0"
+for s in $STAGE_LIST; do
+  if [[ "$s" =~ ^[0-9]+$ ]] && (( s > MAX_STAGES )); then
+    MAX_STAGES="$s"
+  fi
+done
+if (( MAX_STAGES < 1 )); then
+  MAX_STAGES="4"
+fi
+
+if [[ -n "$TRACK" ]]; then
+  EXPECTED_CHALLENGE_DIR="${HARNESS_ROOT}/challenges/${TRACK}"
+  EXPECTED_SPEC_DIR="${EXPECTED_CHALLENGE_DIR}/spec"
+  if [[ ! -d "$EXPECTED_CHALLENGE_DIR" || ! -d "$EXPECTED_SPEC_DIR" ]]; then
+    echo "SPEC_TRACK_MISMATCH: challenge or spec directory missing for track '${TRACK}' under '${HARNESS_ROOT}/challenges/${TRACK}/spec'" >&2
+    exit 2
+  fi
+  if [[ "$SPEC_DIR_SET" == "0" ]]; then
+    SPEC_DIR="$EXPECTED_SPEC_DIR"
+  else
+    if [[ -z "$SPEC_DIR" || ! -d "$SPEC_DIR" ]]; then
+      echo "SPEC_TRACK_MISMATCH: --spec-dir '${SPEC_DIR}' does not match track '${TRACK}' (${EXPECTED_SPEC_DIR})" >&2
+      exit 2
+    fi
+    REAL_SPEC="$(realpath "$SPEC_DIR")"
+    REAL_EXPECTED="$(realpath "$EXPECTED_SPEC_DIR")"
+    if [[ "$REAL_SPEC" != "$REAL_EXPECTED" ]]; then
+      echo "SPEC_TRACK_MISMATCH: --spec-dir '${REAL_SPEC}' does not match track '${TRACK}' spec '${REAL_EXPECTED}'" >&2
+      exit 2
+    fi
+  fi
+else
+  if [[ "$SPEC_DIR_SET" == "1" && -n "$SPEC_DIR" && ! -d "$SPEC_DIR" ]]; then
+    echo "Error: --spec-dir directory not found: $SPEC_DIR" >&2
+    exit 2
+  fi
+fi
 
 if [[ "$PRESET" == "3-frontier" ]]; then
   MODEL_A="${MODEL_A:-deepseek-flash}"
@@ -101,7 +145,16 @@ mkdir -p \
   "${SCRATCH_DIR}/worktrees" \
   "${SCRATCH_DIR}/auditor" \
   "${SCRATCH_DIR}/checks" \
+  "${SCRATCH_DIR}/specs" \
   "${SCRATCH_DIR}/logs"
+
+if [[ -n "$SPEC_DIR" && -d "$SPEC_DIR" ]]; then
+  for s in $STAGE_LIST; do
+    if [[ -f "${SPEC_DIR}/stage-${s}.md" ]]; then
+      cp "${SPEC_DIR}/stage-${s}.md" "${SCRATCH_DIR}/specs/stage-${s}.md"
+    fi
+  done
+fi
 
 sync_mandate() {
   local src="$1"
@@ -157,6 +210,8 @@ COMMON_MCP_ARGS=(
   --mcp-arg "--run-root" --mcp-arg "$RUN_ROOT"
   --mcp-arg "--harness-root" --mcp-arg "$HARNESS_ROOT"
   --mcp-arg "--harness-python" --mcp-arg "$HARNESS_PYTHON"
+  --mcp-arg "--max-stages" --mcp-arg "$MAX_STAGES"
+  --mcp-arg "--strict-roles"
 )
 if [[ -n "$SPEC_DIR" ]]; then
   COMMON_MCP_ARGS+=(--mcp-arg "--spec-dir" --mcp-arg "$SPEC_DIR")
@@ -235,6 +290,8 @@ if [[ "$PRESET" == "3-frontier" ]]; then
     --run-root "$RUN_ROOT" \
     --harness-root "$HARNESS_ROOT" \
     --harness-python "$HARNESS_PYTHON" \
+    --max-stages "$MAX_STAGES" \
+    --strict-roles \
     "${AGY_EXTRA_ARGS[@]}" \
     --seat-role "builder" \
     --instructions-file "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md" \

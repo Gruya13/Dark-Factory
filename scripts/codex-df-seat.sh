@@ -2,6 +2,7 @@
 set -euo pipefail
 unset PYTHONHOME PYTHONPATH LD_LIBRARY_PATH
 export CODEX_HOME="${DF_CODEX_HOME:-$HOME/.codex-dark-factory}"
+export DF_STRICT_ROLES="${DF_STRICT_ROLES:-1}"
 if [[ -z "${DF_SEAT_ROLE:-}" ]]; then
   case "$(basename "$PWD")" in
     coordinator) export DF_SEAT_ROLE="coordinator" ;;

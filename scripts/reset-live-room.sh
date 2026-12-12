@@ -87,6 +87,7 @@ git -C "$RESULT_DIR" commit -m "Initialize submission repository and mandates" >
   --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
   --mcp-arg "--run-root" \
   --mcp-arg "$RUN_ROOT" \
+  --mcp-arg "--strict-roles" \
   --trust-dir "$RESULT_DIR" \
   --trust-dir "${SCRATCH_DIR}/seats/coordinator" \
   --trust-dir "${SCRATCH_DIR}/seats/verifier" >/dev/null
@@ -106,6 +107,7 @@ EOF
   --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
   --mcp-arg "--run-root" \
   --mcp-arg "$RUN_ROOT" \
+  --mcp-arg "--strict-roles" \
   --trust-dir "$RESULT_DIR" \
   --trust-dir "${SCRATCH_DIR}/auditor" \
   --trust-dir "${SCRATCH_DIR}/auditor/stage-1" \
@@ -120,6 +122,7 @@ EOF
   --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
   --run-root "$RUN_ROOT" \
   --seat-role "builder" \
+  --strict-roles \
   --instructions-file "${RESULT_DIR}/mandates/df14-builder.md" \
   --trust-dir "${SCRATCH_DIR}/worktrees" \
   --trust-dir "${SCRATCH_DIR}/worktrees/stage-1-builder" \

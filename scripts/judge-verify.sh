@@ -178,7 +178,16 @@ if [[ "$STAGE_COUNT" -eq 0 ]]; then
   exit 1
 fi
 
-if [[ "$SKIP_HARNESS_RUN" != "1" && -d "${HARNESS_ROOT}/challenges/${TRACK}" ]]; then
+HARNESS_RUN_EXECUTED="0"
+HARNESS_SKIP_REASON=""
+
+if [[ "$SKIP_HARNESS_RUN" == "1" ]]; then
+  HARNESS_SKIP_REASON="skip-harness-run"
+  echo "=== [7/7] Official harness run skipped (--skip-harness-run) ==="
+elif [[ ! -d "${HARNESS_ROOT}/challenges/${TRACK}" ]]; then
+  HARNESS_SKIP_REASON="missing-challenge-dir"
+  echo "=== [7/7] Official harness run skipped (unknown challenge dir ${HARNESS_ROOT}/challenges/${TRACK}) ==="
+else
   echo "=== [7/7] Official harness run (--track ${TRACK} --all --mode isolated) ==="
   PYTHONPATH="$HARNESS_ROOT" "$HARNESS_PYTHON" -m harness run \
     --track "$TRACK" \
@@ -186,8 +195,14 @@ if [[ "$SKIP_HARNESS_RUN" != "1" && -d "${HARNESS_ROOT}/challenges/${TRACK}" ]];
     --all \
     --mode isolated \
     --out "${TMP_DIR}/harness-run-out"
-else
-  echo "=== [7/7] Official harness run skipped (--skip-harness-run or unknown challenge dir) ==="
+  HARNESS_RUN_EXECUTED="1"
 fi
 
-echo "JUDGE_VERIFY_OK run=$(basename "$RUN_ROOT") track=${TRACK} stages_built=${STAGE_COUNT}"
+if [[ "$HARNESS_RUN_EXECUTED" == "1" ]]; then
+  echo "JUDGE_VERIFY_OK run=$(basename "$RUN_ROOT") track=${TRACK} stages_built=${STAGE_COUNT} harness_run=executed"
+else
+  echo "JUDGE_VERIFY_INCOMPLETE run=$(basename "$RUN_ROOT") track=${TRACK} stages_built=${STAGE_COUNT} harness_run=skipped reason=${HARNESS_SKIP_REASON}"
+  if [[ "$HARNESS_SKIP_REASON" == "missing-challenge-dir" ]]; then
+    exit 2
+  fi
+fi

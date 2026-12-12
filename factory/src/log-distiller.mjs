@@ -306,11 +306,11 @@ export function diagnoseFailure({
   } else if (resultCode === 'TIMEOUT' || failurePhase === 'timeout') {
     category = 'INFRASTRUCTURE_FAILURE';
     affectedArtifact = `${stageLabel} verification budget`;
-    recommendedAction = 'Check for blocking I/O (e.g. fsync/locks/deadlocks), confirm cleanup completed, and retry dfmcp_verify.';
-  } else if (resultCode === 'INFRASTRUCTURE_ERROR' || resultCode === 'INTERRUPTED' || failurePhase === 'network' || failurePhase === 'watchdog_recovery') {
+    recommendedAction = 'Check for blocking I/O (e.g. fsync/locks/deadlocks), confirm cleanup completed, and notify Coordinator before any retry.';
+  } else if (resultCode === 'INFRASTRUCTURE_ERROR' || resultCode === 'INTERRUPTED' || failurePhase === 'network' || failurePhase === 'watchdog_recovery' || failurePhase === 'docker') {
     category = 'INFRASTRUCTURE_FAILURE';
     affectedArtifact = 'docker_environment';
-    recommendedAction = 'Verify Docker daemon and offline network setup, reconcile stale containers, and retry dfmcp_verify.';
+    recommendedAction = 'Verify Docker daemon and offline network setup, reconcile stale containers, and notify Coordinator before any retry.';
   } else if (resultCode === 'BUILD_FAILURE' || failurePhase === 'build' || failurePhase === 'prerequisites') {
     category = 'APPLICATION_ERROR';
     affectedArtifact = `${stageLabel}/Dockerfile`;

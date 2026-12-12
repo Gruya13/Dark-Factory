@@ -276,6 +276,11 @@ export function prepareStageWorkspace({
 
   const branchExists = Boolean(git(absResult, ['rev-parse', '--verify', `refs/heads/${branchName}`], { allowFail: true }));
   const worktreeExists = fs.existsSync(builderWorktreeDir) && fs.existsSync(path.join(builderWorktreeDir, '.git'));
+  const currentTag = `stage-${stage}-green`;
+  const currentTagSha = git(absResult, ['rev-parse', '--verify', `refs/tags/${currentTag}`], { allowFail: true });
+  if (currentTagSha && !forceReset) {
+    throw new Error(`STAGE_SEALED: Stage ${stage} is already sealed (${currentTag}); refusing to recreate worktree or reset ${branchName}.`);
+  }
 
   let resumed = false;
   let effectiveBaseCommit = baseCommitSha;
@@ -669,75 +674,93 @@ export function commitStageCandidate({
  * Seal a verified candidate commit onto main via merge --no-ff and immutable tag stage-N-green.
  * Crash-recoverable: recovers if merge or tag already completed for exact candidate, and NEVER force-overwrites an existing tag.
  */
-export function sealStageToMain({ resultDir, scratchDir, stage, commitSha }) {
+export function sealStageToMain({ resultDir, scratchDir, stage, commitSha, expectedBaseCommitSha }) {
   validateStageNumber(stage);
   const absResult = path.resolve(resultDir);
   const absScratch = path.resolve(scratchDir);
   const metaPath = path.join(absScratch, `stage-${stage}-workspace.json`);
   const meta = fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, 'utf8')) : {};
   const builderWorktreeDir = meta.builderWorktreeDir || path.join(absScratch, 'worktrees', `stage-${stage}-builder`);
-  const baseCommitSha = meta.baseCommitSha || ensureInitialCommitOnMain(absResult);
+  const baseCommitSha = expectedBaseCommitSha || meta.baseCommitSha || ensureInitialCommitOnMain(absResult);
 
   const verifiedSha = git(absResult, ['rev-parse', '--verify', `${commitSha}^{commit}`]);
+  const candidateTree = git(absResult, ['rev-parse', `${verifiedSha}^{tree}`]);
+  const branchName = `builder/stage-${stage}`;
   const tag = `stage-${stage}-green`;
 
-  // 1. Check if immutable green tag already exists.
+  const isExactVerifiedMerge = (sha) => {
+    if (!sha) return false;
+    const shaTree = git(absResult, ['rev-parse', `${sha}^{tree}`], { allowFail: true });
+    if (shaTree !== candidateTree) return false;
+    const p1 = git(absResult, ['rev-parse', '--verify', `${sha}^1`], { allowFail: true });
+    const p2 = git(absResult, ['rev-parse', '--verify', `${sha}^2`], { allowFail: true });
+    if (p1 === baseCommitSha && p2 === verifiedSha) return true;
+    return sha === verifiedSha;
+  };
+
+  // 1. Check if immutable green tag already exists (must match exact verified merge + tree).
   const existingTagSha = git(absResult, ['rev-parse', '--verify', `refs/tags/${tag}^{commit}`], { allowFail: true });
   if (existingTagSha) {
-    const secondParent = git(absResult, ['rev-parse', '--verify', `${existingTagSha}^2`], { allowFail: true });
-    if (existingTagSha === verifiedSha || secondParent === verifiedSha) {
-      if (fs.existsSync(builderWorktreeDir)) {
+    if (isExactVerifiedMerge(existingTagSha)) {
+      const wtDirty = fs.existsSync(builderWorktreeDir)
+        && Boolean(git(builderWorktreeDir, ['status', '--porcelain', '--untracked-files=all'], { allowFail: true }));
+      if (!wtDirty && fs.existsSync(builderWorktreeDir)) {
         chmodRecursiveWritablePreserveExec(builderWorktreeDir);
         git(absResult, ['worktree', 'remove', '--force', builderWorktreeDir], { allowFail: true });
         if (fs.existsSync(builderWorktreeDir)) {
           fs.rmSync(builderWorktreeDir, { recursive: true, force: true });
         }
+        git(absResult, ['worktree', 'prune'], { allowFail: true });
       }
-      git(absResult, ['worktree', 'prune'], { allowFail: true });
       return { mainCommitSha: existingTagSha, candidateCommitSha: verifiedSha, tag, recovered: true };
     }
-    throw new Error(`TAG_EXISTS: Refusing to overwrite immutable existing tag ${tag} (points to ${existingTagSha}, not candidate ${verifiedSha})`);
+    throw new Error(`TAG_EXISTS: Refusing to overwrite immutable existing tag ${tag} (points to ${existingTagSha}, expected merge of base=${baseCommitSha} and candidate=${verifiedSha} with tree=${candidateTree})`);
   }
 
-  // 2. Verify the exact candidate snapshot in a temporary detached worktree before merging.
-  const verifyWorktree = fs.mkdtempSync(path.join(os.tmpdir(), `df-seal-verify-s${stage}-`));
-  try {
-    git(absResult, ['worktree', 'add', '--detach', verifyWorktree, verifiedSha]);
-    const hygiene = validateSubmissionHygiene({ worktreeDir: verifyWorktree, stage, baseCommitSha });
-    if (!hygiene.ok) {
-      throw new Error(`SEAL_HYGIENE_FAILED: ${hygiene.problems.join(' | ')}`);
-    }
-  } finally {
-    chmodRecursiveWritablePreserveExec(verifyWorktree);
-    git(absResult, ['worktree', 'remove', '--force', verifyWorktree], { allowFail: true });
-    fs.rmSync(verifyWorktree, { recursive: true, force: true });
+  // 2. Verify builder branch tip & dirty worktree BEFORE touching worktree or main.
+  const branchHead = git(absResult, ['rev-parse', '--verify', `refs/heads/${branchName}`], { allowFail: true });
+  if (branchHead && branchHead !== verifiedSha) {
+    throw new Error(`STALE_COMMIT: Builder branch ${branchName} is at ${branchHead}, not verified commit ${verifiedSha}. Re-verify the latest commit instead of sealing.`);
   }
-
-  // Restore write permissions before removing builder worktree so read-only older stages never block cleanup.
-  if (fs.existsSync(builderWorktreeDir)) {
-    chmodRecursiveWritablePreserveExec(builderWorktreeDir);
-    git(absResult, ['worktree', 'remove', '--force', builderWorktreeDir], { allowFail: true });
-    if (fs.existsSync(builderWorktreeDir)) {
-      fs.rmSync(builderWorktreeDir, { recursive: true, force: true });
+  if (fs.existsSync(builderWorktreeDir) && fs.existsSync(path.join(builderWorktreeDir, '.git'))) {
+    const wtStatus = git(builderWorktreeDir, ['status', '--porcelain', '--untracked-files=all']);
+    if (wtStatus && wtStatus.trim().length > 0) {
+      throw new Error(`DIRTY_WORKTREE: Builder worktree has unsaved modifications or untracked files (${wtStatus.split('\n')[0]}). Commit with dfmcp_commit and re-verify before sealing.`);
     }
   }
-  git(absResult, ['worktree', 'prune'], { allowFail: true });
 
   const currentBranch = git(absResult, ['rev-parse', '--abbrev-ref', 'HEAD']);
   if (currentBranch !== 'main') {
     git(absResult, ['checkout', 'main']);
   }
 
-  // 3. Check if main HEAD already merged verifiedSha (e.g. crash right before tagging).
+  // 3. Check main HEAD before validating/merging.
   const headSha = git(absResult, ['rev-parse', 'HEAD']);
-  const headSecondParent = git(absResult, ['rev-parse', '--verify', `${headSha}^2`], { allowFail: true });
   let mainCommitSha;
   let recovered = false;
 
-  if (headSha === verifiedSha || headSecondParent === verifiedSha) {
+  if (isExactVerifiedMerge(headSha)) {
     mainCommitSha = headSha;
     recovered = true;
   } else {
+    if (headSha !== baseCommitSha) {
+      throw new Error(`BASE_COMMIT_DRIFT: main moved from expected base ${baseCommitSha} to ${headSha}. Re-run verification or resolve main drift before sealing.`);
+    }
+
+    // Validate the exact candidate snapshot in a temporary detached worktree before merging.
+    const verifyWorktree = fs.mkdtempSync(path.join(os.tmpdir(), `df-seal-verify-s${stage}-`));
+    try {
+      git(absResult, ['worktree', 'add', '--detach', verifyWorktree, verifiedSha]);
+      const hygiene = validateSubmissionHygiene({ worktreeDir: verifyWorktree, stage, baseCommitSha });
+      if (!hygiene.ok) {
+        throw new Error(`SEAL_HYGIENE_FAILED: ${hygiene.problems.join(' | ')}`);
+      }
+    } finally {
+      chmodRecursiveWritablePreserveExec(verifyWorktree);
+      git(absResult, ['worktree', 'remove', '--force', verifyWorktree], { allowFail: true });
+      fs.rmSync(verifyWorktree, { recursive: true, force: true });
+    }
+
     git(absResult, [
       '-c', 'user.name=dark-factory-verifier',
       '-c', 'user.email=verifier@dark-factory.local',
@@ -748,10 +771,24 @@ export function sealStageToMain({ resultDir, scratchDir, stage, commitSha }) {
       verifiedSha,
     ], { env: { DF_MCP_INTERNAL_COMMIT: '1' } });
     mainCommitSha = git(absResult, ['rev-parse', 'HEAD']);
+    if (!isExactVerifiedMerge(mainCommitSha)) {
+      git(absResult, ['reset', '--hard', headSha], { env: { DF_MCP_INTERNAL_COMMIT: '1' } });
+      throw new Error(`SEAL_TREE_MISMATCH: Merged tree on main (${mainCommitSha}) does not match verified candidate tree (${candidateTree}); reverted main to ${headSha}.`);
+    }
   }
 
   // Never use `git tag -f`: create immutable tag non-destructively.
   git(absResult, ['tag', tag, mainCommitSha]);
+
+  // Only remove the clean Builder worktree AFTER merge, tree verification, and tag succeed.
+  if (fs.existsSync(builderWorktreeDir)) {
+    chmodRecursiveWritablePreserveExec(builderWorktreeDir);
+    git(absResult, ['worktree', 'remove', '--force', builderWorktreeDir], { allowFail: true });
+    if (fs.existsSync(builderWorktreeDir)) {
+      fs.rmSync(builderWorktreeDir, { recursive: true, force: true });
+    }
+  }
+  git(absResult, ['worktree', 'prune'], { allowFail: true });
 
   return { mainCommitSha, candidateCommitSha: verifiedSha, tag, ...(recovered ? { recovered: true } : {}) };
 }

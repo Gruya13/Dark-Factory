@@ -194,12 +194,16 @@ export function createInitialStageState({
     test_revisions: 0,
     cumulative_test_digests: {},
     active_verification: null,
+    active_seal: null,
     verification_history: [],
     verifications: {},
     valid_proof: null,
     invalidated_proofs_count: 0,
     failure_count: 0,
     consecutive_failure_count: 0,
+    same_diagnosis_count: 0,
+    last_failure_signature: null,
+    escalation_recommended: false,
     infrastructure_error_count: 0,
     timeout_count: 0,
     recovery_count: 0,
@@ -273,7 +277,6 @@ export function transition(state, event) {
           next.invalidated_proofs_count += 1;
           invalidatedProof = true;
         }
-        next.consecutive_failure_count = 0;
         next.last_error = null;
         if (next.current_state === STAGE_STATES.VERIFYING && next.active_verification) {
           next.active_verification.stale = true;
@@ -333,7 +336,6 @@ export function transition(state, event) {
           next.invalidated_proofs_count += 1;
           invalidatedProof = true;
         }
-        next.consecutive_failure_count = 0;
         next.last_error = null;
         if (next.current_state === STAGE_STATES.VERIFYING && next.active_verification) {
           next.active_verification.stale = true;
@@ -528,6 +530,9 @@ export function transition(state, event) {
           official_harness: historyEntry.official_harness,
         };
         next.consecutive_failure_count = 0;
+        next.same_diagnosis_count = 0;
+        next.last_failure_signature = null;
+        next.escalation_recommended = false;
         next.last_error = null;
         next.timestamps.verified_at = ts;
         next.current_state = STAGE_STATES.VERIFIED;
@@ -535,6 +540,14 @@ export function transition(state, event) {
         next.valid_proof = null;
         next.failure_count += 1;
         next.consecutive_failure_count += 1;
+        const diagTests = Array.isArray(event.diagnosis?.failing_tests)
+          ? event.diagnosis.failing_tests.slice(0, 3).join(',')
+          : '';
+        const failureSig = `${effectiveCode}:${event.failure_phase || ''}:${event.diagnosis?.category || ''}:${diagTests}`;
+        const sameAsPrev = next.last_failure_signature === failureSig;
+        next.same_diagnosis_count = sameAsPrev ? (next.same_diagnosis_count || 0) + 1 : 1;
+        next.last_failure_signature = failureSig;
+        next.escalation_recommended = next.consecutive_failure_count >= 3 || next.same_diagnosis_count >= 3;
         next.last_error = {
           code: effectiveCode,
           phase: event.failure_phase || null,
@@ -616,6 +629,7 @@ export function transition(state, event) {
         next.recovery_count += 1;
       }
 
+      next.active_seal = null;
       next.successful_recovery_count += 1;
       if (event.reason) {
         next.last_error = {
@@ -649,6 +663,7 @@ export function transition(state, event) {
         );
       }
       next.current_state = STAGE_STATES.SEALING;
+      next.active_seal = event.active_seal || null;
       next.timestamps.sealing_started_at = ts;
       next.revision += 1;
       return { state: next, invalidatedProof, warnings };
@@ -659,6 +674,7 @@ export function transition(state, event) {
         throw makeTransitionError(`Cannot fail sealing from state ${state.current_state}`);
       }
       const isHygiene = event.code === 'SEAL_HYGIENE_FAILED';
+      next.active_seal = null;
       next.last_error = {
         code: event.code || 'SEAL_FAILED',
         phase: 'seal',
@@ -699,6 +715,11 @@ export function transition(state, event) {
         attempt_id: next.valid_proof?.attempt_id || event.attempt_id || null,
         sealed_at: ts,
       };
+      next.active_seal = null;
+      next.consecutive_failure_count = 0;
+      next.same_diagnosis_count = 0;
+      next.last_failure_signature = null;
+      next.escalation_recommended = false;
       next.timestamps.sealed_at = ts;
       next.last_error = null;
       next.current_state = STAGE_STATES.SEALED;
@@ -720,7 +741,7 @@ export function transition(state, event) {
 /**
  * Determine role-appropriate allowed MCP actions for the stage's current state.
  */
-export function getAllowedActions(state, seatRole) {
+export function getAllowedActions(state, seatRole, { maxStages = 4 } = {}) {
   const role = String(seatRole || '').trim().toLowerCase();
   if (!state) {
     if (role === 'coordinator') return ['dfmcp_prepare', 'dfmcp_status'];
@@ -731,7 +752,7 @@ export function getAllowedActions(state, seatRole) {
   const actions = new Set(['dfmcp_status', 'dfmcp_read_spec']);
 
   if (s === STAGE_STATES.SEALED) {
-    if (role === 'coordinator' && state.stage < 4) actions.add('dfmcp_prepare');
+    if (role === 'coordinator' && state.stage < maxStages) actions.add('dfmcp_prepare');
     return [...actions];
   }
 
