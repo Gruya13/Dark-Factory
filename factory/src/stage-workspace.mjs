@@ -239,7 +239,14 @@ function ensureInitialCommitOnMain(resultDir) {
 /**
  * Prepare an isolated Builder git worktree and a physically blind Spec-Auditor directory for Stage N.
  */
-export function prepareStageWorkspace({ resultDir, scratchDir, stage, scaffoldDir }) {
+export function prepareStageWorkspace({
+  resultDir,
+  scratchDir,
+  stage,
+  scaffoldDir,
+  resumeIfExists = true,
+  forceReset = false,
+}) {
   validateStageNumber(stage);
   const absResult = path.resolve(resultDir);
   const absScratch = path.resolve(scratchDir);
@@ -251,36 +258,83 @@ export function prepareStageWorkspace({ resultDir, scratchDir, stage, scaffoldDi
     if (!fs.existsSync(prevStageDir)) {
       throw new Error(`PRECONDITION_FAILED: previous stage folder stage-${stage - 1} does not exist on main`);
     }
+    const prevTag = `stage-${stage - 1}-green`;
+    const prevTagRef = git(absResult, ['rev-parse', '--verify', `refs/tags/${prevTag}`], { allowFail: true });
+    if (!prevTagRef) {
+      throw new Error(`PRECONDITION_FAILED: Stage ${stage - 1} is not genuinely sealed on main (missing git tag ${prevTag})`);
+    }
   }
 
   const worktreesDir = path.join(absScratch, 'worktrees');
   fs.mkdirSync(worktreesDir, { recursive: true });
   const builderWorktreeDir = path.join(worktreesDir, `stage-${stage}-builder`);
   const branchName = `builder/stage-${stage}`;
-
-  if (fs.existsSync(builderWorktreeDir)) {
-    chmodRecursiveWritablePreserveExec(builderWorktreeDir);
-    git(absResult, ['worktree', 'remove', '--force', builderWorktreeDir], { allowFail: true });
-    if (fs.existsSync(builderWorktreeDir)) {
-      fs.rmSync(builderWorktreeDir, { recursive: true, force: true });
-    }
-  }
-  git(absResult, ['worktree', 'prune'], { allowFail: true });
-  git(absResult, ['branch', '-D', branchName], { allowFail: true });
-
-  git(absResult, ['worktree', 'add', '-b', branchName, builderWorktreeDir, 'main']);
-
   const stageDir = path.join(builderWorktreeDir, `stage-${stage}`);
-  if (stage === 1) {
-    if (!fs.existsSync(stageDir) && scaffoldDir) {
-      copyDirectoryWithLstatCheck(path.resolve(scaffoldDir), stageDir);
-    } else if (!fs.existsSync(stageDir)) {
-      fs.mkdirSync(stageDir, { recursive: true });
+  const auditorDir = path.join(absScratch, 'auditor', `stage-${stage}`);
+  const auditorChecksDir = path.join(auditorDir, 'checks');
+  const metaPath = path.join(absScratch, `stage-${stage}-workspace.json`);
+
+  const branchExists = Boolean(git(absResult, ['rev-parse', '--verify', `refs/heads/${branchName}`], { allowFail: true }));
+  const worktreeExists = fs.existsSync(builderWorktreeDir) && fs.existsSync(path.join(builderWorktreeDir, '.git'));
+
+  let resumed = false;
+  let effectiveBaseCommit = baseCommitSha;
+
+  if (resumeIfExists && !forceReset && worktreeExists && branchExists) {
+    resumed = true;
+    fs.mkdirSync(auditorChecksDir, { recursive: true });
+    if (fs.existsSync(metaPath)) {
+      try {
+        const oldMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        if (oldMeta?.baseCommitSha) {
+          effectiveBaseCommit = oldMeta.baseCommitSha;
+        }
+      } catch {
+        // Ignore corrupt metadata and refresh cleanly.
+      }
+    }
+    if (!fs.existsSync(stageDir)) {
+      if (stage === 1) {
+        if (scaffoldDir) {
+          copyDirectoryWithLstatCheck(path.resolve(scaffoldDir), stageDir);
+        } else {
+          fs.mkdirSync(stageDir, { recursive: true });
+        }
+      } else {
+        const prevInWorktree = path.join(builderWorktreeDir, `stage-${stage - 1}`);
+        if (fs.existsSync(prevInWorktree)) {
+          copyDirectoryWithLstatCheck(prevInWorktree, stageDir);
+        } else {
+          fs.mkdirSync(stageDir, { recursive: true });
+        }
+      }
     }
   } else {
-    const prevInWorktree = path.join(builderWorktreeDir, `stage-${stage - 1}`);
-    if (!fs.existsSync(stageDir)) {
-      copyDirectoryWithLstatCheck(prevInWorktree, stageDir);
+    if (fs.existsSync(builderWorktreeDir)) {
+      chmodRecursiveWritablePreserveExec(builderWorktreeDir);
+      git(absResult, ['worktree', 'remove', '--force', builderWorktreeDir], { allowFail: true });
+      if (fs.existsSync(builderWorktreeDir)) {
+        fs.rmSync(builderWorktreeDir, { recursive: true, force: true });
+      }
+    }
+    git(absResult, ['worktree', 'prune'], { allowFail: true });
+    if (branchExists) {
+      git(absResult, ['branch', '-D', branchName], { allowFail: true });
+    }
+
+    git(absResult, ['worktree', 'add', '-b', branchName, builderWorktreeDir, 'main']);
+
+    if (stage === 1) {
+      if (!fs.existsSync(stageDir) && scaffoldDir) {
+        copyDirectoryWithLstatCheck(path.resolve(scaffoldDir), stageDir);
+      } else if (!fs.existsSync(stageDir)) {
+        fs.mkdirSync(stageDir, { recursive: true });
+      }
+    } else {
+      const prevInWorktree = path.join(builderWorktreeDir, `stage-${stage - 1}`);
+      if (!fs.existsSync(stageDir)) {
+        copyDirectoryWithLstatCheck(prevInWorktree, stageDir);
+      }
     }
   }
 
@@ -295,18 +349,28 @@ export function prepareStageWorkspace({ resultDir, scratchDir, stage, scaffoldDi
   }
 
   // Physically blind Spec-Auditor workspace containing only checks/ (zero Builder code).
-  const auditorDir = path.join(absScratch, 'auditor', `stage-${stage}`);
-  const auditorChecksDir = path.join(auditorDir, 'checks');
   fs.mkdirSync(auditorChecksDir, { recursive: true });
 
-  const metaPath = path.join(absScratch, `stage-${stage}-workspace.json`);
   fs.writeFileSync(
     metaPath,
-    JSON.stringify({ stage, baseCommitSha, builderWorktreeDir, auditorDir, branch: branchName }, null, 2) + '\n',
+    JSON.stringify({
+      stage,
+      baseCommitSha: effectiveBaseCommit,
+      builderWorktreeDir,
+      auditorDir,
+      branch: branchName,
+    }, null, 2) + '\n',
     'utf8',
   );
 
-  return { stage, baseCommitSha, builderWorktreeDir, stageDir, auditorDir };
+  return {
+    stage,
+    baseCommitSha: effectiveBaseCommit,
+    builderWorktreeDir,
+    stageDir,
+    auditorDir,
+    resumed,
+  };
 }
 
 function walkFilesAndLinks(dir, callback, relPrefix = '') {
@@ -602,7 +666,8 @@ export function commitStageCandidate({
 }
 
 /**
- * Seal a verified candidate commit onto main via merge --no-ff and tag stage-N-green.
+ * Seal a verified candidate commit onto main via merge --no-ff and immutable tag stage-N-green.
+ * Crash-recoverable: recovers if merge or tag already completed for exact candidate, and NEVER force-overwrites an existing tag.
  */
 export function sealStageToMain({ resultDir, scratchDir, stage, commitSha }) {
   validateStageNumber(stage);
@@ -614,8 +679,27 @@ export function sealStageToMain({ resultDir, scratchDir, stage, commitSha }) {
   const baseCommitSha = meta.baseCommitSha || ensureInitialCommitOnMain(absResult);
 
   const verifiedSha = git(absResult, ['rev-parse', '--verify', `${commitSha}^{commit}`]);
+  const tag = `stage-${stage}-green`;
 
-  // Verify the exact candidate snapshot in a temporary detached worktree before merging.
+  // 1. Check if immutable green tag already exists.
+  const existingTagSha = git(absResult, ['rev-parse', '--verify', `refs/tags/${tag}^{commit}`], { allowFail: true });
+  if (existingTagSha) {
+    const secondParent = git(absResult, ['rev-parse', '--verify', `${existingTagSha}^2`], { allowFail: true });
+    if (existingTagSha === verifiedSha || secondParent === verifiedSha) {
+      if (fs.existsSync(builderWorktreeDir)) {
+        chmodRecursiveWritablePreserveExec(builderWorktreeDir);
+        git(absResult, ['worktree', 'remove', '--force', builderWorktreeDir], { allowFail: true });
+        if (fs.existsSync(builderWorktreeDir)) {
+          fs.rmSync(builderWorktreeDir, { recursive: true, force: true });
+        }
+      }
+      git(absResult, ['worktree', 'prune'], { allowFail: true });
+      return { mainCommitSha: existingTagSha, candidateCommitSha: verifiedSha, tag, recovered: true };
+    }
+    throw new Error(`TAG_EXISTS: Refusing to overwrite immutable existing tag ${tag} (points to ${existingTagSha}, not candidate ${verifiedSha})`);
+  }
+
+  // 2. Verify the exact candidate snapshot in a temporary detached worktree before merging.
   const verifyWorktree = fs.mkdtempSync(path.join(os.tmpdir(), `df-seal-verify-s${stage}-`));
   try {
     git(absResult, ['worktree', 'add', '--detach', verifyWorktree, verifiedSha]);
@@ -644,19 +728,30 @@ export function sealStageToMain({ resultDir, scratchDir, stage, commitSha }) {
     git(absResult, ['checkout', 'main']);
   }
 
-  git(absResult, [
-    '-c', 'user.name=dark-factory-verifier',
-    '-c', 'user.email=verifier@dark-factory.local',
-    '-c', 'commit.gpgsign=false',
-    'merge',
-    '--no-ff',
-    '-m', `Seal stage-${stage} (${verifiedSha.slice(0, 12)})`,
-    verifiedSha,
-  ], { env: { DF_MCP_INTERNAL_COMMIT: '1' } });
+  // 3. Check if main HEAD already merged verifiedSha (e.g. crash right before tagging).
+  const headSha = git(absResult, ['rev-parse', 'HEAD']);
+  const headSecondParent = git(absResult, ['rev-parse', '--verify', `${headSha}^2`], { allowFail: true });
+  let mainCommitSha;
+  let recovered = false;
 
-  const mainCommitSha = git(absResult, ['rev-parse', 'HEAD']);
-  const tag = `stage-${stage}-green`;
-  git(absResult, ['tag', '-f', tag, mainCommitSha]);
+  if (headSha === verifiedSha || headSecondParent === verifiedSha) {
+    mainCommitSha = headSha;
+    recovered = true;
+  } else {
+    git(absResult, [
+      '-c', 'user.name=dark-factory-verifier',
+      '-c', 'user.email=verifier@dark-factory.local',
+      '-c', 'commit.gpgsign=false',
+      'merge',
+      '--no-ff',
+      '-m', `Seal stage-${stage} (${verifiedSha.slice(0, 12)})`,
+      verifiedSha,
+    ], { env: { DF_MCP_INTERNAL_COMMIT: '1' } });
+    mainCommitSha = git(absResult, ['rev-parse', 'HEAD']);
+  }
 
-  return { mainCommitSha, candidateCommitSha: verifiedSha, tag };
+  // Never use `git tag -f`: create immutable tag non-destructively.
+  git(absResult, ['tag', tag, mainCommitSha]);
+
+  return { mainCommitSha, candidateCommitSha: verifiedSha, tag, ...(recovered ? { recovered: true } : {}) };
 }

@@ -155,7 +155,7 @@ function assertNoLeakedGateDockerResources() {
   assert.equal(networks, '', `Leaked networks: ${networks}`);
 }
 
-test('dark-factory-mcp supports Content-Length framing and exposes exactly 6 shallow-schema tools', async () => {
+test('dark-factory-mcp supports Content-Length framing and exposes 8 shallow-schema tools', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-mcp-cl-'));
   const client = createMcpClient({
     args: ['--run-root', tmpDir],
@@ -175,7 +175,16 @@ test('dark-factory-mcp supports Content-Length framing and exposes exactly 6 sha
     const tools = list.result.tools;
     assert.deepEqual(
       tools.map((t) => t.name),
-      ['dfmcp_prepare', 'dfmcp_write_file', 'dfmcp_commit', 'dfmcp_register_tests', 'dfmcp_verify', 'dfmcp_seal'],
+      [
+        'dfmcp_prepare',
+        'dfmcp_write_file',
+        'dfmcp_commit',
+        'dfmcp_register_tests',
+        'dfmcp_verify',
+        'dfmcp_seal',
+        'dfmcp_status',
+        'dfmcp_read_spec',
+      ],
     );
     for (const tool of tools) {
       assert.equal(tool.inputSchema.type, 'object');
@@ -413,7 +422,7 @@ test('dark-factory-mcp enforces PRECONDITION_FAILED, PROOF_REQUIRED, and complet
     const memoryPath = path.join(runRoot, 'scratch', 'MEMORY.md');
     assert.ok(fs.existsSync(memoryPath));
     const memoryText = fs.readFileSync(memoryPath, 'utf8');
-    assert.match(memoryText, /Stage 1 sealed/);
+    assert.match(memoryText, /Stage 1/);
     assert.match(memoryText, new RegExp(sealOk.payload.tag));
     assert.ok(fs.existsSync(path.join(runRoot, 'result', 'stage-1', 'server.py')));
 
@@ -460,6 +469,13 @@ test('dfmcp_verify caches ok=true verdicts, dfmcp_seal is idempotent, and Stage 
     execFileSync('git', ['-C', resultDir, 'commit', '-m', 'candidate stage 4']);
     const candSha = execFileSync('git', ['-C', resultDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     execFileSync('git', ['-C', resultDir, 'checkout', 'main']);
+
+    for (const s of [1, 2, 3]) {
+      const sChecks = path.join(scratchDir, 'checks', `stage-${s}`);
+      fs.mkdirSync(sChecks, { recursive: true });
+      fs.writeFileSync(path.join(sChecks, `test_stage_${s}.py`), `import os\ndef test_s${s}_a():\n    assert os.environ.get("BASE_URL")\ndef test_s${s}_b():\n    assert True\n`);
+      execFileSync('git', ['-C', resultDir, 'tag', `stage-${s}-green`, 'HEAD']);
+    }
 
     const stageChecksDir = path.join(scratchDir, 'checks', 'stage-4');
     fs.mkdirSync(stageChecksDir, { recursive: true });
@@ -518,7 +534,7 @@ test('dfmcp_verify caches ok=true verdicts, dfmcp_seal is idempotent, and Stage 
     assert.equal(seal2.payload.already_sealed, true);
     assert.equal(seal2.payload.main_commit_sha, seal1.payload.main_commit_sha);
 
-    const memLines = fs.readFileSync(path.join(scratchDir, 'MEMORY.md'), 'utf8').trim().split('\n').filter((l) => l.includes('Stage 4 sealed'));
+    const memLines = fs.readFileSync(path.join(scratchDir, 'MEMORY.md'), 'utf8').trim().split('\n').filter((l) => l.includes('Stage 4') && l.includes('stage-4-green'));
     assert.equal(memLines.length, 1);
   } finally {
     await client.close();
@@ -528,10 +544,10 @@ test('dfmcp_verify caches ok=true verdicts, dfmcp_seal is idempotent, and Stage 
 
 test('dark-factory-mcp scopes exposed tools and enforces ROLE_FORBIDDEN when DF_SEAT_ROLE is set', async () => {
   const cases = [
-    { role: 'coordinator', expected: ['dfmcp_prepare'], forbidden: 'dfmcp_write_file' },
-    { role: 'builder', expected: ['dfmcp_write_file', 'dfmcp_commit'], forbidden: 'dfmcp_prepare' },
-    { role: 'spec-auditor', expected: ['dfmcp_write_file', 'dfmcp_register_tests'], forbidden: 'dfmcp_verify' },
-    { role: 'verifier', expected: ['dfmcp_verify', 'dfmcp_seal'], forbidden: 'dfmcp_write_file' },
+    { role: 'coordinator', expected: ['dfmcp_prepare', 'dfmcp_status', 'dfmcp_read_spec'], forbidden: 'dfmcp_write_file' },
+    { role: 'builder', expected: ['dfmcp_write_file', 'dfmcp_commit', 'dfmcp_status', 'dfmcp_read_spec'], forbidden: 'dfmcp_prepare' },
+    { role: 'spec-auditor', expected: ['dfmcp_write_file', 'dfmcp_register_tests', 'dfmcp_status', 'dfmcp_read_spec'], forbidden: 'dfmcp_verify' },
+    { role: 'verifier', expected: ['dfmcp_verify', 'dfmcp_seal', 'dfmcp_status', 'dfmcp_read_spec'], forbidden: 'dfmcp_write_file' },
   ];
 
   for (const { role, expected, forbidden } of cases) {
@@ -692,36 +708,53 @@ test('dfmcp_prepare inline spec_text overrides --spec-dir and dfmcp_register_tes
   }
 });
 
-test('re-calling dfmcp_prepare clears stale stage state and registered checks from prior sessions', async () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'df-mcp-prep-clean-'));
+test('re-calling dfmcp_prepare resumes unfinished workspace idempotently and rejects SPEC_CONFLICT', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'df-mcp-prep-idemp-'));
   const runRoot = path.join(tmpRoot, 'run');
   const coord = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SEAT_ROLE: 'coordinator' } });
+  const builder = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SEAT_ROLE: 'builder' } });
+  const auditor = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SEAT_ROLE: 'spec-auditor' } });
 
   try {
-    await coord.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'prep-clean', version: '1.0.0' } });
-    coord.notify('notifications/initialized');
+    for (const c of [coord, builder, auditor]) {
+      await c.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'prep-idemp', version: '1.0.0' } });
+      c.notify('notifications/initialized');
+    }
 
-    // Seed stale stage-1 state & registered checks from a simulated previous session.
-    const scratchDir = path.join(runRoot, 'scratch');
-    const staleChecksDir = path.join(scratchDir, 'checks', 'stage-1');
-    const staleAuditorChecksDir = path.join(scratchDir, 'auditor', 'stage-1', 'checks');
-    fs.mkdirSync(staleChecksDir, { recursive: true });
-    fs.mkdirSync(staleAuditorChecksDir, { recursive: true });
-    fs.writeFileSync(path.join(scratchDir, 'stage-1-state.json'), '{"spec_tests_sha256":"stale"}\n');
-    fs.writeFileSync(path.join(staleChecksDir, 'test_stage_1.py'), 'def test_old():\n    assert False\n');
-    fs.writeFileSync(path.join(staleAuditorChecksDir, 'test_stage_1.py'), 'def test_old():\n    assert False\n');
+    const spec = '# Stage 1 Idempotent Spec\nGET /health -> 200\n';
+    const prep1 = await coord.callTool('dfmcp_prepare', { stage: 1, spec_text: spec });
+    assert.equal(prep1.payload.ok, true);
+    assert.equal(prep1.payload.resumed, false);
 
-    const prep = await coord.callTool('dfmcp_prepare', {
+    // Builder writes WIP file and Auditor writes + registers tests.
+    await builder.callTool('dfmcp_write_file', {
       stage: 1,
-      spec_text: '# Fresh Stage 1 Spec\nGET /health -> 200\n',
+      path: 'wip.py',
+      content: 'WIP = True\n',
     });
-    assert.equal(prep.payload.ok, true);
-    assert.equal(fs.existsSync(path.join(scratchDir, 'stage-1-state.json')), false);
-    assert.equal(fs.existsSync(path.join(staleChecksDir, 'test_stage_1.py')), false);
-    assert.equal(fs.existsSync(path.join(staleAuditorChecksDir, 'test_stage_1.py')), false);
-    assert.equal(fs.existsSync(staleAuditorChecksDir), true);
+    await auditor.callTool('dfmcp_write_file', {
+      stage: 1,
+      path: 'test_stage_1.py',
+      content: 'import os\ndef test_a():\n    assert os.environ.get("BASE_URL") is not None\n    assert True\ndef test_b():\n    assert 1 == 1 and 2 == 2\n',
+    });
+    const reg = await auditor.callTool('dfmcp_register_tests', { stage: 1, clauses_count: 2 });
+    assert.equal(reg.payload.ok, true);
+
+    // Re-calling dfmcp_prepare with same spec resumes without deleting Builder WIP or Auditor tests.
+    const prep2 = await coord.callTool('dfmcp_prepare', { stage: 1, spec_text: spec });
+    assert.equal(prep2.payload.ok, true);
+    assert.equal(prep2.payload.resumed, true);
+    assert.equal(fs.readFileSync(path.join(prep1.payload.stageDir, 'wip.py'), 'utf8'), 'WIP = True\n');
+    const state = JSON.parse(fs.readFileSync(path.join(runRoot, 'scratch', 'stage-1-state.json'), 'utf8'));
+    assert.equal(state.spec_tests_sha256, reg.payload.spec_tests_sha256);
+
+    // Conflicting specification MUST return SPEC_CONFLICT and preserve workspace.
+    const conflict = await coord.callTool('dfmcp_prepare', { stage: 1, spec_text: '# Completely Different Spec\n' });
+    assert.equal(conflict.payload.ok, false);
+    assert.equal(conflict.payload.code, 'SPEC_CONFLICT');
+    assert.equal(fs.readFileSync(path.join(prep1.payload.stageDir, 'wip.py'), 'utf8'), 'WIP = True\n');
   } finally {
-    await coord.close();
+    await Promise.all([coord.close(), builder.close(), auditor.close()]);
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

@@ -7,7 +7,10 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=1 tests/",
-    "proxy": "node src/llm-proxy.mjs"
+    "test": "node --test --test-concurrency=1 tests/*.test.mjs",
+    "proxy": "node src/llm-proxy.mjs",
+    "replay": "node src/event-replay.mjs",
+    "dashboard": "node src/dashboard.mjs",
+    "metrics": "node src/metrics-collector.mjs"
   }
 }

@@ -1,6 +1,26 @@
 // Strip CSI, OSC, and single-escape ANSI control sequences.
 const ANSI_REGEX = /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g;
 
+const SECRET_PATTERNS = [
+  [/\bbearer\s+(?=[A-Za-z0-9._\-]*\d)[A-Za-z0-9._\-]{16,}/gi, 'Bearer [REDACTED:bearer-token]'],
+  [/\bsk-[A-Za-z0-9._\-]{16,}/g, '[REDACTED:api-key]'],
+  [/\bgsk_[A-Za-z0-9._\-]{16,}/g, '[REDACTED:api-key]'],
+  [/\bnvapi-[A-Za-z0-9._\-]{16,}/g, '[REDACTED:api-key]'],
+  [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED:aws-key]'],
+  [/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, '[REDACTED:github-token]'],
+  [/(\b[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)\s*=\s*)\S+/gi, '$1[REDACTED]'],
+  [/((?<=:\/\/))[^/\s:@"'\\]+:(?!\[REDACTED\])[^/\s@"'\\]+(?=@)/g, '[REDACTED:creds]'],
+];
+
+export function sanitizeSecrets(input) {
+  if (input === null || input === undefined) return '';
+  let out = String(input);
+  for (const [regex, replacement] of SECRET_PATTERNS) {
+    out = out.replace(regex, replacement);
+  }
+  return out;
+}
+
 const MAX_LINE_CHARS = 400;
 
 const PYTEST_FAILED_RE = /^(?:FAILED|ERROR)\s+\S+/;
@@ -212,11 +232,118 @@ export function distillFailureLogs({ text = '', containerLogs = '', maxLines = 2
   const finalContainerItems = [...chosenContainer, ...fallbackContainer].sort((a, b) => a.idx - b.idx);
 
   const lines = [
-    ...finalTextItems.map((c) => c.text),
-    ...finalContainerItems.map((c) => (hasBoth ? `[container] ${c.text}` : c.text)),
+    ...finalTextItems.map((c) => sanitizeSecrets(c.text)),
+    ...finalContainerItems.map((c) => sanitizeSecrets(hasBoth ? `[container] ${c.text}` : c.text)),
   ]
     .filter((l) => l.trim().length > 0)
     .slice(0, limit);
 
   return lines.join('\n');
+}
+
+/**
+ * Classify a verification or sealing failure using only observed evidence,
+ * distinguishing application bugs, likely test assumptions, infrastructure faults, and stale inputs.
+ */
+export function diagnoseFailure({
+  failurePhase = null,
+  resultCode = null,
+  text = '',
+  containerLogs = '',
+  suites = [],
+  officialRes = null,
+  stage = null,
+  commitSha = null,
+  specTestsSha256 = null,
+  error = '',
+  maxLines = 25,
+} = {}) {
+  const combinedParts = [];
+  if (error) combinedParts.push(error);
+  if (text) combinedParts.push(text);
+  for (const s of Array.isArray(suites) ? suites : []) {
+    if (s && s.passed === false) {
+      if (s.stdout) combinedParts.push(s.stdout);
+      if (s.stderr) combinedParts.push(s.stderr);
+    }
+  }
+  if (officialRes && !officialRes.ok) {
+    for (const logText of Object.values(officialRes.logsByStage || {})) {
+      if (logText) combinedParts.push(logText);
+    }
+    if (officialRes.stdout) combinedParts.push(officialRes.stdout);
+    if (officialRes.stderr) combinedParts.push(officialRes.stderr);
+  }
+
+  const rawCombined = combinedParts.join('\n');
+  const distilledLogs = distillFailureLogs({
+    text: rawCombined,
+    containerLogs,
+    maxLines,
+  });
+  const sanitizedCombined = sanitizeSecrets(rawCombined);
+
+  const failingSuite = (Array.isArray(suites) ? suites : []).find((s) => s && s.passed === false)?.stage ?? null;
+  const failingTests = [];
+  const seenTests = new Set();
+  for (const line of sanitizedCombined.split('\n')) {
+    const m = /^(?:FAILED|ERROR)\s+([^\s]+)/.exec(line.trim());
+    if (m && !seenTests.has(m[1])) {
+      seenTests.add(m[1]);
+      failingTests.push(m[1]);
+    }
+  }
+
+  const stageLabel = Number.isInteger(stage) ? `stage-${stage}` : 'stage';
+  let category = 'UNKNOWN';
+  let affectedArtifact = stageLabel;
+  let recommendedAction = 'Inspect distilled evidence lines before modifying code or tests.';
+
+  if (resultCode === 'STALE_RESULT' || failurePhase === 'stale_inputs') {
+    category = 'STALE_INPUT';
+    affectedArtifact = 'verification_proof';
+    recommendedAction = `Inputs changed (${commitSha ? commitSha.slice(0, 12) : 'commit'}, ${specTestsSha256 ? specTestsSha256.slice(0, 12) : 'tests'}); re-run dfmcp_verify against current inputs.`;
+  } else if (resultCode === 'TIMEOUT' || failurePhase === 'timeout') {
+    category = 'INFRASTRUCTURE_FAILURE';
+    affectedArtifact = `${stageLabel} verification budget`;
+    recommendedAction = 'Check for blocking I/O (e.g. fsync/locks/deadlocks), confirm cleanup completed, and retry dfmcp_verify.';
+  } else if (resultCode === 'INFRASTRUCTURE_ERROR' || resultCode === 'INTERRUPTED' || failurePhase === 'network' || failurePhase === 'watchdog_recovery') {
+    category = 'INFRASTRUCTURE_FAILURE';
+    affectedArtifact = 'docker_environment';
+    recommendedAction = 'Verify Docker daemon and offline network setup, reconcile stale containers, and retry dfmcp_verify.';
+  } else if (resultCode === 'BUILD_FAILURE' || failurePhase === 'build' || failurePhase === 'prerequisites') {
+    category = 'APPLICATION_ERROR';
+    affectedArtifact = `${stageLabel}/Dockerfile`;
+    recommendedAction = `Fix Dockerfile or missing artifacts in ${stageLabel}/ using dfmcp_write_file (no network installs), commit via dfmcp_commit, and re-verify.`;
+  } else if (resultCode === 'HEALTH_FAILURE' || failurePhase === 'health' || failurePhase === 'start') {
+    category = 'APPLICATION_ERROR';
+    affectedArtifact = `${stageLabel} container /health`;
+    recommendedAction = `Fix startup crash, PORT binding, or GET /health 200 JSON {"status":"ok"} in ${stageLabel}/, commit via dfmcp_commit, and re-verify.`;
+  } else if (failurePhase === 'seal' || resultCode === 'SEAL_HYGIENE_FAILED') {
+    category = 'APPLICATION_ERROR';
+    affectedArtifact = `${stageLabel} submission hygiene`;
+    recommendedAction = 'Fix the hygiene violation in Builder stageDir, commit via dfmcp_commit, re-verify, and seal.';
+  } else if (
+    /(?:fixture\s+['"][^'"]+['"]\s+not found|AttributeError:.*\b(?:status|page)\b|SyntaxError:.*test_|NameError:\s*name\s+['"]expect['"]|file or directory not found:\s*test_)/i.test(sanitizedCombined)
+  ) {
+    category = 'POTENTIAL_TEST_ASSUMPTION';
+    affectedArtifact = failingSuite ? `checks/stage-${failingSuite}` : `checks/${stageLabel}`;
+    recommendedAction = 'Distilled traceback indicates a pytest/Playwright test issue; Coordinator should instruct Spec-Auditor to fix the test while preserving Builder code if spec-compliant.';
+  } else if (resultCode === 'TEST_FAILURE' || failurePhase === 'suites' || failurePhase === 'official_harness') {
+    category = 'APPLICATION_ERROR';
+    affectedArtifact = failingSuite && failingSuite !== stage ? `${stageLabel} (regression in stage-${failingSuite} suite)` : `${stageLabel} application`;
+    recommendedAction = 'Builder should fix the failing behavior against the stage specification and commit via dfmcp_commit; if a test contradicts the spec, escalate to Coordinator.';
+  }
+
+  return {
+    category,
+    result_code: resultCode || null,
+    failing_phase: failurePhase || null,
+    affected_artifact: affectedArtifact,
+    failing_suite: failingSuite,
+    failing_tests: failingTests,
+    evidence: distilledLogs ? distilledLogs.split('\n').filter(Boolean) : [],
+    recommended_action: recommendedAction,
+    distilled_logs: distilledLogs,
+  };
 }

@@ -25,4 +25,8 @@ if [[ -z "$CODEX_BIN" ]]; then
   exit 127
 fi
 
+if [[ "${DF_SEAT_ROLE:-}" == "coordinator" || "${DF_SEAT_ROLE:-}" == "spec-auditor" ]]; then
+  exec_args=(-c "features.shell_tool=false" "${exec_args[@]}")
+fi
+
 exec "$CODEX_BIN" "${exec_args[@]}"

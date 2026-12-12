@@ -7,10 +7,24 @@ import path from 'node:path';
 export const DEFAULT_CPUS = '2';
 export const DEFAULT_MEMORY = '3g';
 export const DEFAULT_PORT = 8080;
+export const DEFAULT_BUILD_TIMEOUT_SEC = 180;
+export const DEFAULT_START_TIMEOUT_SEC = 60;
 export const DEFAULT_HEALTH_TIMEOUT_SEC = 60;
-export const DEFAULT_BUILD_TIMEOUT_SEC = 1800;
-export const DEFAULT_SUITE_TIMEOUT_SEC = 600;
+export const DEFAULT_SUITE_TIMEOUT_SEC = 180;
+export const DEFAULT_OFFICIAL_TIMEOUT_SEC = 180;
+export const DEFAULT_TOTAL_VERIFY_TIMEOUT_SEC = 480;
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 5000;
 export const DEFAULT_RUNNER_IMAGE = 'df-harness-runner';
+
+export const GATE_RESULT_CODES = Object.freeze({
+  PASS: 'PASS',
+  TEST_FAILURE: 'TEST_FAILURE',
+  BUILD_FAILURE: 'BUILD_FAILURE',
+  HEALTH_FAILURE: 'HEALTH_FAILURE',
+  INFRASTRUCTURE_ERROR: 'INFRASTRUCTURE_ERROR',
+  TIMEOUT: 'TIMEOUT',
+  INTERRUPTED: 'INTERRUPTED',
+});
 
 const activeGateResources = new Map();
 const TERMINATION_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
@@ -77,7 +91,7 @@ function unregisterGateResource(suffix) {
   }
 }
 
-function execCmd(command, args, { cwd, timeoutMs = 120_000, env } = {}) {
+function execCmd(command, args, { cwd, timeoutMs = 120_000, env, onStdoutLine, onStderrLine } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd,
@@ -86,6 +100,8 @@ function execCmd(command, args, { cwd, timeoutMs = 120_000, env } = {}) {
     });
     let stdout = '';
     let stderr = '';
+    let outRem = '';
+    let errRem = '';
     let timedOut = false;
 
     const timer = timeoutMs > 0
@@ -95,14 +111,40 @@ function execCmd(command, args, { cwd, timeoutMs = 120_000, env } = {}) {
       }, timeoutMs)
       : null;
 
-    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
-    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.stdout.on('data', (chunk) => {
+      const s = chunk.toString('utf8');
+      stdout += s;
+      if (onStdoutLine) {
+        outRem += s;
+        let nl = outRem.indexOf('\n');
+        while (nl !== -1) {
+          onStdoutLine(outRem.slice(0, nl));
+          outRem = outRem.slice(nl + 1);
+          nl = outRem.indexOf('\n');
+        }
+      }
+    });
+    child.stderr.on('data', (chunk) => {
+      const s = chunk.toString('utf8');
+      stderr += s;
+      if (onStderrLine) {
+        errRem += s;
+        let nl = errRem.indexOf('\n');
+        while (nl !== -1) {
+          onStderrLine(errRem.slice(0, nl));
+          errRem = errRem.slice(nl + 1);
+          nl = errRem.indexOf('\n');
+        }
+      }
+    });
     child.on('error', (err) => {
       if (timer) clearTimeout(timer);
       reject(err);
     });
     child.on('close', (code) => {
       if (timer) clearTimeout(timer);
+      if (onStdoutLine && outRem.length > 0) onStdoutLine(outRem);
+      if (onStderrLine && errRem.length > 0) onStderrLine(errRem);
       if (timedOut) {
         const err = new Error(`${command} ${args.slice(0, 3).join(' ')} timed out after ${Math.round(timeoutMs / 1000)}s`);
         err.stdout = stdout;
@@ -114,6 +156,45 @@ function execCmd(command, args, { cwd, timeoutMs = 120_000, env } = {}) {
       resolve({ exitCode: code ?? 1, stdout, stderr });
     });
   });
+}
+
+/**
+ * Synchronously or asynchronously clean up tracked Docker resources left by a timed-out or crashed run.
+ */
+export async function reconcileDockerResources(dockerResources = {}) {
+  const removed = [];
+  if (dockerResources.suffix) {
+    const proc = await execCmd(
+      'docker',
+      ['ps', '-a', '--filter', `label=df.gate.suffix=${dockerResources.suffix}`, '--format', '{{.Names}}'],
+      { timeoutMs: 15_000 },
+    ).catch(() => ({ exitCode: 1, stdout: '' }));
+    if (proc.exitCode === 0 && proc.stdout) {
+      for (const name of proc.stdout.split('\n').map((s) => s.trim()).filter(Boolean)) {
+        await forceRemoveContainer(name);
+        removed.push(name);
+      }
+    }
+  }
+  for (const name of dockerResources.runnerNames || []) {
+    await forceRemoveContainer(name);
+    removed.push(name);
+  }
+  for (const name of dockerResources.probeNames || []) {
+    await forceRemoveContainer(name);
+    removed.push(name);
+  }
+  if (dockerResources.containerName) {
+    await forceRemoveContainer(dockerResources.containerName);
+    removed.push(dockerResources.containerName);
+  }
+  if (dockerResources.networkName) {
+    await execCmd('docker', ['network', 'rm', dockerResources.networkName], { timeoutMs: 15_000 }).catch(() => {});
+  }
+  if (dockerResources.imageTag && !dockerResources.keepImage) {
+    await execCmd('docker', ['rmi', '-f', dockerResources.imageTag], { timeoutMs: 30_000 }).catch(() => {});
+  }
+  return { removed: [...new Set(removed)] };
 }
 
 function hasNestedGit(dirPath) {
@@ -177,13 +258,22 @@ export async function buildStageImage(
   args.push('-f', path.join(absDir, 'Dockerfile'), absDir);
 
   const startedAt = Date.now();
-  const proc = await execCmd('docker', args, { timeoutMs: timeoutSec * 1000 });
+  let proc;
+  try {
+    proc = await execCmd('docker', args, { timeoutMs: Math.max(1000, Math.round(timeoutSec * 1000)) });
+  } catch (err) {
+    if (err.timedOut) {
+      err.resultCode = GATE_RESULT_CODES.TIMEOUT;
+    }
+    throw err;
+  }
   const durationMs = Date.now() - startedAt;
 
   if (proc.exitCode !== 0) {
     const err = new Error(`docker build failed (exit ${proc.exitCode}):\n${proc.stdout}\n${proc.stderr}`);
     err.stdout = proc.stdout;
     err.stderr = proc.stderr;
+    err.resultCode = GATE_RESULT_CODES.BUILD_FAILURE;
     throw err;
   }
 
@@ -343,7 +433,8 @@ function writeHelperPytestPlugin() {
 }
 
 /**
- * Run Stage N build + offline --internal container + /health + cumulative 1..N pytest suites.
+ * Run Stage N build + offline --internal container + /health + cumulative 1..N pytest suites,
+ * enforcing configurable per-phase and total verification budgets with heartbeat/progress updates.
  */
 export async function runIsolatedServiceGate({
   stageDir,
@@ -353,8 +444,14 @@ export async function runIsolatedServiceGate({
   cpus = DEFAULT_CPUS,
   memory = DEFAULT_MEMORY,
   port = DEFAULT_PORT,
+  buildTimeoutSec = DEFAULT_BUILD_TIMEOUT_SEC,
+  startTimeoutSec = DEFAULT_START_TIMEOUT_SEC,
   healthTimeoutSec = DEFAULT_HEALTH_TIMEOUT_SEC,
   suiteTimeoutSec = DEFAULT_SUITE_TIMEOUT_SEC,
+  totalTimeoutSec = DEFAULT_TOTAL_VERIFY_TIMEOUT_SEC,
+  heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+  onProgress = null,
+  suiteDirOverrides = null,
   noCache = false,
   pull = false,
   keepImage = false,
@@ -365,10 +462,20 @@ export async function runIsolatedServiceGate({
     throw new Error(`Invalid stage ${String(stage)}: expected integer 1..4`);
   }
 
+  const gateStartedAt = Date.now();
+  const totalBudgetMs = Math.max(1000, Math.round(totalTimeoutSec * 1000));
+  const totalDeadlineMs = gateStartedAt + totalBudgetMs;
+  const remainingSec = (capSec) => {
+    const remMs = totalDeadlineMs - Date.now();
+    if (remMs <= 0) return 0;
+    return Math.min(capSec, Math.max(0.5, remMs / 1000));
+  };
+
   const prereq = checkStageDockerPrerequisites(stageDir);
   if (!prereq.ok) {
     return {
       ok: false,
+      resultCode: GATE_RESULT_CODES.BUILD_FAILURE,
       stage,
       baseUrl: null,
       healthReadyMs: null,
@@ -377,6 +484,9 @@ export async function runIsolatedServiceGate({
       containerLogs: '',
       failurePhase: 'prerequisites',
       error: prereq.problems.join('; '),
+      elapsedMs: Date.now() - gateStartedAt,
+      lastTest: null,
+      dockerResources: null,
     };
   }
 
@@ -390,6 +500,9 @@ export async function runIsolatedServiceGate({
   let networkCreated = false;
   let containerCreated = false;
   let pluginDir = null;
+  let currentPhase = 'build';
+  let currentSuiteNum = null;
+  let lastTestId = null;
 
   const gateEntry = {
     containerName: null,
@@ -401,8 +514,40 @@ export async function runIsolatedServiceGate({
   };
   registerGateResource(suffix, gateEntry);
 
+  const dockerResourcesSnapshot = () => ({
+    suffix,
+    containerName: gateEntry.containerName,
+    networkName: gateEntry.networkName,
+    imageTag,
+    keepImage,
+  });
+
+  const emitProgress = async (extra = {}) => {
+    if (typeof onProgress !== 'function') return;
+    try {
+      await onProgress({
+        phase: extra.phase ?? currentPhase,
+        currentSuite: extra.currentSuite ?? currentSuiteNum,
+        currentTest: extra.currentTest ?? lastTestId,
+        elapsedMs: Date.now() - gateStartedAt,
+        remainingBudgetMs: Math.max(0, totalDeadlineMs - Date.now()),
+        dockerResources: dockerResourcesSnapshot(),
+        progressed: extra.progressed ?? true,
+      });
+    } catch {
+      // Progress listeners must never abort verification.
+    }
+  };
+
+  const heartbeatTimer = heartbeatIntervalMs > 0 && typeof onProgress === 'function'
+    ? setInterval(() => {
+      void emitProgress({ progressed: false });
+    }, heartbeatIntervalMs)
+    : null;
+
   const result = {
     ok: false,
+    resultCode: GATE_RESULT_CODES.PASS,
     stage,
     baseUrl,
     healthReadyMs: null,
@@ -411,20 +556,41 @@ export async function runIsolatedServiceGate({
     containerLogs: '',
     failurePhase: null,
     error: null,
+    elapsedMs: 0,
+    lastTest: null,
+    dockerResources: dockerResourcesSnapshot(),
   };
 
   try {
+    await emitProgress({ phase: 'build' });
+    const buildCap = remainingSec(buildTimeoutSec);
+    if (buildCap <= 0) {
+      result.resultCode = GATE_RESULT_CODES.TIMEOUT;
+      result.failurePhase = 'build';
+      result.error = `Total verification budget (${totalTimeoutSec}s) exhausted before build`;
+      return result;
+    }
+
     try {
-      const built = await buildStageImage(stageDir, { tag: plannedImageTag, noCache, pull });
+      const built = await buildStageImage(stageDir, {
+        tag: plannedImageTag,
+        noCache,
+        pull,
+        timeoutSec: buildCap,
+      });
       imageTag = built.imageTag;
     } catch (err) {
+      result.resultCode = err.timedOut ? GATE_RESULT_CODES.TIMEOUT : GATE_RESULT_CODES.BUILD_FAILURE;
       result.failurePhase = 'build';
       result.error = err.message;
       return result;
     }
 
+    currentPhase = 'network';
+    await emitProgress({ phase: 'network' });
     const netProc = await execCmd('docker', ['network', 'create', '--internal', networkName], { timeoutMs: 30_000 });
     if (netProc.exitCode !== 0) {
+      result.resultCode = GATE_RESULT_CODES.INFRASTRUCTURE_ERROR;
       result.failurePhase = 'network';
       result.error = `Failed to create internal network ${networkName}: ${netProc.stderr}`;
       return result;
@@ -432,6 +598,9 @@ export async function runIsolatedServiceGate({
     networkCreated = true;
     gateEntry.networkName = networkName;
 
+    currentPhase = 'start';
+    await emitProgress({ phase: 'start' });
+    const startCapMs = Math.max(1000, Math.round(remainingSec(startTimeoutSec) * 1000));
     const runArgs = [
       'run', '-d',
       '--name', containerName,
@@ -448,25 +617,44 @@ export async function runIsolatedServiceGate({
     runArgs.push(imageTag);
 
     gateEntry.containerName = containerName;
-    const runProc = await execCmd('docker', runArgs, { timeoutMs: 60_000 });
+    let runProc;
+    try {
+      runProc = await execCmd('docker', runArgs, { timeoutMs: startCapMs });
+    } catch (err) {
+      result.resultCode = err.timedOut ? GATE_RESULT_CODES.TIMEOUT : GATE_RESULT_CODES.INFRASTRUCTURE_ERROR;
+      result.failurePhase = 'start';
+      result.error = err.message;
+      return result;
+    }
     if (runProc.exitCode !== 0) {
+      result.resultCode = GATE_RESULT_CODES.HEALTH_FAILURE;
       result.failurePhase = 'start';
       result.error = `docker run failed: ${runProc.stderr}`;
       return result;
     }
     containerCreated = true;
 
+    currentPhase = 'health';
+    await emitProgress({ phase: 'health' });
+    const healthCap = remainingSec(healthTimeoutSec);
+    if (healthCap <= 0) {
+      result.resultCode = GATE_RESULT_CODES.TIMEOUT;
+      result.failurePhase = 'health';
+      result.error = `Total verification budget (${totalTimeoutSec}s) exhausted before health check`;
+      return result;
+    }
     try {
       result.healthReadyMs = await waitHealthyInsideNetwork({
         baseUrl,
         networkName,
         containerName,
         runnerImage,
-        healthTimeoutSec,
+        healthTimeoutSec: healthCap,
         suffix,
         gateEntry,
       });
     } catch (err) {
+      result.resultCode = GATE_RESULT_CODES.HEALTH_FAILURE;
       result.failurePhase = 'health';
       result.error = err.message;
       return result;
@@ -475,20 +663,48 @@ export async function runIsolatedServiceGate({
     if (verifyNoInternet) {
       result.networkIsolated = await probeOutboundBlocked({ networkName, runnerImage, suffix, gateEntry });
       if (!result.networkIsolated) {
+        result.resultCode = GATE_RESULT_CODES.INFRASTRUCTURE_ERROR;
         result.failurePhase = 'network';
         result.error = 'Internal Docker network allowed outbound connection unexpectedly';
         return result;
       }
     }
 
+    currentPhase = 'suites';
     pluginDir = writeHelperPytestPlugin();
     for (let k = 1; k <= stage; k += 1) {
-      const suiteDir = resolveStageCheckDir(checksRootDir, k);
+      const overrideDir = suiteDirOverrides && suiteDirOverrides[String(k)]
+        ? path.resolve(suiteDirOverrides[String(k)])
+        : null;
+      const suiteDir = overrideDir && fs.existsSync(overrideDir)
+        ? overrideDir
+        : resolveStageCheckDir(checksRootDir, k);
       if (!suiteDir) continue;
+
+      currentSuiteNum = k;
+      await emitProgress({ phase: 'suites', currentSuite: k });
+      const suiteCapSec = remainingSec(suiteTimeoutSec);
+      if (suiteCapSec <= 0) {
+        result.resultCode = GATE_RESULT_CODES.TIMEOUT;
+        result.failurePhase = 'suites';
+        result.error = `Total verification budget (${totalTimeoutSec}s) exhausted before stage-${k} suite`;
+        return result;
+      }
+
       const t0 = Date.now();
       const runnerName = `df-run-${suffix}-s${k}`;
       gateEntry.runnerNames.add(runnerName);
       let proc;
+      let timedOut = false;
+      const onSuiteLine = (line) => {
+        const m = /^(\S+\.py::\S+)\s+(?:PASSED|FAILED|ERROR|SKIPPED)/.exec(line.trim());
+        if (m) {
+          lastTestId = m[1];
+          result.lastTest = lastTestId;
+          void emitProgress({ phase: 'suites', currentSuite: k, currentTest: lastTestId, progressed: true });
+        }
+      };
+
       try {
         proc = await execCmd(
           'docker',
@@ -504,16 +720,18 @@ export async function runIsolatedServiceGate({
             '-e', `BASE_URL=${baseUrl}`,
             '-e', 'PYTHONDONTWRITEBYTECODE=1',
             '-e', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD=1',
+            '-e', 'PYTHONUNBUFFERED=1',
             '-e', 'COLUMNS=200',
             '-w', '/tests',
             runnerImage,
-            'python', '-m', 'pytest', '-p', 'df_gate_plugin', '-q', '--base-url', baseUrl, '.',
+            'python', '-m', 'pytest', '-p', 'df_gate_plugin', '-v', '--tb=short', '--base-url', baseUrl, '.',
           ],
-          { timeoutMs: suiteTimeoutSec * 1000 },
+          { timeoutMs: Math.max(500, Math.round(suiteCapSec * 1000)), onStdoutLine: onSuiteLine, onStderrLine: onSuiteLine },
         );
       } catch (err) {
+        timedOut = Boolean(err.timedOut);
         proc = {
-          exitCode: err.timedOut ? 124 : 1,
+          exitCode: timedOut ? 124 : 1,
           stdout: err.stdout || '',
           stderr: [err.stderr || '', err.message].filter(Boolean).join('\n'),
         };
@@ -521,6 +739,7 @@ export async function runIsolatedServiceGate({
         await forceRemoveContainer(runnerName);
         gateEntry.runnerNames.delete(runnerName);
       }
+
       const suiteRes = {
         stage: k,
         suiteDir,
@@ -528,18 +747,31 @@ export async function runIsolatedServiceGate({
         stdout: proc.stdout,
         stderr: proc.stderr,
         durationMs: Date.now() - t0,
-        passed: proc.exitCode === 0,
+        passed: proc.exitCode === 0 && !timedOut,
+        timedOut,
+        lastTest: lastTestId,
       };
       result.suites.push(suiteRes);
+      if (timedOut && !result.failurePhase) {
+        result.resultCode = GATE_RESULT_CODES.TIMEOUT;
+        result.failurePhase = 'suites';
+        result.error = `Cumulative suite stage-${k} timed out after ${Math.round(suiteCapSec)}s${lastTestId ? ` near ${lastTestId}` : ''}`;
+        break;
+      }
       if (!suiteRes.passed && !result.failurePhase) {
+        result.resultCode = GATE_RESULT_CODES.TEST_FAILURE;
         result.failurePhase = 'suites';
         result.error = `Cumulative suite stage-${k} failed with exit code ${proc.exitCode}`;
       }
     }
 
     result.ok = result.failurePhase === null;
+    if (result.ok) {
+      result.resultCode = GATE_RESULT_CODES.PASS;
+    }
     return result;
   } finally {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
     for (const runnerName of gateEntry.runnerNames) {
       await forceRemoveContainer(runnerName);
     }
@@ -563,6 +795,8 @@ export async function runIsolatedServiceGate({
     if (pluginDir) {
       fs.rmSync(pluginDir, { recursive: true, force: true });
     }
+    result.elapsedMs = Date.now() - gateStartedAt;
+    result.dockerResources = dockerResourcesSnapshot();
     unregisterGateResource(suffix);
   }
 }
@@ -578,26 +812,37 @@ export async function runOfficialHarnessGate({
   stage,
   outDir,
   healthTimeoutSec = DEFAULT_HEALTH_TIMEOUT_SEC,
-  timeoutSec = 1200,
+  timeoutSec = DEFAULT_OFFICIAL_TIMEOUT_SEC,
 }) {
   const absHarness = path.resolve(harnessRoot);
   const absResult = path.resolve(resultDir);
   const absOut = path.resolve(outDir);
 
   fs.mkdirSync(path.dirname(absOut), { recursive: true });
-  const proc = await execCmd(
-    pythonBin,
-    [
-      '-m', 'harness', 'run',
-      '--track', track,
-      '--repo', absResult,
-      '--stage', String(stage),
-      '--mode', 'isolated',
-      '--health-timeout', String(healthTimeoutSec),
-      '--out', absOut,
-    ],
-    { cwd: absHarness, timeoutMs: timeoutSec * 1000 },
-  );
+  let proc;
+  let timedOut = false;
+  try {
+    proc = await execCmd(
+      pythonBin,
+      [
+        '-m', 'harness', 'run',
+        '--track', track,
+        '--repo', absResult,
+        '--stage', String(stage),
+        '--mode', 'isolated',
+        '--health-timeout', String(healthTimeoutSec),
+        '--out', absOut,
+      ],
+      { cwd: absHarness, timeoutMs: Math.max(1000, Math.round(timeoutSec * 1000)) },
+    );
+  } catch (err) {
+    timedOut = Boolean(err.timedOut);
+    proc = {
+      exitCode: timedOut ? 124 : 1,
+      stdout: err.stdout || '',
+      stderr: [err.stderr || '', err.message].filter(Boolean).join('\n'),
+    };
+  }
 
   const reportPath = path.join(absOut, 'report.json');
   let report = null;
@@ -615,13 +860,20 @@ export async function runOfficialHarnessGate({
     }
   }
 
-  const ok = proc.exitCode === 0
+  const ok = !timedOut
+    && proc.exitCode === 0
     && report !== null
     && report.claimed_stage === String(stage)
     && !report.overshoot;
 
   return {
     ok,
+    timedOut,
+    resultCode: timedOut
+      ? GATE_RESULT_CODES.TIMEOUT
+      : ok
+        ? GATE_RESULT_CODES.PASS
+        : GATE_RESULT_CODES.TEST_FAILURE,
     exitCode: proc.exitCode,
     claimedStage: report?.claimed_stage ?? null,
     overshoot: report?.overshoot ?? null,

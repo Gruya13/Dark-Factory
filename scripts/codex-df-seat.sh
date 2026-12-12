@@ -25,4 +25,7 @@ elif [[ -n "${DF_SEAT_MODEL_AUDITOR:-${DF_SEAT_MODEL_A:-}}" && "${DF_SEAT_ROLE:-
 elif [[ -n "${DF_SEAT_MODEL_B:-}" && "${DF_SEAT_ROLE:-}" == "verifier" ]]; then
   exec_args=(-c "model_providers.factory.base_url=\"http://127.0.0.1:8080/model/${DF_SEAT_MODEL_B}/v1\"" "${exec_args[@]}")
 fi
+if [[ "${DF_SEAT_ROLE:-}" == "coordinator" || "${DF_SEAT_ROLE:-}" == "spec-auditor" || "${DF_SEAT_ROLE:-}" == "verifier" ]]; then
+  exec_args=(-c "features.shell_tool=false" "${exec_args[@]}")
+fi
 exec codex "${exec_args[@]}"

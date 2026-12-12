@@ -12,18 +12,43 @@ import {
   sealStageToMain,
 } from './stage-workspace.mjs';
 import {
+  DEFAULT_BUILD_TIMEOUT_SEC,
+  DEFAULT_HEALTH_TIMEOUT_SEC,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_OFFICIAL_TIMEOUT_SEC,
+  DEFAULT_START_TIMEOUT_SEC,
+  DEFAULT_SUITE_TIMEOUT_SEC,
+  DEFAULT_TOTAL_VERIFY_TIMEOUT_SEC,
+  GATE_RESULT_CODES,
+  reconcileDockerResources,
   runIsolatedServiceGate,
   runOfficialHarnessGate,
 } from './docker-offline-gate.mjs';
-import { distillFailureLogs } from './log-distiller.mjs';
+import { diagnoseFailure, sanitizeSecrets } from './log-distiller.mjs';
+import { appendStageMemory } from './memory-channel.mjs';
+import {
+  RESULT_CODES,
+  STAGE_STATES,
+  bindingDigest,
+  computeInputBinding,
+  createInitialStageState,
+  getAllowedActions,
+  isProofValidForBinding,
+  normalizeCumulativeDigests,
+  sha256Hex,
+  transition,
+  verdictKey,
+} from './stage-state-machine.mjs';
+import { appendEvent } from './event-log.mjs';
 
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
-const SERVER_INFO = { name: 'dark-factory-mcp', version: '0.1.0' };
+const SERVER_INFO = { name: 'dark-factory-mcp', version: '0.2.0' };
+const DEFAULT_MAX_RECOVERIES = 3;
 
 export const TOOLS = [
   {
     name: 'dfmcp_prepare',
-    description: 'Initialize run directories and prepare isolated Builder worktree and blind Spec-Auditor workspace for Stage N.',
+    description: 'Initialize run directories and idempotently prepare/resume isolated Builder worktree and blind Spec-Auditor workspace for Stage N.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -94,7 +119,7 @@ export const TOOLS = [
   },
   {
     name: 'dfmcp_register_tests',
-    description: 'Validate and register Stage N spec pytest files into scratch/checks/stage-<N>/ and record deterministic SHA-256.',
+    description: 'Validate and register Stage N spec pytest files into immutable snapshots + scratch/checks/stage-<N>/ and record deterministic SHA-256.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -116,7 +141,7 @@ export const TOOLS = [
   },
   {
     name: 'dfmcp_verify',
-    description: 'Verify a frozen commit_sha in an isolated offline Docker gate with cumulative stage-1..N suites and record the verdict.',
+    description: 'Verify a frozen commit_sha in an isolated offline Docker gate with cumulative stage-1..N suites and record a proof-bound verdict.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -131,6 +156,11 @@ export const TOOLS = [
           minLength: 4,
           description: 'Git commit SHA to verify.',
         },
+        spec_tests_sha256: {
+          type: 'string',
+          minLength: 1,
+          description: 'Optional registered SHA-256 digest of the Stage N spec test suite (validated if provided).',
+        },
       },
       required: ['stage', 'commit_sha'],
       additionalProperties: false,
@@ -138,7 +168,7 @@ export const TOOLS = [
   },
   {
     name: 'dfmcp_seal',
-    description: 'Seal a verified (commit_sha, spec_tests_sha256) pair onto main, tag stage-N-green, and append to scratch/MEMORY.md.',
+    description: 'Seal a verified (commit_sha, spec_tests_sha256) pair onto main, create immutable stage-N-green tag, and update scratch/MEMORY.md.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -163,26 +193,92 @@ export const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'dfmcp_status',
+    description: 'Return role-scoped context-recovery status (current stage, FSM state, artifact identifiers, verification progress, and allowed next actions).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        stage: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 4,
+          description: 'Optional stage number (1..4); defaults to active or highest prepared stage.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dfmcp_read_spec',
+    description: 'Read the persisted verbatim Stage N specification with deterministic code-point pagination and SHA-256 verification.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        stage: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 4,
+          description: 'Stage number (1..4).',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Zero-based character offset (default 0).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 65536,
+          description: 'Maximum characters per page (default 8192, max 65536).',
+        },
+      },
+      required: ['stage'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export const ROLE_ALLOWED_TOOLS = {
-  coordinator: ['dfmcp_prepare'],
-  builder: ['dfmcp_write_file', 'dfmcp_commit'],
-  'spec-auditor': ['dfmcp_write_file', 'dfmcp_register_tests'],
-  verifier: ['dfmcp_verify', 'dfmcp_seal'],
+  coordinator: ['dfmcp_prepare', 'dfmcp_status', 'dfmcp_read_spec'],
+  builder: ['dfmcp_write_file', 'dfmcp_commit', 'dfmcp_status', 'dfmcp_read_spec'],
+  'spec-auditor': ['dfmcp_write_file', 'dfmcp_register_tests', 'dfmcp_status', 'dfmcp_read_spec'],
+  verifier: ['dfmcp_verify', 'dfmcp_seal', 'dfmcp_status', 'dfmcp_read_spec'],
 };
 
-export function getToolsForRole(seatRole) {
-  const role = String(seatRole || '').trim().toLowerCase();
+function normalizeRole(seatRole) {
+  return String(seatRole || '').trim().toLowerCase();
+}
+
+function isStrictRoleMode(config) {
+  return Boolean(config?.strictRoles);
+}
+
+export function isAuthorizedRole(seatRole, strictRoles = false) {
+  const role = normalizeRole(seatRole);
   if (!role || role === 'all') {
-    return TOOLS;
+    return !strictRoles;
+  }
+  return Object.prototype.hasOwnProperty.call(ROLE_ALLOWED_TOOLS, role);
+}
+
+export function getToolsForRole(seatRole, { strictRoles = false } = {}) {
+  const role = normalizeRole(seatRole);
+  if (!role || role === 'all') {
+    return strictRoles ? [] : TOOLS;
   }
   const allowed = ROLE_ALLOWED_TOOLS[role];
   if (!allowed) {
-    return TOOLS;
+    return [];
   }
   const allowedSet = new Set(allowed);
   return TOOLS.filter((t) => allowedSet.has(t.name));
+}
+
+function parsePositiveInt(val, fallback) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : fallback;
 }
 
 export function parseConfig(argv = process.argv.slice(2), env = process.env) {
@@ -193,7 +289,17 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     track: env.DF_TRACK || '',
     harnessRoot: env.DF_HARNESS_ROOT || '',
     harnessPython: env.DF_HARNESS_PYTHON || 'python3',
-    seatRole: (env.DF_SEAT_ROLE || '').trim().toLowerCase(),
+    seatRole: normalizeRole(env.DF_SEAT_ROLE || ''),
+    verificationMode: (env.DF_VERIFICATION_MODE || '').trim().toLowerCase(),
+    buildTimeoutSec: parsePositiveInt(env.DF_BUILD_TIMEOUT_SEC, DEFAULT_BUILD_TIMEOUT_SEC),
+    startTimeoutSec: parsePositiveInt(env.DF_START_TIMEOUT_SEC, DEFAULT_START_TIMEOUT_SEC),
+    healthTimeoutSec: parsePositiveInt(env.DF_HEALTH_TIMEOUT_SEC, DEFAULT_HEALTH_TIMEOUT_SEC),
+    suiteTimeoutSec: parsePositiveInt(env.DF_SUITE_TIMEOUT_SEC, DEFAULT_SUITE_TIMEOUT_SEC),
+    officialTimeoutSec: parsePositiveInt(env.DF_OFFICIAL_TIMEOUT_SEC, DEFAULT_OFFICIAL_TIMEOUT_SEC),
+    totalVerifyTimeoutSec: parsePositiveInt(env.DF_VERIFY_TIMEOUT_SEC, DEFAULT_TOTAL_VERIFY_TIMEOUT_SEC),
+    heartbeatIntervalMs: parsePositiveInt(env.DF_HEARTBEAT_INTERVAL_MS, DEFAULT_HEARTBEAT_INTERVAL_MS),
+    maxRecoveries: parsePositiveInt(env.DF_MAX_RECOVERIES, DEFAULT_MAX_RECOVERIES),
+    strictRoles: env.DF_STRICT_ROLES === '1' || env.NODE_ENV === 'production',
   };
 
   const flagMap = {
@@ -204,23 +310,54 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     '--harness-root': 'harnessRoot',
     '--harness-python': 'harnessPython',
     '--role': 'seatRole',
+    '--verification-mode': 'verificationMode',
+    '--build-timeout-sec': 'buildTimeoutSec',
+    '--start-timeout-sec': 'startTimeoutSec',
+    '--health-timeout-sec': 'healthTimeoutSec',
+    '--suite-timeout-sec': 'suiteTimeoutSec',
+    '--official-timeout-sec': 'officialTimeoutSec',
+    '--verify-timeout-sec': 'totalVerifyTimeoutSec',
+    '--heartbeat-ms': 'heartbeatIntervalMs',
+    '--max-recoveries': 'maxRecoveries',
   };
+
+  const intKeys = new Set([
+    'buildTimeoutSec',
+    'startTimeoutSec',
+    'healthTimeoutSec',
+    'suiteTimeoutSec',
+    'officialTimeoutSec',
+    'totalVerifyTimeoutSec',
+    'heartbeatIntervalMs',
+    'maxRecoveries',
+  ]);
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === '--strict-roles') {
+      cfg.strictRoles = true;
+      continue;
+    }
     const eqIdx = arg.indexOf('=');
     if (eqIdx !== -1) {
       const flag = arg.slice(0, eqIdx);
       const val = arg.slice(eqIdx + 1);
       if (flag in flagMap) {
-        cfg[flagMap[flag]] = val;
+        const key = flagMap[flag];
+        cfg[key] = intKeys.has(key) ? parsePositiveInt(val, cfg[key]) : val;
       }
     } else if (arg in flagMap && i + 1 < argv.length) {
-      cfg[flagMap[arg]] = argv[i + 1];
+      const key = flagMap[arg];
+      const val = argv[i + 1];
+      cfg[key] = intKeys.has(key) ? parsePositiveInt(val, cfg[key]) : val;
       i += 1;
     }
   }
 
+  cfg.seatRole = normalizeRole(cfg.seatRole);
+  if (!cfg.verificationMode) {
+    cfg.verificationMode = cfg.track ? 'official' : 'internal';
+  }
   return cfg;
 }
 
@@ -263,6 +400,20 @@ function chmodRecursiveWritable(targetPath) {
   }
 }
 
+function chmodFilesReadOnlyKeepDirsWritable(targetPath) {
+  if (!fs.existsSync(targetPath)) return;
+  const stat = fs.lstatSync(targetPath);
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    fs.chmodSync(targetPath, 0o755);
+    for (const entry of fs.readdirSync(targetPath)) {
+      chmodFilesReadOnlyKeepDirsWritable(path.join(targetPath, entry));
+    }
+  } else if (stat.isFile()) {
+    fs.chmodSync(targetPath, 0o444);
+  }
+}
+
 function assertAllowedKeys(args, allowedKeys, toolName) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw new Error(`${toolName}: arguments must be an object`);
@@ -291,7 +442,7 @@ function stageStatePath(scratchDir, stage) {
   return path.join(scratchDir, `stage-${stage}-state.json`);
 }
 
-function readStageState(scratchDir, stage) {
+function readRawStageState(scratchDir, stage) {
   const p = stageStatePath(scratchDir, stage);
   if (!fs.existsSync(p)) return null;
   return JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -391,6 +542,9 @@ function computeFilesSha256(rootDir, sortedRelFiles) {
 }
 
 function syncPyFiles(srcDir, destDir, relFiles) {
+  if (fs.existsSync(destDir)) {
+    chmodRecursiveWritable(destDir);
+  }
   fs.rmSync(destDir, { recursive: true, force: true });
   fs.mkdirSync(destDir, { recursive: true });
   for (const rel of relFiles) {
@@ -401,8 +555,37 @@ function syncPyFiles(srcDir, destDir, relFiles) {
   }
 }
 
-function verdictKey(commitSha, specTestsSha256) {
-  return `${commitSha}::${specTestsSha256}`;
+function createImmutableTestSnapshot(checksDir, stage, specTestsSha256, srcDir, relFiles) {
+  const snapshotDir = path.join(checksDir, 'snapshots', `stage-${stage}`, specTestsSha256);
+  if (!fs.existsSync(snapshotDir)) {
+    const stagingDir = path.join(checksDir, 'snapshots', `stage-${stage}`, `.tmp-${process.pid}-${crypto.randomUUID().slice(0, 8)}`);
+    fs.mkdirSync(stagingDir, { recursive: true });
+    for (const rel of relFiles) {
+      const srcPath = path.join(srcDir, rel);
+      const destPath = path.join(stagingDir, rel);
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      fs.copyFileSync(srcPath, destPath);
+    }
+    chmodFilesReadOnlyKeepDirsWritable(stagingDir);
+    try {
+      fs.renameSync(stagingDir, snapshotDir);
+    } catch (err) {
+      chmodRecursiveWritable(stagingDir);
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+      if (!fs.existsSync(snapshotDir)) throw err;
+    }
+  }
+  return snapshotDir;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
 }
 
 function toolJsonResult(payload) {
@@ -417,6 +600,272 @@ function requireRunRoot(config, toolName) {
     throw new Error(`${toolName}: DF_RUN_ROOT / --run-root is required`);
   }
   return path.resolve(config.runRoot);
+}
+
+function persistedSpecPath(scratchDir, stage) {
+  return path.join(scratchDir, 'specs', `stage-${stage}.md`);
+}
+
+function resolveHarnessMetadata(config) {
+  const mode = config.verificationMode || (config.track ? 'official' : 'internal');
+  const track = config.track || null;
+  if (mode !== 'official' && !track) {
+    return {
+      ok: true,
+      verificationMode: 'internal',
+      challengeTrack: null,
+      harnessIdentity: 'internal-offline-gate',
+      harnessVersion: '2',
+    };
+  }
+
+  if (!track) {
+    return {
+      ok: false,
+      code: 'HARNESS_INCOMPATIBLE',
+      error: 'Official verification mode requires --track / DF_TRACK to be set.',
+    };
+  }
+  if (!config.harnessRoot) {
+    return {
+      ok: false,
+      code: 'HARNESS_INCOMPATIBLE',
+      error: `Official verification for track '${track}' requires --harness-root / DF_HARNESS_ROOT.`,
+    };
+  }
+  const absHarness = path.resolve(config.harnessRoot);
+  if (!fs.existsSync(path.join(absHarness, 'harness'))) {
+    return {
+      ok: false,
+      code: 'HARNESS_INCOMPATIBLE',
+      error: `Official harness package missing at ${absHarness}/harness.`,
+    };
+  }
+  const challengeDir = path.join(absHarness, 'challenges', track);
+  if (!fs.existsSync(challengeDir)) {
+    return {
+      ok: false,
+      code: 'HARNESS_INCOMPATIBLE',
+      error: `Challenge track '${track}' does not exist under ${absHarness}/challenges/.`,
+    };
+  }
+
+  const pyBin = config.harnessPython || 'python3';
+  try {
+    execFileSync(pyBin, ['-m', 'harness', '--help'], {
+      cwd: absHarness,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 15_000,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'HARNESS_INCOMPATIBLE',
+      error: `Official harness python '${pyBin}' failed to load harness module in ${absHarness}: ${String(err.stderr || err.message).trim()}`,
+    };
+  }
+
+  const gitHead = git(absHarness, ['rev-parse', 'HEAD'], { allowFail: true });
+  let harnessVersion = gitHead ? gitHead.slice(0, 12) : null;
+  if (!harnessVersion) {
+    const pyFiles = listPythonFilesRelative(path.join(absHarness, 'harness'));
+    harnessVersion = computeFilesSha256(path.join(absHarness, 'harness'), pyFiles).slice(0, 12);
+  }
+  return {
+    ok: true,
+    verificationMode: 'official',
+    challengeTrack: track,
+    harnessIdentity: path.basename(absHarness),
+    harnessVersion,
+  };
+}
+
+function collectCumulativeSuites(dirs, stage, stateMap = new Map()) {
+  const missing = [];
+  const digests = {};
+  const suiteDirs = {};
+
+  for (let k = 1; k <= stage; k += 1) {
+    const kState = stateMap.get(k) || readRawStageState(dirs.scratchDir, k);
+    const snapshotDir = kState?.test_snapshot_dir && fs.existsSync(kState.test_snapshot_dir)
+      ? kState.test_snapshot_dir
+      : null;
+    const checksDir = path.join(dirs.checksDir, `stage-${k}`);
+    const chosenDir = snapshotDir || (fs.existsSync(checksDir) ? checksDir : null);
+
+    if (!chosenDir) {
+      missing.push(k);
+      continue;
+    }
+    const pyFiles = listPythonFilesRelative(chosenDir);
+    const testFiles = filterTestPyFiles(pyFiles);
+    if (testFiles.length === 0) {
+      missing.push(k);
+      continue;
+    }
+    const diskSha = computeFilesSha256(chosenDir, pyFiles);
+    if (kState?.spec_tests_sha256 && kState.spec_tests_sha256 !== diskSha) {
+      return {
+        ok: false,
+        code: 'TEST_SNAPSHOT_MISMATCH',
+        error: `Stage ${k} tests on disk (${diskSha.slice(0, 12)}) do not match registered digest (${kState.spec_tests_sha256.slice(0, 12)}).`,
+      };
+    }
+    digests[String(k)] = diskSha;
+    suiteDirs[String(k)] = chosenDir;
+  }
+
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      code: missing.includes(stage) ? 'PRECONDITION_FAILED' : 'MISSING_CUMULATIVE_TESTS',
+      missing,
+      error: `Missing registered cumulative test suite(s) for stage(s): ${missing.join(', ')}.`,
+    };
+  }
+
+  return {
+    ok: true,
+    digests: normalizeCumulativeDigests(digests),
+    suiteDirs,
+  };
+}
+
+function checkPreviousStageSealed(dirs, stage) {
+  if (stage <= 1) return { ok: true };
+  const prevStage = stage - 1;
+  const prevState = readRawStageState(dirs.scratchDir, prevStage);
+  if (prevState && prevState.schema_version >= 2 && prevState.current_state !== STAGE_STATES.SEALED) {
+    return {
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      error: `Stage ${prevStage} is in state ${prevState.current_state} (must be SEALED before starting Stage ${stage}).`,
+    };
+  }
+  const prevTag = `stage-${prevStage}-green`;
+  const tagRef = git(dirs.resultDir, ['rev-parse', '--verify', `refs/tags/${prevTag}`], { allowFail: true });
+  const prevDir = path.join(dirs.resultDir, `stage-${prevStage}`);
+  if (!tagRef || !fs.existsSync(prevDir)) {
+    return {
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      error: `Stage ${prevStage} is not sealed on main (missing stage-${prevStage}/ or git tag ${prevTag}).`,
+    };
+  }
+  return { ok: true };
+}
+
+function syncSpecCopies(dirs, stage, specContentExact, auditorSpecPath, worktreeSpecPath) {
+  const canonicalPath = persistedSpecPath(dirs.scratchDir, stage);
+  atomicWriteFileSync(canonicalPath, specContentExact);
+  atomicWriteFileSync(auditorSpecPath, specContentExact);
+  atomicWriteFileSync(worktreeSpecPath, specContentExact);
+  return canonicalPath;
+}
+
+function readStageMetadataFallback(scratchDir, stage) {
+  const wsMetaPath = path.join(scratchDir, `stage-${stage}-workspace.json`);
+  if (!fs.existsSync(wsMetaPath)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(wsMetaPath, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function loadNormalizedState(dirs, stage, harnessMeta) {
+  const raw = readRawStageState(dirs.scratchDir, stage);
+  if (!raw) return null;
+  if (raw.schema_version >= 2) return raw;
+
+  // Migrate legacy v1 state seamlessly without discarding existing history.
+  const wsMeta = readStageMetadataFallback(dirs.scratchDir, stage);
+  const branchHead = git(dirs.resultDir, ['rev-parse', '--verify', `builder/stage-${stage}`], { allowFail: true });
+  const candidateCommit = branchHead && branchHead !== wsMeta.baseCommitSha ? branchHead : null;
+  const specFile = persistedSpecPath(dirs.scratchDir, stage);
+  const specSha = fs.existsSync(specFile) ? sha256Hex(fs.readFileSync(specFile, 'utf8')) : null;
+  const testsSha = raw.spec_tests_sha256 || null;
+  const cumul = {};
+  for (let k = 1; k <= stage; k += 1) {
+    const d = path.join(dirs.checksDir, `stage-${k}`);
+    if (fs.existsSync(d)) {
+      const files = listPythonFilesRelative(d);
+      if (files.length > 0) cumul[String(k)] = computeFilesSha256(d, files);
+    }
+  }
+  const hasPass = Boolean(candidateCommit && testsSha && raw.verifications?.[verdictKey(candidateCommit, testsSha)]?.ok === true);
+  let stateEnum = STAGE_STATES.PREPARED;
+  if (raw.sealed?.tag) stateEnum = STAGE_STATES.SEALED;
+  else if (hasPass) stateEnum = STAGE_STATES.VERIFIED;
+  else if (candidateCommit && testsSha) stateEnum = STAGE_STATES.READY;
+  else if (candidateCommit || testsSha) stateEnum = STAGE_STATES.COLLECTING;
+
+  const binding = candidateCommit && testsSha && harnessMeta?.ok
+    ? computeInputBinding({
+      runId: path.basename(dirs.runRoot),
+      stage,
+      generation: 1,
+      specSha256: specSha,
+      candidateCommitSha: candidateCommit,
+      baseCommitSha: wsMeta.baseCommitSha || null,
+      cumulativeTestDigests: cumul,
+      verificationMode: harnessMeta.verificationMode,
+      challengeTrack: harnessMeta.challengeTrack,
+      harnessIdentity: harnessMeta.harnessIdentity,
+      harnessVersion: harnessMeta.harnessVersion,
+    })
+    : null;
+
+  return {
+    ...createInitialStageState({
+      runId: path.basename(dirs.runRoot),
+      stage,
+      generation: 1,
+      specSha256: specSha,
+      baseCommitSha: wsMeta.baseCommitSha || null,
+      timestamp: raw.registered_at || new Date().toISOString(),
+    }),
+    current_state: stateEnum,
+    candidate_commit_sha: candidateCommit,
+    clauses_count: raw.clauses_count || 0,
+    test_files: raw.test_files || [],
+    spec_tests_sha256: testsSha,
+    cumulative_test_digests: cumul,
+    verifications: raw.verifications || {},
+    valid_proof: hasPass && binding ? {
+      attempt_id: 'legacy-migrated',
+      binding_digest: bindingDigest(binding),
+      input_binding: binding,
+      verified_at: raw.verifications[verdictKey(candidateCommit, testsSha)]?.verified_at || new Date().toISOString(),
+      commit_sha: candidateCommit,
+      spec_tests_sha256: testsSha,
+      cumulative_test_digests: cumul,
+    } : null,
+    sealed: raw.sealed || null,
+  };
+}
+
+function buildCurrentBindingForState(dirs, state, harnessMeta) {
+  const stage = state.stage;
+  const wsMeta = readStageMetadataFallback(dirs.scratchDir, stage);
+  const candidateCommitSha = state.candidate_commit_sha || null;
+  const baseCommitSha = state.base_commit_sha || wsMeta.baseCommitSha || null;
+  const cumul = normalizeCumulativeDigests(state.cumulative_test_digests || {});
+  const binding = computeInputBinding({
+    runId: state.run_id || path.basename(dirs.runRoot),
+    stage,
+    generation: state.generation || 1,
+    specSha256: state.spec_sha256 || null,
+    candidateCommitSha,
+    baseCommitSha,
+    cumulativeTestDigests: cumul,
+    verificationMode: harnessMeta.verificationMode,
+    challengeTrack: harnessMeta.challengeTrack,
+    harnessIdentity: harnessMeta.harnessIdentity,
+    harnessVersion: harnessMeta.harnessVersion,
+  });
+  return { binding, digest: bindingDigest(binding) };
 }
 
 async function handlePrepare(args, config) {
@@ -443,54 +892,169 @@ async function handlePrepare(args, config) {
   }
 
   const dirs = initRunDirectories({ runRoot });
-  const prepared = prepareStageWorkspace({
-    resultDir: dirs.resultDir,
-    scratchDir: dirs.scratchDir,
-    stage: args.stage,
-    scaffoldDir: config.scaffoldDir || undefined,
+  const prevCheck = checkPreviousStageSealed(dirs, args.stage);
+  if (!prevCheck.ok) {
+    return toolJsonResult({
+      ok: false,
+      code: prevCheck.code,
+      stage: args.stage,
+      error: prevCheck.error,
+    });
+  }
+
+  const rawSpecExact = hasInlineSpec
+    ? args.spec_text
+    : fs.readFileSync(cfgSpecPath, 'utf8');
+  const specSource = hasInlineSpec ? 'inline' : 'spec-dir';
+  const specSha256 = sha256Hex(rawSpecExact);
+  const specBytes = Buffer.byteLength(rawSpecExact, 'utf8');
+  const runId = path.basename(dirs.runRoot);
+
+  const lockResult = withStageStateLock(dirs.scratchDir, args.stage, () => {
+    const existing = readRawStageState(dirs.scratchDir, args.stage);
+    if (existing) {
+      if (existing.spec_sha256 && existing.spec_sha256 !== specSha256) {
+        appendEvent(dirs.scratchDir, {
+          run_id: existing.run_id || runId,
+          stage: args.stage,
+          generation: existing.generation || 1,
+          revision: existing.revision || 1,
+          acting_role: config.seatRole || 'coordinator',
+          event_type: 'SPEC_CONFLICT',
+          previous_state: existing.current_state || null,
+          new_state: existing.current_state || null,
+          result_code: 'SPEC_CONFLICT',
+          artifact_ids: {
+            existing_spec_sha256: existing.spec_sha256,
+            provided_spec_sha256: specSha256,
+          },
+          details: { spec_source: specSource },
+        });
+        return {
+          conflict: true,
+          existingSpecSha256: existing.spec_sha256,
+        };
+      }
+
+      const prepared = prepareStageWorkspace({
+        resultDir: dirs.resultDir,
+        scratchDir: dirs.scratchDir,
+        stage: args.stage,
+        scaffoldDir: config.scaffoldDir || undefined,
+        resumeIfExists: true,
+        forceReset: false,
+      });
+
+      const auditorSpecPath = path.join(prepared.auditorDir, 'spec', `stage-${args.stage}.md`);
+      const worktreeSpecPath = path.join(dirs.worktreesDir, `stage-${args.stage}-spec.md`);
+      syncSpecCopies(dirs, args.stage, rawSpecExact, auditorSpecPath, worktreeSpecPath);
+
+      appendEvent(dirs.scratchDir, {
+        run_id: existing.run_id || runId,
+        stage: args.stage,
+        generation: existing.generation || 1,
+        revision: existing.revision || 1,
+        acting_role: config.seatRole || 'coordinator',
+        event_type: 'STAGE_RESUMED',
+        previous_state: existing.current_state || null,
+        new_state: existing.current_state || null,
+        artifact_ids: {
+          spec_sha256: specSha256,
+          base_commit_sha: prepared.baseCommitSha,
+          candidate_commit_sha: existing.candidate_commit_sha || null,
+          spec_tests_sha256: existing.spec_tests_sha256 || null,
+        },
+        details: { spec_source: specSource, resumed: true },
+      });
+
+      return {
+        conflict: false,
+        resumed: true,
+        state: existing,
+        prepared,
+        worktreeSpecPath,
+      };
+    }
+
+    const prepared = prepareStageWorkspace({
+      resultDir: dirs.resultDir,
+      scratchDir: dirs.scratchDir,
+      stage: args.stage,
+      scaffoldDir: config.scaffoldDir || undefined,
+      resumeIfExists: false,
+      forceReset: false,
+    });
+
+    const auditorSpecPath = path.join(prepared.auditorDir, 'spec', `stage-${args.stage}.md`);
+    const worktreeSpecPath = path.join(dirs.worktreesDir, `stage-${args.stage}-spec.md`);
+    syncSpecCopies(dirs, args.stage, rawSpecExact, auditorSpecPath, worktreeSpecPath);
+
+    const nowIso = new Date().toISOString();
+    const initialState = createInitialStageState({
+      runId,
+      stage: args.stage,
+      generation: 1,
+      specSha256,
+      specSource,
+      specBytes,
+      baseCommitSha: prepared.baseCommitSha,
+      candidateBranch: `builder/stage-${args.stage}`,
+      timestamp: nowIso,
+    });
+    writeStageState(dirs.scratchDir, args.stage, initialState);
+
+    appendEvent(dirs.scratchDir, {
+      run_id: runId,
+      stage: args.stage,
+      generation: initialState.generation,
+      revision: initialState.revision,
+      acting_role: config.seatRole || 'coordinator',
+      event_type: 'STAGE_PREPARED',
+      previous_state: null,
+      new_state: initialState.current_state,
+      timestamp: nowIso,
+      artifact_ids: {
+        spec_sha256: specSha256,
+        base_commit_sha: prepared.baseCommitSha,
+        candidate_branch: `builder/stage-${args.stage}`,
+      },
+      details: { spec_source: specSource, spec_bytes: specBytes },
+    });
+
+    return {
+      conflict: false,
+      resumed: false,
+      state: initialState,
+      prepared,
+      worktreeSpecPath,
+    };
   });
 
-  // Clear any stale stage state or previously registered tests so re-preparing a stage
-  // never verifies a new candidate against leftover tests from an earlier session.
-  fs.rmSync(stageStatePath(dirs.scratchDir, args.stage), { force: true });
-  fs.rmSync(path.join(dirs.scratchDir, `stage-${args.stage}-state.lock`), { force: true });
-  fs.rmSync(path.join(dirs.checksDir, `stage-${args.stage}`), { recursive: true, force: true });
-  const auditorChecksDir = path.join(prepared.auditorDir, 'checks');
-  fs.rmSync(auditorChecksDir, { recursive: true, force: true });
-  fs.mkdirSync(auditorChecksDir, { recursive: true });
-
-  let builderSpecPath = null;
-  let specText = null;
-  let specSource = null;
-  const specDestDir = path.join(prepared.auditorDir, 'spec');
-  const auditorSpecPath = path.join(specDestDir, `stage-${args.stage}.md`);
-  const worktreeSpecPath = path.join(dirs.worktreesDir, `stage-${args.stage}-spec.md`);
-
-  if (hasInlineSpec) {
-    specText = args.spec_text.trim();
-    atomicWriteFileSync(auditorSpecPath, `${specText}\n`);
-    atomicWriteFileSync(worktreeSpecPath, `${specText}\n`);
-    builderSpecPath = worktreeSpecPath;
-    specSource = 'inline';
-  } else if (hasDiskSpec) {
-    fs.mkdirSync(specDestDir, { recursive: true });
-    fs.copyFileSync(cfgSpecPath, auditorSpecPath);
-    fs.copyFileSync(cfgSpecPath, worktreeSpecPath);
-    builderSpecPath = worktreeSpecPath;
-    specText = fs.readFileSync(cfgSpecPath, 'utf8').trim();
-    specSource = 'spec-dir';
+  if (lockResult.conflict) {
+    return toolJsonResult({
+      ok: false,
+      code: 'SPEC_CONFLICT',
+      stage: args.stage,
+      existing_spec_sha256: lockResult.existingSpecSha256,
+      provided_spec_sha256: specSha256,
+      error: `SPEC_CONFLICT: Stage ${args.stage} was already prepared with spec_sha256=${lockResult.existingSpecSha256}, which differs from provided spec_sha256=${specSha256}. Refusing to overwrite existing workspace.`,
+    });
   }
 
   return toolJsonResult({
     ok: true,
-    stage: prepared.stage,
-    builderWorktreeDir: prepared.builderWorktreeDir,
-    stageDir: prepared.stageDir,
-    auditorDir: prepared.auditorDir,
-    ...(builderSpecPath ? { builderSpecPath } : {}),
-    ...(specText ? { specText } : {}),
-    ...(specSource ? { specSource } : {}),
-    baseCommitSha: prepared.baseCommitSha,
+    stage: lockResult.prepared.stage,
+    resumed: lockResult.resumed,
+    current_state: lockResult.state.current_state,
+    spec_sha256: specSha256,
+    spec_bytes: specBytes,
+    builderWorktreeDir: lockResult.prepared.builderWorktreeDir,
+    stageDir: lockResult.prepared.stageDir,
+    auditorDir: lockResult.prepared.auditorDir,
+    builderSpecPath: lockResult.worktreeSpecPath,
+    specText: rawSpecExact.trim(),
+    specSource,
+    baseCommitSha: lockResult.prepared.baseCommitSha,
   });
 }
 
@@ -502,11 +1066,30 @@ async function handleWriteFile(args, config) {
 
   const runRoot = requireRunRoot(config, 'dfmcp_write_file');
   const dirs = initRunDirectories({ runRoot });
-  const role = String(config?.seatRole || '').trim().toLowerCase();
+  const role = normalizeRole(config?.seatRole);
+
+  const curState = readRawStageState(dirs.scratchDir, args.stage);
+  if (curState?.current_state === STAGE_STATES.SEALED) {
+    return toolJsonResult({
+      ok: false,
+      code: 'STAGE_SEALED',
+      stage: args.stage,
+      error: `Stage ${args.stage} is already SEALED and immutable.`,
+    });
+  }
 
   let baseDir;
   if (role === 'spec-auditor') {
-    baseDir = path.join(dirs.auditorRootDir, `stage-${args.stage}`, 'checks');
+    const auditorDir = path.join(dirs.auditorRootDir, `stage-${args.stage}`);
+    if (!fs.existsSync(auditorDir) && !curState) {
+      return toolJsonResult({
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        stage: args.stage,
+        error: `Stage ${args.stage} auditor workspace does not exist yet. Wait for Coordinator to call dfmcp_prepare(${args.stage}).`,
+      });
+    }
+    baseDir = path.join(auditorDir, 'checks');
   } else {
     const builderWorktreeDir = path.join(dirs.worktreesDir, `stage-${args.stage}-builder`);
     if (!fs.existsSync(builderWorktreeDir)) {
@@ -558,7 +1141,7 @@ async function handleWriteFile(args, config) {
       ok: false,
       code: 'INVALID_PATH',
       stage: args.stage,
-      error: `dfmcp_write_file: do not create "${normalizedRel}" inside stage-${args.stage}/; read the real spec provided by Coordinator.`,
+      error: `dfmcp_write_file: do not create "${normalizedRel}" inside stage-${args.stage}/; read the real spec via dfmcp_read_spec(${args.stage}) or cat.`,
     });
   }
 
@@ -591,20 +1174,125 @@ async function handleCommit(args, config) {
 
   const runRoot = requireRunRoot(config, 'dfmcp_commit');
   const dirs = initRunDirectories({ runRoot });
-  const committed = commitStageCandidate({
-    resultDir: dirs.resultDir,
-    scratchDir: dirs.scratchDir,
-    stage: args.stage,
-    message: args.summary,
-  });
+  const runId = path.basename(dirs.runRoot);
 
-  return toolJsonResult({
-    ok: true,
-    stage: args.stage,
-    commit_sha: committed.commitSha,
-    branch: committed.branch,
-    changed_files: committed.changedFiles,
-    next_action: `Send commit_sha=${committed.commitSha} directly to the Verifier seat's exact @handle via jam_send (NOT to Coordinator) so Verifier runs dfmcp_verify immediately.`,
+  return withStageStateLock(dirs.scratchDir, args.stage, () => {
+    const prevState = readRawStageState(dirs.scratchDir, args.stage);
+    if (prevState?.current_state === STAGE_STATES.SEALED) {
+      return toolJsonResult({
+        ok: false,
+        code: 'STAGE_SEALED',
+        stage: args.stage,
+        error: `Stage ${args.stage} is SEALED and immutable.`,
+      });
+    }
+
+    const wsMeta = readStageMetadataFallback(dirs.scratchDir, args.stage);
+    if (!wsMeta.builderWorktreeDir) {
+      return toolJsonResult({
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        stage: args.stage,
+        error: `Stage ${args.stage} is not prepared yet. Call dfmcp_prepare(${args.stage}) first.`,
+      });
+    }
+
+    let committed;
+    let idempotent = false;
+    try {
+      committed = commitStageCandidate({
+        resultDir: dirs.resultDir,
+        scratchDir: dirs.scratchDir,
+        stage: args.stage,
+        message: args.summary,
+      });
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (msg.startsWith('NO_CHANGES:') && prevState?.candidate_commit_sha) {
+        const branchHead = git(dirs.resultDir, ['rev-parse', '--verify', `builder/stage-${args.stage}`], { allowFail: true });
+        if (branchHead && branchHead === prevState.candidate_commit_sha) {
+          idempotent = true;
+          committed = {
+            commitSha: branchHead,
+            branch: `builder/stage-${args.stage}`,
+            changedFiles: [],
+          };
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    let currentStateName = prevState?.current_state || null;
+    if (!idempotent) {
+      const stateToUpdate = prevState?.schema_version >= 2
+        ? prevState
+        : createInitialStageState({
+          runId,
+          stage: args.stage,
+          generation: 1,
+          baseCommitSha: wsMeta.baseCommitSha || null,
+          candidateBranch: committed.branch,
+        });
+
+      const ts = new Date().toISOString();
+      const { state: nextState, invalidatedProof } = transition(stateToUpdate, {
+        type: 'CANDIDATE_COMMITTED',
+        commit_sha: committed.commitSha,
+        base_commit_sha: wsMeta.baseCommitSha || stateToUpdate.base_commit_sha,
+        timestamp: ts,
+      });
+      writeStageState(dirs.scratchDir, args.stage, nextState);
+      currentStateName = nextState.current_state;
+
+      appendEvent(dirs.scratchDir, {
+        run_id: nextState.run_id || runId,
+        stage: args.stage,
+        generation: nextState.generation,
+        revision: nextState.revision,
+        acting_role: config.seatRole || 'builder',
+        event_type: 'CANDIDATE_COMMITTED',
+        previous_state: stateToUpdate.current_state,
+        new_state: nextState.current_state,
+        timestamp: ts,
+        artifact_ids: {
+          commit_sha: committed.commitSha,
+          base_commit_sha: nextState.base_commit_sha,
+        },
+        details: {
+          changed_files_count: committed.changedFiles.length,
+          invalidated_proof: invalidatedProof,
+        },
+      });
+      if (invalidatedProof) {
+        appendEvent(dirs.scratchDir, {
+          run_id: nextState.run_id || runId,
+          stage: args.stage,
+          generation: nextState.generation,
+          revision: nextState.revision,
+          acting_role: 'system',
+          event_type: 'PROOF_INVALIDATED',
+          previous_state: stateToUpdate.current_state,
+          new_state: nextState.current_state,
+          timestamp: ts,
+          artifact_ids: { commit_sha: committed.commitSha },
+          details: { reason: 'NEW_CANDIDATE_COMMIT' },
+        });
+      }
+    }
+
+    return toolJsonResult({
+      ok: true,
+      stage: args.stage,
+      ...(idempotent ? { idempotent: true } : {}),
+      current_state: currentStateName,
+      commit_sha: committed.commitSha,
+      branch: committed.branch,
+      changed_files: committed.changedFiles,
+      next_action: `Send commit_sha=${committed.commitSha} directly to the Verifier seat's exact @handle via jam_send (NOT to Coordinator) so Verifier runs dfmcp_verify immediately.`,
+    });
   });
 }
 
@@ -622,6 +1310,17 @@ async function handleRegisterTests(args, config) {
 
   const runRoot = requireRunRoot(config, 'dfmcp_register_tests');
   const dirs = initRunDirectories({ runRoot });
+  const runId = path.basename(dirs.runRoot);
+  const preState = readRawStageState(dirs.scratchDir, args.stage);
+  if (preState?.current_state === STAGE_STATES.SEALED) {
+    return toolJsonResult({
+      ok: false,
+      code: 'STAGE_SEALED',
+      stage: args.stage,
+      error: `Stage ${args.stage} is SEALED and immutable.`,
+    });
+  }
+
   const auditorChecksDir = path.join(dirs.auditorRootDir, `stage-${args.stage}`, 'checks');
   const targetChecksDir = path.join(dirs.checksDir, `stage-${args.stage}`);
 
@@ -740,7 +1439,7 @@ async function handleRegisterTests(args, config) {
       },
     );
   } catch (err) {
-    const syntaxDetail = String(err.stderr || err.stdout || err.message).trim();
+    const syntaxDetail = sanitizeSecrets(String(err.stderr || err.stdout || err.message).trim());
     return toolJsonResult({
       ok: false,
       code: 'PRECONDITION_FAILED',
@@ -749,53 +1448,151 @@ async function handleRegisterTests(args, config) {
     });
   }
 
-  if (path.resolve(sourceDir) !== path.resolve(targetChecksDir)) {
-    syncPyFiles(sourceDir, targetChecksDir, sourcePyFiles);
-  }
+  const specTestsSha256 = computeFilesSha256(sourceDir, sourcePyFiles);
 
-  const registeredPyFiles = listPythonFilesRelative(targetChecksDir);
-  const registeredTestFiles = filterTestPyFiles(registeredPyFiles);
-  const specTestsSha256 = computeFilesSha256(targetChecksDir, registeredPyFiles);
+  const lockOut = withStageStateLock(dirs.scratchDir, args.stage, () => {
+    const prevState = readRawStageState(dirs.scratchDir, args.stage);
+    if (prevState?.current_state === STAGE_STATES.SEALED) {
+      return { sealed: true };
+    }
 
-  withStageStateLock(dirs.scratchDir, args.stage, () => {
-    const prevState = readStageState(dirs.scratchDir, args.stage) || {};
-    const nextState = {
-      ...prevState,
-      stage: args.stage,
+    if (path.resolve(sourceDir) !== path.resolve(targetChecksDir)) {
+      syncPyFiles(sourceDir, targetChecksDir, sourcePyFiles);
+    }
+
+    const registeredPyFiles = listPythonFilesRelative(targetChecksDir);
+    const registeredTestFiles = filterTestPyFiles(registeredPyFiles);
+    const finalSha = computeFilesSha256(targetChecksDir, registeredPyFiles);
+    const snapshotDir = createImmutableTestSnapshot(dirs.checksDir, args.stage, finalSha, targetChecksDir, registeredPyFiles);
+
+    const cumulativeDigests = {};
+    for (let k = 1; k < args.stage; k += 1) {
+      const kState = readRawStageState(dirs.scratchDir, k);
+      if (kState?.spec_tests_sha256) {
+        cumulativeDigests[String(k)] = kState.spec_tests_sha256;
+      } else {
+        const kDir = path.join(dirs.checksDir, `stage-${k}`);
+        if (fs.existsSync(kDir)) {
+          const kFiles = listPythonFilesRelative(kDir);
+          if (kFiles.length > 0) cumulativeDigests[String(k)] = computeFilesSha256(kDir, kFiles);
+        }
+      }
+    }
+    cumulativeDigests[String(args.stage)] = finalSha;
+
+    const alreadySame = Boolean(
+      prevState
+      && prevState.schema_version >= 2
+      && prevState.spec_tests_sha256 === finalSha
+      && prevState.clauses_count === args.clauses_count
+      && prevState.test_snapshot_dir === snapshotDir,
+    );
+
+    if (alreadySame) {
+      return {
+        idempotent: true,
+        state: prevState,
+        registeredTestFiles,
+        specTestsSha256: finalSha,
+      };
+    }
+
+    const wsMeta = readStageMetadataFallback(dirs.scratchDir, args.stage);
+    const stateToUpdate = prevState?.schema_version >= 2
+      ? prevState
+      : createInitialStageState({
+        runId,
+        stage: args.stage,
+        generation: 1,
+        baseCommitSha: wsMeta.baseCommitSha || null,
+      });
+
+    const ts = new Date().toISOString();
+    const { state: nextState, invalidatedProof } = transition(stateToUpdate, {
+      type: 'TESTS_REGISTERED',
+      spec_tests_sha256: finalSha,
       clauses_count: args.clauses_count,
       test_files: registeredTestFiles,
-      spec_tests_sha256: specTestsSha256,
-      registered_at: new Date().toISOString(),
-      verifications: prevState.verifications && typeof prevState.verifications === 'object'
-        ? prevState.verifications
-        : {},
-    };
+      test_snapshot_dir: snapshotDir,
+      cumulative_test_digests: cumulativeDigests,
+      timestamp: ts,
+    });
     writeStageState(dirs.scratchDir, args.stage, nextState);
+
+    appendEvent(dirs.scratchDir, {
+      run_id: nextState.run_id || runId,
+      stage: args.stage,
+      generation: nextState.generation,
+      revision: nextState.revision,
+      acting_role: config.seatRole || 'spec-auditor',
+      event_type: 'TESTS_REGISTERED',
+      previous_state: stateToUpdate.current_state,
+      new_state: nextState.current_state,
+      timestamp: ts,
+      artifact_ids: {
+        spec_tests_sha256: finalSha,
+        cumulative_test_digests: nextState.cumulative_test_digests,
+      },
+      details: {
+        clauses_count: args.clauses_count,
+        test_files: registeredTestFiles,
+        test_snapshot_dir: snapshotDir,
+        invalidated_proof: invalidatedProof,
+      },
+    });
+    if (invalidatedProof) {
+      appendEvent(dirs.scratchDir, {
+        run_id: nextState.run_id || runId,
+        stage: args.stage,
+        generation: nextState.generation,
+        revision: nextState.revision,
+        acting_role: 'system',
+        event_type: 'PROOF_INVALIDATED',
+        previous_state: stateToUpdate.current_state,
+        new_state: nextState.current_state,
+        timestamp: ts,
+        artifact_ids: { spec_tests_sha256: finalSha },
+        details: { reason: 'TESTS_UPDATED' },
+      });
+    }
+
+    return {
+      idempotent: false,
+      state: nextState,
+      registeredTestFiles,
+      specTestsSha256: finalSha,
+    };
   });
 
-  const wsMetaPath = path.join(dirs.scratchDir, `stage-${args.stage}-workspace.json`);
-  let builderCommitSha = null;
-  if (fs.existsSync(wsMetaPath)) {
-    try {
-      const wsMeta = JSON.parse(fs.readFileSync(wsMetaPath, 'utf8'));
-      const branchHead = git(dirs.resultDir, ['rev-parse', '--verify', `builder/stage-${args.stage}`], { allowFail: true });
-      if (branchHead && branchHead !== wsMeta.baseCommitSha) {
-        builderCommitSha = branchHead;
-      }
-    } catch {
-      // ignore metadata read errors
+  if (lockOut.sealed) {
+    return toolJsonResult({
+      ok: false,
+      code: 'STAGE_SEALED',
+      stage: args.stage,
+      error: `Stage ${args.stage} is SEALED and immutable.`,
+    });
+  }
+
+  let builderCommitSha = lockOut.state?.candidate_commit_sha || null;
+  if (!builderCommitSha) {
+    const wsMeta = readStageMetadataFallback(dirs.scratchDir, args.stage);
+    const branchHead = git(dirs.resultDir, ['rev-parse', '--verify', `builder/stage-${args.stage}`], { allowFail: true });
+    if (branchHead && branchHead !== wsMeta.baseCommitSha) {
+      builderCommitSha = branchHead;
     }
   }
 
   return toolJsonResult({
     ok: true,
     stage: args.stage,
+    ...(lockOut.idempotent ? { idempotent: true } : {}),
+    current_state: lockOut.state?.current_state,
     clauses_count: args.clauses_count,
-    test_files: registeredTestFiles,
-    spec_tests_sha256: specTestsSha256,
+    test_files: lockOut.registeredTestFiles,
+    spec_tests_sha256: lockOut.specTestsSha256,
     ...(builderCommitSha ? {
       builder_commit_sha: builderCommitSha,
-      next_action: `Builder ALREADY committed ${builderCommitSha} for Stage ${args.stage}! Send BOTH commit_sha=${builderCommitSha} and spec_tests_sha256=${specTestsSha256} directly to the Verifier seat via jam_send so Verifier runs dfmcp_verify immediately.`,
+      next_action: `Builder ALREADY committed ${builderCommitSha} for Stage ${args.stage}! Send BOTH commit_sha=${builderCommitSha} and spec_tests_sha256=${lockOut.specTestsSha256} directly to the Verifier seat via jam_send so Verifier runs dfmcp_verify immediately.`,
     } : {}),
   });
 }
@@ -804,17 +1601,43 @@ async function handleVerify(args, config) {
   assertAllowedKeys(args, ['stage', 'commit_sha', 'spec_tests_sha256'], 'dfmcp_verify');
   assertStage(args.stage, 'dfmcp_verify');
   assertNonEmptyString(args.commit_sha, 'commit_sha', 'dfmcp_verify');
+  if (args.spec_tests_sha256 !== undefined) {
+    assertNonEmptyString(args.spec_tests_sha256, 'spec_tests_sha256', 'dfmcp_verify');
+  }
 
   const runRoot = requireRunRoot(config, 'dfmcp_verify');
   const dirs = initRunDirectories({ runRoot });
-  const state = readStageState(dirs.scratchDir, args.stage);
+  const runId = path.basename(dirs.runRoot);
 
+  const prevCheck = checkPreviousStageSealed(dirs, args.stage);
+  if (!prevCheck.ok) {
+    return toolJsonResult({
+      ok: false,
+      code: prevCheck.code,
+      stage: args.stage,
+      commit_sha: args.commit_sha,
+      error: prevCheck.error,
+    });
+  }
+
+  const harnessMeta = resolveHarnessMetadata(config);
+  if (!harnessMeta.ok) {
+    return toolJsonResult({
+      ok: false,
+      code: harnessMeta.code,
+      stage: args.stage,
+      commit_sha: args.commit_sha,
+      error: harnessMeta.error,
+    });
+  }
+
+  const preState = loadNormalizedState(dirs, args.stage, harnessMeta);
   if (
-    !state
-    || typeof state.spec_tests_sha256 !== 'string'
-    || state.spec_tests_sha256.length === 0
-    || !Array.isArray(state.test_files)
-    || state.test_files.length === 0
+    !preState
+    || typeof preState.spec_tests_sha256 !== 'string'
+    || preState.spec_tests_sha256.length === 0
+    || !Array.isArray(preState.test_files)
+    || preState.test_files.length === 0
   ) {
     return toolJsonResult({
       ok: false,
@@ -825,15 +1648,26 @@ async function handleVerify(args, config) {
     });
   }
 
-  const stageChecksDir = path.join(dirs.checksDir, `stage-${args.stage}`);
-  const onDiskTestFiles = filterTestPyFiles(listPythonFilesRelative(stageChecksDir));
-  if (onDiskTestFiles.length === 0) {
+  if (args.spec_tests_sha256 && args.spec_tests_sha256 !== preState.spec_tests_sha256) {
     return toolJsonResult({
       ok: false,
-      code: 'PRECONDITION_FAILED',
+      code: 'STALE_TESTS',
       stage: args.stage,
       commit_sha: args.commit_sha,
-      error: `Registered test files are missing from ${stageChecksDir}.`,
+      provided_spec_tests_sha256: args.spec_tests_sha256,
+      current_spec_tests_sha256: preState.spec_tests_sha256,
+      error: `Provided spec_tests_sha256=${args.spec_tests_sha256} does not match currently registered tests ${preState.spec_tests_sha256}. Re-verify using current spec_tests_sha256=${preState.spec_tests_sha256}.`,
+    });
+  }
+
+  const cumulCheck = collectCumulativeSuites(dirs, args.stage);
+  if (!cumulCheck.ok) {
+    return toolJsonResult({
+      ok: false,
+      code: cumulCheck.code,
+      stage: args.stage,
+      commit_sha: args.commit_sha,
+      error: cumulCheck.error,
     });
   }
 
@@ -843,19 +1677,13 @@ async function handleVerify(args, config) {
   const latestBranchHead = git(dirs.resultDir, ['rev-parse', '--verify', `builder/stage-${args.stage}`], {
     allowFail: true,
   });
-  const wsMetaPath = path.join(dirs.scratchDir, `stage-${args.stage}-workspace.json`);
-  let baseCommitSha = null;
-  if (fs.existsSync(wsMetaPath)) {
-    try {
-      baseCommitSha = JSON.parse(fs.readFileSync(wsMetaPath, 'utf8')).baseCommitSha || null;
-    } catch {
-      // ignore metadata read errors
-    }
-  }
+  const wsMeta = readStageMetadataFallback(dirs.scratchDir, args.stage);
+  const baseCommitSha = preState.base_commit_sha || wsMeta.baseCommitSha || null;
+  const activeCandidateSha = preState.candidate_commit_sha || (latestBranchHead !== baseCommitSha ? latestBranchHead : null);
   const hasNewerBuilderCommit = Boolean(
-    latestBranchHead
-    && latestBranchHead !== baseCommitSha
-    && latestBranchHead !== resolvedSha,
+    activeCandidateSha
+    && activeCandidateSha !== baseCommitSha
+    && activeCandidateSha !== resolvedSha,
   );
 
   if (!resolvedSha) {
@@ -865,11 +1693,11 @@ async function handleVerify(args, config) {
         code: 'INVALID_COMMIT',
         stage: args.stage,
         commit_sha: args.commit_sha,
-        latest_builder_commit_sha: latestBranchHead,
-        error: `ACTION_REQUIRED: Commit ${args.commit_sha} does not exist, but Builder ALREADY committed ${latestBranchHead} on builder/stage-${args.stage}. Call dfmcp_verify(stage=${args.stage}, commit_sha="${latestBranchHead}") right now!`,
+        latest_builder_commit_sha: activeCandidateSha,
+        error: `ACTION_REQUIRED: Commit ${args.commit_sha} does not exist, but Builder ALREADY committed ${activeCandidateSha} on builder/stage-${args.stage}. Call dfmcp_verify(stage=${args.stage}, commit_sha="${activeCandidateSha}") right now!`,
       });
     }
-    const looksLikeSpecHash = args.commit_sha === state.spec_tests_sha256 || args.commit_sha.length === 64;
+    const looksLikeSpecHash = args.commit_sha === preState.spec_tests_sha256 || args.commit_sha.length === 64;
     return toolJsonResult({
       ok: false,
       code: 'INVALID_COMMIT',
@@ -881,46 +1709,336 @@ async function handleVerify(args, config) {
     });
   }
 
-  const specTestsSha256 = state.spec_tests_sha256;
-  const existingVerdict = state.verifications?.[verdictKey(resolvedSha, specTestsSha256)];
-  if (existingVerdict && existingVerdict.ok === true) {
-    const alreadySealed = Boolean(state.sealed?.tag && state.sealed?.candidate_commit_sha === resolvedSha);
-    return toolJsonResult({
-      ...existingVerdict,
-      cached: true,
-      ...(alreadySealed ? { already_sealed: true } : {}),
-      next_action: alreadySealed
-        ? `Stage ${args.stage} is ALREADY sealed (${state.sealed.tag}, main=${state.sealed.main_commit_sha}). Do NOT call dfmcp_seal again; notify Coordinator only if needed, then reply 'Done.'.`
-        : `Verification PASSED for Stage ${args.stage}! Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${resolvedSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`,
-    });
-  }
-  if (existingVerdict && existingVerdict.ok === false) {
-    if (hasNewerBuilderCommit) {
-      return toolJsonResult({
-        ok: false,
-        code: 'STALE_COMMIT',
-        stage: args.stage,
-        commit_sha: resolvedSha,
-        latest_builder_commit_sha: latestBranchHead,
-        spec_tests_sha256: specTestsSha256,
-        error: `ACTION_REQUIRED: ${resolvedSha} is a stale already-failed commit, but Builder ALREADY committed a newer commit ${latestBranchHead} on builder/stage-${args.stage}. Call dfmcp_verify(stage=${args.stage}, commit_sha="${latestBranchHead}") right now!`,
-      });
-    }
+  if (hasNewerBuilderCommit) {
     return toolJsonResult({
       ok: false,
-      code: 'ALREADY_FAILED',
+      code: 'STALE_COMMIT',
       stage: args.stage,
       commit_sha: resolvedSha,
-      spec_tests_sha256: specTestsSha256,
-      failure_phase: existingVerdict.failure_phase,
-      error: `ALREADY_FAILED: You already verified commit ${resolvedSha} against tests ${specTestsSha256} and it failed (${existingVerdict.failure_phase}). Do NOT call dfmcp_verify or dfmcp_seal again until Builder sends a NEW commit_sha or Spec-Auditor updates tests. Reply 'Done.' now and end your turn.`,
-      distilled_logs: existingVerdict.distilled_logs,
+      latest_builder_commit_sha: activeCandidateSha,
+      spec_tests_sha256: preState.spec_tests_sha256,
+      error: `ACTION_REQUIRED: ${resolvedSha} is an outdated commit, and Builder ALREADY committed newer commit ${activeCandidateSha}. Call dfmcp_verify(stage=${args.stage}, commit_sha="${activeCandidateSha}") right now!`,
     });
   }
 
+  if (baseCommitSha && resolvedSha === baseCommitSha) {
+    return toolJsonResult({
+      ok: false,
+      code: 'INVALID_COMMIT',
+      stage: args.stage,
+      commit_sha: resolvedSha,
+      error: `Commit ${resolvedSha} is the stage base commit, not a Builder candidate commit.`,
+    });
+  }
+
+  // Reconcile stale/dead active verification if present before checking cache or reserving.
+  const avPre = preState.active_verification;
+  if (preState.current_state === STAGE_STATES.VERIFYING && avPre) {
+    const budgetMs = (avPre.budgets?.total_ms) || (config.totalVerifyTimeoutSec * 1000);
+    const elapsedMs = Math.max(0, Date.now() - Date.parse(avPre.started_at || 0));
+    const hbAgeMs = Math.max(0, Date.now() - Date.parse(avPre.last_heartbeat_at || avPre.started_at || 0));
+    const pidDead = avPre.pid && !isPidAlive(avPre.pid);
+    const timedOut = elapsedMs > budgetMs || hbAgeMs > Math.max(30_000, (config.heartbeatIntervalMs || 5000) * 6);
+
+    if (!pidDead && !timedOut) {
+      return toolJsonResult({
+        ok: false,
+        code: 'VERIFICATION_IN_PROGRESS',
+        stage: args.stage,
+        attempt_id: avPre.attempt_id,
+        elapsed_ms: elapsedMs,
+        remaining_budget_ms: Math.max(0, budgetMs - elapsedMs),
+        error: `VERIFICATION_IN_PROGRESS: Verification attempt ${avPre.attempt_id} is already running for Stage ${args.stage}. Wait for it to finish instead of starting overlapping verification jobs.`,
+      });
+    }
+
+    await reconcileDockerResources(avPre.docker_resources || {});
+  }
+
+  const budgets = {
+    build_ms: config.buildTimeoutSec * 1000,
+    start_ms: config.startTimeoutSec * 1000,
+    health_ms: config.healthTimeoutSec * 1000,
+    suite_ms: config.suiteTimeoutSec * 1000,
+    official_ms: config.officialTimeoutSec * 1000,
+    total_ms: config.totalVerifyTimeoutSec * 1000,
+  };
+
+  let reservation;
+  try {
+    reservation = withStageStateLock(dirs.scratchDir, args.stage, () => {
+      let state = loadNormalizedState(dirs, args.stage, harnessMeta);
+      const specTestsSha256 = state.spec_tests_sha256;
+      const latestCumul = collectCumulativeSuites(dirs, args.stage);
+      if (!latestCumul.ok) {
+        return { errorPayload: { ok: false, code: latestCumul.code, stage: args.stage, error: latestCumul.error } };
+      }
+
+      // Sync state.candidate_commit_sha if discovered from git branch head during legacy migration.
+      if (!state.candidate_commit_sha && resolvedSha) {
+        state = transition(state, {
+          type: 'CANDIDATE_COMMITTED',
+          commit_sha: resolvedSha,
+          base_commit_sha: state.base_commit_sha || baseCommitSha,
+          timestamp: new Date().toISOString(),
+        }).state;
+      }
+      state.cumulative_test_digests = latestCumul.digests;
+
+      if (state.current_state === STAGE_STATES.SEALED || (state.sealed?.tag && state.sealed?.candidate_commit_sha === resolvedSha)) {
+        const cachedPass = state.verifications?.[verdictKey(resolvedSha, specTestsSha256)] || {};
+        return {
+          immediatePayload: {
+            ...cachedPass,
+            ok: true,
+            stage: args.stage,
+            commit_sha: resolvedSha,
+            spec_tests_sha256: specTestsSha256,
+            cached: true,
+            already_sealed: true,
+            next_action: `Stage ${args.stage} is ALREADY sealed (${state.sealed?.tag}, main=${state.sealed?.main_commit_sha}). Do NOT call dfmcp_seal again; reply 'Done.'.`,
+          },
+        };
+      }
+
+      // Crash-recovery reconciliation if active_verification was orphaned.
+      if (state.current_state === STAGE_STATES.VERIFYING && state.active_verification) {
+        const av = state.active_verification;
+        const budgetMs = av.budgets?.total_ms || budgets.total_ms;
+        const elapsedMs = Math.max(0, Date.now() - Date.parse(av.started_at || 0));
+        const pidDead = av.pid && !isPidAlive(av.pid);
+        const expired = elapsedMs > budgetMs;
+        if (!pidDead && !expired) {
+          return {
+            errorPayload: {
+              ok: false,
+              code: 'VERIFICATION_IN_PROGRESS',
+              stage: args.stage,
+              attempt_id: av.attempt_id,
+              elapsed_ms: elapsedMs,
+              remaining_budget_ms: Math.max(0, budgetMs - elapsedMs),
+              error: `VERIFICATION_IN_PROGRESS: Verification attempt ${av.attempt_id} is already active.`,
+            },
+          };
+        }
+        const reasonCode = expired ? RESULT_CODES.TIMEOUT : RESULT_CODES.INTERRUPTED;
+        const recTs = new Date().toISOString();
+        const recRes = transition(state, {
+          type: 'RECOVERY_RECONCILED',
+          result_code: reasonCode,
+          duration_ms: elapsedMs,
+          reason: `Reconciled interrupted verification ${av.attempt_id} (${reasonCode})`,
+          timestamp: recTs,
+        });
+        state = recRes.state;
+        writeStageState(dirs.scratchDir, args.stage, state);
+        appendEvent(dirs.scratchDir, {
+          run_id: state.run_id || runId,
+          stage: args.stage,
+          generation: state.generation,
+          revision: state.revision,
+          acting_role: config.seatRole || 'verifier',
+          event_type: 'RECOVERY_RECONCILED',
+          previous_state: STAGE_STATES.VERIFYING,
+          new_state: state.current_state,
+          result_code: reasonCode,
+          verification_attempt_id: av.attempt_id,
+          duration_ms: elapsedMs,
+          details: { reason: `Reconciled orphaned attempt (${reasonCode})` },
+        });
+      } else if (state.current_state === STAGE_STATES.RECOVERY) {
+        if ((state.recovery_count || 0) >= config.maxRecoveries) {
+          return {
+            errorPayload: {
+              ok: false,
+              code: 'RECOVERY_LIMIT_EXCEEDED',
+              stage: args.stage,
+              recovery_count: state.recovery_count,
+              error: `Recovery limit (${config.maxRecoveries}) exceeded for Stage ${args.stage}. Escalate to Coordinator with last_error=${state.last_error?.code || 'TIMEOUT'}.`,
+            },
+          };
+        }
+        const recTs = new Date().toISOString();
+        const prevName = state.current_state;
+        state = transition(state, {
+          type: 'RECOVERY_RECONCILED',
+          result_code: state.last_error?.code || RESULT_CODES.TIMEOUT,
+          reason: 'Operator/Verifier retried after recovery state',
+          timestamp: recTs,
+        }).state;
+        writeStageState(dirs.scratchDir, args.stage, state);
+        appendEvent(dirs.scratchDir, {
+          run_id: state.run_id || runId,
+          stage: args.stage,
+          generation: state.generation,
+          revision: state.revision,
+          acting_role: config.seatRole || 'verifier',
+          event_type: 'RECOVERY_RECONCILED',
+          previous_state: prevName,
+          new_state: state.current_state,
+          result_code: state.last_error?.code || RESULT_CODES.TIMEOUT,
+          details: { reason: 'Entered retry from RECOVERY' },
+        });
+      }
+
+      const binding = computeInputBinding({
+        runId: state.run_id || runId,
+        stage: args.stage,
+        generation: state.generation || 1,
+        specSha256: state.spec_sha256 || null,
+        candidateCommitSha: resolvedSha,
+        baseCommitSha: state.base_commit_sha || baseCommitSha,
+        cumulativeTestDigests: latestCumul.digests,
+        verificationMode: harnessMeta.verificationMode,
+        challengeTrack: harnessMeta.challengeTrack,
+        harnessIdentity: harnessMeta.harnessIdentity,
+        harnessVersion: harnessMeta.harnessVersion,
+      });
+      const bDigest = bindingDigest(binding);
+
+      if (isProofValidForBinding(state, bDigest)) {
+        const cachedVerdict = state.verifications?.[verdictKey(resolvedSha, specTestsSha256)] || {};
+        return {
+          immediatePayload: {
+            ...cachedVerdict,
+            ok: true,
+            stage: args.stage,
+            commit_sha: resolvedSha,
+            spec_tests_sha256: specTestsSha256,
+            binding_digest: bDigest,
+            cached: true,
+            next_action: `Verification PASSED for Stage ${args.stage}! Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${resolvedSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`,
+          },
+        };
+      }
+
+      const existingVerdict = state.verifications?.[verdictKey(resolvedSha, specTestsSha256)];
+      if (
+        existingVerdict
+        && existingVerdict.ok === false
+        && existingVerdict.binding_digest === bDigest
+        && ['TEST_FAILURE', 'BUILD_FAILURE', 'HEALTH_FAILURE'].includes(existingVerdict.result_code || '')
+      ) {
+        return {
+          errorPayload: {
+            ok: false,
+            code: 'ALREADY_FAILED',
+            stage: args.stage,
+            commit_sha: resolvedSha,
+            spec_tests_sha256: specTestsSha256,
+            failure_phase: existingVerdict.failure_phase,
+            result_code: existingVerdict.result_code,
+            error: `ALREADY_FAILED: You already verified commit ${resolvedSha} against tests ${specTestsSha256} and it failed (${existingVerdict.failure_phase}). Do NOT call dfmcp_verify or dfmcp_seal again until Builder sends a NEW commit_sha or Spec-Auditor updates tests. Reply 'Done.' now and end your turn.`,
+            distilled_logs: existingVerdict.distilled_logs,
+          },
+        };
+      }
+
+      const attemptId = `att-${args.stage}-${crypto.randomUUID().slice(0, 12)}`;
+      const startTs = new Date().toISOString();
+      const prevStateName = state.current_state;
+      const started = transition(state, {
+        type: 'VERIFICATION_STARTED',
+        attempt_id: attemptId,
+        pid: process.pid,
+        phase: 'initializing',
+        remaining_budget_ms: budgets.total_ms,
+        budgets,
+        input_binding: binding,
+        binding_digest: bDigest,
+        timestamp: startTs,
+      }).state;
+      writeStageState(dirs.scratchDir, args.stage, started);
+
+      appendEvent(dirs.scratchDir, {
+        run_id: started.run_id || runId,
+        stage: args.stage,
+        generation: started.generation,
+        revision: started.revision,
+        acting_role: config.seatRole || 'verifier',
+        event_type: 'VERIFICATION_STARTED',
+        previous_state: prevStateName,
+        new_state: started.current_state,
+        verification_attempt_id: attemptId,
+        timestamp: startTs,
+        artifact_ids: {
+          commit_sha: resolvedSha,
+          spec_tests_sha256: specTestsSha256,
+          cumulative_test_digests: latestCumul.digests,
+          binding_digest: bDigest,
+        },
+        details: {
+          verification_mode: harnessMeta.verificationMode,
+          challenge_track: harnessMeta.challengeTrack,
+          harness_identity: harnessMeta.harnessIdentity,
+          harness_version: harnessMeta.harnessVersion,
+          budgets,
+          pid: process.pid,
+        },
+      });
+
+      return {
+        attemptId,
+        binding,
+        bindingDigest: bDigest,
+        suiteDirs: latestCumul.suiteDirs,
+        specTestsSha256,
+        startedAtMs: Date.now(),
+      };
+    });
+  } catch (err) {
+    return toolJsonResult({
+      ok: false,
+      code: err?.code || 'PRECONDITION_FAILED',
+      stage: args.stage,
+      commit_sha: resolvedSha,
+      error: err.message,
+    });
+  }
+
+  if (reservation.immediatePayload) {
+    return toolJsonResult(reservation.immediatePayload);
+  }
+  if (reservation.errorPayload) {
+    return toolJsonResult(reservation.errorPayload);
+  }
+
+  const { attemptId, bindingDigest: attemptBindingDigest, suiteDirs, specTestsSha256, startedAtMs } = reservation;
   const tmpWorktree = fs.mkdtempSync(path.join(os.tmpdir(), `df-verify-s${args.stage}-`));
   let isolatedRes = null;
   let officialRes = null;
+  let lastProgressAtMs = 0;
+
+  const updateHeartbeat = (progress) => {
+    const nowMs = Date.now();
+    // Avoid lock chatter on rapid test lines while still persisting key phase/test checkpoints.
+    if (!progress.progressed && nowMs - lastProgressAtMs < 2000) return;
+    lastProgressAtMs = nowMs;
+    try {
+      withStageStateLock(dirs.scratchDir, args.stage, () => {
+        const cur = readRawStageState(dirs.scratchDir, args.stage);
+        if (!cur || cur.current_state !== STAGE_STATES.VERIFYING || cur.active_verification?.attempt_id !== attemptId) {
+          return;
+        }
+        const ts = new Date(nowMs).toISOString();
+        const hb = transition(cur, {
+          type: 'VERIFICATION_HEARTBEAT',
+          attempt_id: attemptId,
+          phase: progress.phase,
+          current_suite: progress.currentSuite,
+          current_test: progress.currentTest,
+          elapsed_ms: progress.elapsedMs,
+          remaining_budget_ms: progress.remainingBudgetMs,
+          docker_resources: progress.dockerResources,
+          progressed: progress.progressed,
+          timestamp: ts,
+        }).state;
+        writeStageState(dirs.scratchDir, args.stage, hb);
+      });
+    } catch {
+      // Best-effort heartbeat update must not abort active verification.
+    }
+  };
 
   try {
     git(dirs.resultDir, ['worktree', 'add', '--detach', tmpWorktree, resolvedSha]);
@@ -930,20 +2048,45 @@ async function handleVerify(args, config) {
       stageDir,
       stage: args.stage,
       checksRootDir: dirs.checksDir,
+      suiteDirOverrides: suiteDirs,
+      buildTimeoutSec: config.buildTimeoutSec,
+      startTimeoutSec: config.startTimeoutSec,
+      healthTimeoutSec: config.healthTimeoutSec,
+      suiteTimeoutSec: config.suiteTimeoutSec,
+      totalTimeoutSec: config.totalVerifyTimeoutSec,
+      heartbeatIntervalMs: config.heartbeatIntervalMs,
+      onProgress: updateHeartbeat,
     });
 
-    if (isolatedRes.ok && config.track && config.harnessRoot) {
+    if (isolatedRes.ok && harnessMeta.verificationMode === 'official') {
+      const remSec = Math.max(
+        1,
+        Math.min(
+          config.officialTimeoutSec,
+          Math.floor((config.totalVerifyTimeoutSec * 1000 - (Date.now() - startedAtMs)) / 1000),
+        ),
+      );
       const outDir = path.join(
         dirs.logsDir,
         `harness-stage-${args.stage}-${resolvedSha.slice(0, 12)}-${Date.now()}`,
       );
+      updateHeartbeat({
+        phase: 'official_harness',
+        currentSuite: args.stage,
+        currentTest: null,
+        elapsedMs: Date.now() - startedAtMs,
+        remainingBudgetMs: remSec * 1000,
+        progressed: true,
+      });
       officialRes = await runOfficialHarnessGate({
         harnessRoot: config.harnessRoot,
         pythonBin: config.harnessPython || 'python3',
-        track: config.track,
+        track: harnessMeta.challengeTrack,
         resultDir: tmpWorktree,
         stage: args.stage,
         outDir,
+        healthTimeoutSec: config.healthTimeoutSec,
+        timeoutSec: remSec,
       });
     }
   } finally {
@@ -953,46 +2096,49 @@ async function handleVerify(args, config) {
     git(dirs.resultDir, ['worktree', 'prune'], { allowFail: true });
   }
 
-  const ok = Boolean(isolatedRes?.ok) && (officialRes ? Boolean(officialRes.ok) : true);
+  const durationMs = Date.now() - startedAtMs;
+  let rawResultCode = isolatedRes?.resultCode || GATE_RESULT_CODES.INFRASTRUCTURE_ERROR;
   let failurePhase = isolatedRes?.failurePhase || null;
-  if (isolatedRes?.ok && officialRes && !officialRes.ok) {
-    failurePhase = 'official_harness';
+  let failureError = isolatedRes?.error || '';
+  if (isolatedRes?.ok && officialRes) {
+    if (!officialRes.ok) {
+      rawResultCode = officialRes.resultCode || GATE_RESULT_CODES.TEST_FAILURE;
+      failurePhase = officialRes.timedOut ? 'official_harness_timeout' : 'official_harness';
+      failureError = officialRes.stderr || `Official harness run exited ${officialRes.exitCode} (claimed=${officialRes.claimedStage}, overshoot=${officialRes.overshoot})`;
+    } else {
+      rawResultCode = RESULT_CODES.PASS;
+    }
   }
 
-  let distilledLogs = '';
-  if (!ok) {
-    const textParts = [];
-    if (isolatedRes?.error) textParts.push(isolatedRes.error);
-    for (const suite of isolatedRes?.suites || []) {
-      if (!suite.passed) {
-        if (suite.stdout) textParts.push(suite.stdout);
-        if (suite.stderr) textParts.push(suite.stderr);
-      }
-    }
-    if (officialRes && !officialRes.ok) {
-      for (const stageLog of Object.values(officialRes.logsByStage || {})) {
-        if (stageLog) textParts.push(stageLog);
-      }
-      if (officialRes.stdout) textParts.push(officialRes.stdout);
-      if (officialRes.stderr) textParts.push(officialRes.stderr);
-    }
-    distilledLogs = distillFailureLogs({
-      text: textParts.join('\n'),
+  const diagnosis = rawResultCode === RESULT_CODES.PASS
+    ? null
+    : diagnoseFailure({
+      failurePhase,
+      resultCode: rawResultCode,
+      text: isolatedRes?.error || '',
       containerLogs: isolatedRes?.containerLogs || '',
+      suites: isolatedRes?.suites || [],
+      officialRes,
+      stage: args.stage,
+      commitSha: resolvedSha,
+      specTestsSha256,
+      error: failureError,
       maxLines: 25,
     });
-  }
 
   const suitesSummary = (isolatedRes?.suites || []).map((s) => ({
     stage: s.stage,
     passed: s.passed,
     exit_code: s.exitCode,
     duration_ms: s.durationMs,
+    timed_out: Boolean(s.timedOut),
   }));
 
   const officialSummary = officialRes
     ? {
       ok: officialRes.ok,
+      timed_out: Boolean(officialRes.timedOut),
+      result_code: officialRes.resultCode,
       exit_code: officialRes.exitCode,
       claimed_stage: officialRes.claimedStage,
       overshoot: officialRes.overshoot,
@@ -1000,37 +2146,149 @@ async function handleVerify(args, config) {
     }
     : null;
 
-  const verdictRecord = {
-    ok,
-    stage: args.stage,
-    commit_sha: resolvedSha,
-    spec_tests_sha256: specTestsSha256,
-    verified_at: new Date().toISOString(),
-    network_isolated: Boolean(isolatedRes?.networkIsolated),
-    health_ready_ms: isolatedRes?.healthReadyMs ?? null,
-    failure_phase: failurePhase,
-    suites: suitesSummary,
-    official_harness: officialSummary,
-    distilled_logs: distilledLogs,
-  };
+  const completed = withStageStateLock(dirs.scratchDir, args.stage, () => {
+    const latestState = loadNormalizedState(dirs, args.stage, harnessMeta);
+    if (!latestState || latestState.current_state !== STAGE_STATES.VERIFYING || latestState.active_verification?.attempt_id !== attemptId) {
+      return {
+        stale: true,
+        resultCode: RESULT_CODES.STALE_RESULT,
+        error: 'Verification completed after active verification slot was already superseded or reconciled.',
+      };
+    }
 
-  withStageStateLock(dirs.scratchDir, args.stage, () => {
-    const latestState = readStageState(dirs.scratchDir, args.stage) || state;
-    const verifications = latestState.verifications && typeof latestState.verifications === 'object'
-      ? { ...latestState.verifications }
-      : {};
-    verifications[verdictKey(resolvedSha, specTestsSha256)] = verdictRecord;
-    writeStageState(dirs.scratchDir, args.stage, {
-      ...latestState,
-      verifications,
+    const { digest: currentDigest } = buildCurrentBindingForState(dirs, latestState, harnessMeta);
+    const ts = new Date().toISOString();
+    const prevStateName = latestState.current_state;
+    const isStaleByBinding = latestState.active_verification.stale || currentDigest !== attemptBindingDigest;
+    const finalDiagnosis = isStaleByBinding
+      ? diagnoseFailure({
+        failurePhase: 'stale_inputs',
+        resultCode: RESULT_CODES.STALE_RESULT,
+        stage: args.stage,
+        commitSha: resolvedSha,
+        specTestsSha256,
+      })
+      : diagnosis;
+
+    const { state: nextState } = transition(latestState, {
+      type: 'VERIFICATION_COMPLETED',
+      attempt_id: attemptId,
+      result_code: rawResultCode,
+      current_binding_digest: currentDigest,
+      duration_ms: durationMs,
+      failure_phase: isStaleByBinding ? 'stale_inputs' : failurePhase,
+      network_isolated: Boolean(isolatedRes?.networkIsolated),
+      health_ready_ms: isolatedRes?.healthReadyMs ?? null,
+      suites: suitesSummary,
+      official_harness: officialSummary,
+      distilled_logs: finalDiagnosis?.distilled_logs || '',
+      error: finalDiagnosis?.recommended_action || failureError,
+      diagnosis: finalDiagnosis,
+      timestamp: ts,
     });
+    writeStageState(dirs.scratchDir, args.stage, nextState);
+
+    const lastHist = nextState.verification_history[nextState.verification_history.length - 1];
+    appendEvent(dirs.scratchDir, {
+      run_id: nextState.run_id || runId,
+      stage: args.stage,
+      generation: nextState.generation,
+      revision: nextState.revision,
+      acting_role: config.seatRole || 'verifier',
+      event_type: 'VERIFICATION_COMPLETED',
+      previous_state: prevStateName,
+      new_state: nextState.current_state,
+      result_code: lastHist.result_code,
+      verification_attempt_id: attemptId,
+      duration_ms: durationMs,
+      timestamp: ts,
+      artifact_ids: {
+        commit_sha: resolvedSha,
+        spec_tests_sha256: specTestsSha256,
+        binding_digest: attemptBindingDigest,
+        current_binding_digest: currentDigest,
+      },
+      details: {
+        stale: lastHist.stale,
+        raw_result_code: lastHist.raw_result_code,
+        failure_phase: lastHist.failure_phase,
+        health_ready_ms: lastHist.health_ready_ms,
+        network_isolated: lastHist.network_isolated,
+        diagnosis_category: finalDiagnosis?.category || null,
+      },
+    });
+
+    if (nextState.current_state === STAGE_STATES.NEEDS_FIX && nextState.consecutive_failure_count === 3) {
+      const escRes = transition(nextState, { type: 'ESCALATION_RECORDED', timestamp: ts }).state;
+      writeStageState(dirs.scratchDir, args.stage, escRes);
+      appendEvent(dirs.scratchDir, {
+        run_id: escRes.run_id || runId,
+        stage: args.stage,
+        generation: escRes.generation,
+        revision: escRes.revision,
+        acting_role: 'system',
+        event_type: 'ESCALATION_RECORDED',
+        previous_state: nextState.current_state,
+        new_state: escRes.current_state,
+        verification_attempt_id: attemptId,
+        timestamp: ts,
+        details: { consecutive_failures: escRes.consecutive_failure_count },
+      });
+    }
+
+    return {
+      stale: lastHist.stale,
+      resultCode: lastHist.result_code,
+      ok: lastHist.ok,
+      state: nextState,
+      diagnosis: finalDiagnosis,
+      record: lastHist,
+    };
   });
 
+  if (completed.stale || completed.resultCode === RESULT_CODES.STALE_RESULT) {
+    return toolJsonResult({
+      ok: false,
+      code: RESULT_CODES.STALE_RESULT,
+      result_code: RESULT_CODES.STALE_RESULT,
+      stale: true,
+      stage: args.stage,
+      attempt_id: attemptId,
+      commit_sha: resolvedSha,
+      spec_tests_sha256: specTestsSha256,
+      current_state: completed.state?.current_state,
+      latest_commit_sha: completed.state?.candidate_commit_sha || null,
+      current_spec_tests_sha256: completed.state?.spec_tests_sha256 || null,
+      error: completed.error || `STALE_RESULT: Inputs changed while verification ${attemptId} was running. Stale result discarded; re-run dfmcp_verify against current inputs.`,
+      next_action: `Do NOT seal stale commit ${resolvedSha}. Re-run dfmcp_verify(stage=${args.stage}, commit_sha="${completed.state?.candidate_commit_sha || resolvedSha}") against current inputs.`,
+    });
+  }
+
+  const ok = Boolean(completed.ok);
   return toolJsonResult({
-    ...verdictRecord,
+    ok,
+    ...(ok ? {} : { code: completed.resultCode }),
+    result_code: completed.resultCode,
+    stage: args.stage,
+    attempt_id: attemptId,
+    commit_sha: resolvedSha,
+    spec_tests_sha256: specTestsSha256,
+    binding_digest: attemptBindingDigest,
+    current_state: completed.state.current_state,
+    verified_at: completed.record.completed_at,
+    duration_ms: durationMs,
+    network_isolated: completed.record.network_isolated,
+    health_ready_ms: completed.record.health_ready_ms,
+    failure_phase: completed.record.failure_phase,
+    suites: suitesSummary,
+    official_harness: officialSummary,
+    diagnosis: completed.diagnosis,
+    distilled_logs: completed.diagnosis?.distilled_logs || '',
     next_action: ok
       ? `Verification PASSED for Stage ${args.stage}! Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${resolvedSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`
-      : `Verification FAILED (${failurePhase}) for Stage ${args.stage}! Immediately call jam_send to Builder's exact @handle with failure_phase="${failurePhase}" and the verbatim distilled_logs (or escalate to Coordinator on 3rd consecutive failure), then reply 'Done.'.`,
+      : completed.state.current_state === STAGE_STATES.RECOVERY
+        ? `Verification hit ${completed.resultCode} (${completed.record.failure_phase}) for Stage ${args.stage}. Docker resources cleaned up; retry dfmcp_verify or escalate if limit reached.`
+        : `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}) for Stage ${args.stage}! Immediately call jam_send to Builder's exact @handle with failure_phase="${completed.record.failure_phase}" and the verbatim distilled_logs (or escalate to Coordinator on 3rd consecutive failure), then reply 'Done.'.`,
   });
 }
 
@@ -1042,6 +2300,19 @@ async function handleSeal(args, config) {
 
   const runRoot = requireRunRoot(config, 'dfmcp_seal');
   const dirs = initRunDirectories({ runRoot });
+  const runId = path.basename(dirs.runRoot);
+
+  const harnessMeta = resolveHarnessMetadata(config);
+  if (!harnessMeta.ok) {
+    return toolJsonResult({
+      ok: false,
+      code: harnessMeta.code,
+      stage: args.stage,
+      commit_sha: args.commit_sha,
+      spec_tests_sha256: args.spec_tests_sha256,
+      error: harnessMeta.error,
+    });
+  }
 
   const resolvedSha = git(dirs.resultDir, ['rev-parse', '--verify', `${args.commit_sha}^{commit}`], {
     allowFail: true,
@@ -1057,35 +2328,146 @@ async function handleSeal(args, config) {
     });
   }
 
-  const state = readStageState(dirs.scratchDir, args.stage);
   const followUp = args.stage < 4
     ? `starts Stage ${args.stage + 1}`
     : 'confirms all stages are complete';
 
-  if (state?.sealed?.tag && (state.sealed.main_commit_sha || state.sealed.mainCommitSha)) {
-    const sealedMain = state.sealed.main_commit_sha || state.sealed.mainCommitSha;
-    const sealedCand = state.sealed.candidate_commit_sha || resolvedSha;
-    return toolJsonResult({
-      ok: true,
-      already_sealed: true,
-      stage: args.stage,
-      main_commit_sha: sealedMain,
-      candidate_commit_sha: sealedCand,
-      tag: state.sealed.tag,
-      next_action: `Stage ${args.stage} is ALREADY SEALED (${state.sealed.tag}, main=${sealedMain})! Do NOT seal again; send ONE jam_send to Coordinator's exact @handle if not already notified so Coordinator ${followUp}, then reply 'Done.'.`,
-    });
-  }
+  const sealPrep = withStageStateLock(dirs.scratchDir, args.stage, () => {
+    const state = loadNormalizedState(dirs, args.stage, harnessMeta);
+    if (!state) {
+      return { error: { ok: false, code: 'PROOF_REQUIRED', error: `No stage state found for Stage ${args.stage}.` } };
+    }
 
-  const record = state?.verifications?.[verdictKey(resolvedSha, args.spec_tests_sha256)];
-  if (!record || record.ok !== true) {
+    if (state.current_state === STAGE_STATES.SEALED || (state.sealed?.tag && (state.sealed.main_commit_sha || state.sealed.mainCommitSha))) {
+      const sealedMain = state.sealed.main_commit_sha || state.sealed.mainCommitSha;
+      const sealedCand = state.sealed.candidate_commit_sha || state.candidate_commit_sha;
+      if (sealedCand !== resolvedSha || state.sealed.spec_tests_sha256 !== args.spec_tests_sha256) {
+        return {
+          error: {
+            ok: false,
+            code: 'STAGE_SEALED',
+            error: `Stage ${args.stage} is already sealed (${state.sealed.tag}) for commit=${sealedCand}, tests=${state.sealed.spec_tests_sha256}; refusing to re-seal for (${resolvedSha}, ${args.spec_tests_sha256}).`,
+          },
+        };
+      }
+      appendEvent(dirs.scratchDir, {
+        run_id: state.run_id || runId,
+        stage: args.stage,
+        generation: state.generation,
+        revision: state.revision,
+        acting_role: config.seatRole || 'verifier',
+        event_type: 'STAGE_SEALED_IDEMPOTENT',
+        previous_state: state.current_state,
+        new_state: state.current_state,
+        artifact_ids: {
+          main_commit_sha: sealedMain,
+          candidate_commit_sha: sealedCand,
+          tag: state.sealed.tag,
+        },
+      });
+      return {
+        alreadySealed: true,
+        payload: {
+          ok: true,
+          already_sealed: true,
+          stage: args.stage,
+          main_commit_sha: sealedMain,
+          candidate_commit_sha: sealedCand,
+          tag: state.sealed.tag,
+          next_action: `Stage ${args.stage} is ALREADY SEALED (${state.sealed.tag}, main=${sealedMain})! Do NOT seal again; send ONE jam_send to Coordinator's exact @handle if not already notified so Coordinator ${followUp}, then reply 'Done.'.`,
+        },
+      };
+    }
+
+    const latestCumul = collectCumulativeSuites(dirs, args.stage);
+    if (!latestCumul.ok) {
+      return { error: { ok: false, code: latestCumul.code, error: latestCumul.error } };
+    }
+
+    if (state.candidate_commit_sha && state.candidate_commit_sha !== resolvedSha) {
+      return {
+        error: {
+          ok: false,
+          code: 'PROOF_REQUIRED',
+          error: `Outdated commit ${resolvedSha}; current candidate commit is ${state.candidate_commit_sha}.`,
+        },
+      };
+    }
+    if (state.spec_tests_sha256 !== args.spec_tests_sha256) {
+      return {
+        error: {
+          ok: false,
+          code: 'PROOF_REQUIRED',
+          error: `Test digest ${args.spec_tests_sha256} does not match currently registered tests ${state.spec_tests_sha256}.`,
+        },
+      };
+    }
+
+    const currentBinding = computeInputBinding({
+      runId: state.run_id || runId,
+      stage: args.stage,
+      generation: state.generation || 1,
+      specSha256: state.spec_sha256 || null,
+      candidateCommitSha: resolvedSha,
+      baseCommitSha: state.base_commit_sha || readStageMetadataFallback(dirs.scratchDir, args.stage).baseCommitSha || null,
+      cumulativeTestDigests: latestCumul.digests,
+      verificationMode: harnessMeta.verificationMode,
+      challengeTrack: harnessMeta.challengeTrack,
+      harnessIdentity: harnessMeta.harnessIdentity,
+      harnessVersion: harnessMeta.harnessVersion,
+    });
+    const currentDigest = bindingDigest(currentBinding);
+
+    if (!isProofValidForBinding(state, currentDigest)) {
+      return {
+        error: {
+          ok: false,
+          code: 'PROOF_REQUIRED',
+          error: `No valid passing dfmcp_verify proof matches ALL current inputs for Stage ${args.stage} (${resolvedSha}, ${args.spec_tests_sha256}). Run dfmcp_verify first.`,
+        },
+      };
+    }
+
+    if (state.current_state === STAGE_STATES.VERIFIED) {
+      const ts = new Date().toISOString();
+      const sealingState = transition(state, {
+        type: 'SEALING_STARTED',
+        binding: currentDigest,
+        timestamp: ts,
+      }).state;
+      writeStageState(dirs.scratchDir, args.stage, sealingState);
+      appendEvent(dirs.scratchDir, {
+        run_id: sealingState.run_id || runId,
+        stage: args.stage,
+        generation: sealingState.generation,
+        revision: sealingState.revision,
+        acting_role: config.seatRole || 'verifier',
+        event_type: 'SEALING_STARTED',
+        previous_state: state.current_state,
+        new_state: sealingState.current_state,
+        verification_attempt_id: state.valid_proof?.attempt_id || null,
+        timestamp: ts,
+        artifact_ids: {
+          candidate_commit_sha: resolvedSha,
+          spec_tests_sha256: args.spec_tests_sha256,
+          binding_digest: currentDigest,
+        },
+      });
+    }
+
+    return { proceed: true, bindingDigest: currentDigest };
+  });
+
+  if (sealPrep.error) {
     return toolJsonResult({
-      ok: false,
-      code: 'PROOF_REQUIRED',
+      ...sealPrep.error,
       stage: args.stage,
       commit_sha: resolvedSha,
       spec_tests_sha256: args.spec_tests_sha256,
-      error: `No passing dfmcp_verify record for exact pair (${resolvedSha}, ${args.spec_tests_sha256}).`,
     });
+  }
+  if (sealPrep.alreadySealed) {
+    return toolJsonResult(sealPrep.payload);
   }
 
   let sealed;
@@ -1097,11 +2479,38 @@ async function handleSeal(args, config) {
       commitSha: resolvedSha,
     });
   } catch (err) {
-    const msg = err?.message || String(err);
+    const msg = sanitizeSecrets(err?.message || String(err));
     const isHygiene = msg.includes('SEAL_HYGIENE_FAILED');
+    const code = isHygiene ? 'SEAL_HYGIENE_FAILED' : (msg.includes('TAG_EXISTS:') ? 'TAG_EXISTS' : 'SEAL_FAILED');
+    withStageStateLock(dirs.scratchDir, args.stage, () => {
+      const cur = loadNormalizedState(dirs, args.stage, harnessMeta);
+      if (cur && cur.current_state === STAGE_STATES.SEALING) {
+        const ts = new Date().toISOString();
+        const failed = transition(cur, {
+          type: 'SEALING_FAILED',
+          code,
+          error: msg,
+          timestamp: ts,
+        }).state;
+        writeStageState(dirs.scratchDir, args.stage, failed);
+        appendEvent(dirs.scratchDir, {
+          run_id: failed.run_id || runId,
+          stage: args.stage,
+          generation: failed.generation,
+          revision: failed.revision,
+          acting_role: config.seatRole || 'verifier',
+          event_type: 'SEALING_FAILED',
+          previous_state: STAGE_STATES.SEALING,
+          new_state: failed.current_state,
+          result_code: code,
+          timestamp: ts,
+          details: { code, error: msg },
+        });
+      }
+    });
     return toolJsonResult({
       ok: false,
-      code: isHygiene ? 'SEAL_HYGIENE_FAILED' : 'SEAL_FAILED',
+      code,
       stage: args.stage,
       commit_sha: resolvedSha,
       spec_tests_sha256: args.spec_tests_sha256,
@@ -1111,31 +2520,61 @@ async function handleSeal(args, config) {
   }
 
   withStageStateLock(dirs.scratchDir, args.stage, () => {
-    const latestState = readStageState(dirs.scratchDir, args.stage) || state || {};
-    writeStageState(dirs.scratchDir, args.stage, {
-      ...latestState,
-      sealed: {
-        mainCommitSha: sealed.mainCommitSha,
+    const cur = loadNormalizedState(dirs, args.stage, harnessMeta);
+    const ts = new Date().toISOString();
+    const prevName = cur?.current_state || STAGE_STATES.SEALING;
+    const finalState = cur?.current_state === STAGE_STATES.SEALING
+      ? transition(cur, {
+        type: 'STAGE_SEALED',
         main_commit_sha: sealed.mainCommitSha,
         candidate_commit_sha: sealed.candidateCommitSha,
         tag: sealed.tag,
         spec_tests_sha256: args.spec_tests_sha256,
-        sealed_at: new Date().toISOString(),
-      },
-    });
+        timestamp: ts,
+      }).state
+      : cur;
+
+    if (finalState) {
+      writeStageState(dirs.scratchDir, args.stage, finalState);
+      appendEvent(dirs.scratchDir, {
+        run_id: finalState.run_id || runId,
+        stage: args.stage,
+        generation: finalState.generation,
+        revision: finalState.revision,
+        acting_role: config.seatRole || 'verifier',
+        event_type: 'STAGE_SEALED',
+        previous_state: prevName,
+        new_state: STAGE_STATES.SEALED,
+        result_code: RESULT_CODES.PASS,
+        verification_attempt_id: finalState.sealed?.attempt_id || null,
+        timestamp: ts,
+        artifact_ids: {
+          main_commit_sha: sealed.mainCommitSha,
+          candidate_commit_sha: sealed.candidateCommitSha,
+          tag: sealed.tag,
+          spec_tests_sha256: args.spec_tests_sha256,
+          binding_digest: sealPrep.bindingDigest,
+        },
+        details: { recovered: Boolean(sealed.recovered) },
+      });
+    }
   });
 
-  const memoryPath = path.join(dirs.scratchDir, 'MEMORY.md');
-  const existingMemory = fs.existsSync(memoryPath)
-    ? fs.readFileSync(memoryPath, 'utf8')
-    : '# Dark Factory Memory\n\n';
-  const entry = `- Stage ${args.stage} sealed: main=${sealed.mainCommitSha.slice(0, 12)} candidate=${sealed.candidateCommitSha.slice(0, 12)} tag=${sealed.tag} tests=${args.spec_tests_sha256.slice(0, 12)} (${new Date().toISOString()})\n`;
-  const separator = existingMemory.endsWith('\n') || existingMemory.length === 0 ? '' : '\n';
-  atomicWriteFileSync(memoryPath, `${existingMemory}${separator}${entry}`);
+  // Idempotent MEMORY.md entry (deduplicates/replaces by stage cleanly via memory-channel).
+  const sealedNote = `main=${sealed.mainCommitSha.slice(0, 12)} tests=${args.spec_tests_sha256.slice(0, 12)}`;
+  appendStageMemory({
+    scratchDir: dirs.scratchDir,
+    stage: args.stage,
+    commitSha: sealed.candidateCommitSha,
+    tag: sealed.tag,
+    notes: sealedNote,
+  });
 
   return toolJsonResult({
     ok: true,
     stage: args.stage,
+    ...(sealed.recovered ? { recovered: true } : {}),
+    current_state: STAGE_STATES.SEALED,
     main_commit_sha: sealed.mainCommitSha,
     candidate_commit_sha: sealed.candidateCommitSha,
     tag: sealed.tag,
@@ -1143,10 +2582,211 @@ async function handleSeal(args, config) {
   });
 }
 
+function buildRoleScopedNextAction(state, role) {
+  if (!state) {
+    return role === 'coordinator' || role === 'all' || !role
+      ? 'Call dfmcp_prepare({ stage: 1, spec_text: "..." }) to begin Stage 1.'
+      : 'Wait for Coordinator to prepare Stage 1.';
+  }
+  const s = state.current_state;
+  if (s === STAGE_STATES.SEALED) {
+    return state.stage < 4
+      ? `Stage ${state.stage} is SEALED. Proceed to Stage ${state.stage + 1}.`
+      : 'All stages completed and sealed.';
+  }
+  if (s === STAGE_STATES.READY && (role === 'verifier' || role === 'all' || !role)) {
+    return `Both inputs ready. Run dfmcp_verify(stage=${state.stage}, commit_sha="${state.candidate_commit_sha}", spec_tests_sha256="${state.spec_tests_sha256}").`;
+  }
+  if (s === STAGE_STATES.VERIFIED && (role === 'verifier' || role === 'all' || !role)) {
+    return `Proof verified. Run dfmcp_seal(stage=${state.stage}, commit_sha="${state.candidate_commit_sha}", spec_tests_sha256="${state.spec_tests_sha256}").`;
+  }
+  if (s === STAGE_STATES.NEEDS_FIX && (role === 'builder' || role === 'all' || !role)) {
+    return `Fix reported failure inside stage-${state.stage}/ via dfmcp_write_file and commit via dfmcp_commit.`;
+  }
+  if (s === STAGE_STATES.VERIFYING && state.active_verification) {
+    return `Verification attempt ${state.active_verification.attempt_id} running in phase ${state.active_verification.phase}.`;
+  }
+  return `Current state is ${s}.`;
+}
+
+async function handleStatus(args, config) {
+  assertAllowedKeys(args, ['stage'], 'dfmcp_status');
+  if (args.stage !== undefined) {
+    assertStage(args.stage, 'dfmcp_status');
+  }
+
+  const runRoot = requireRunRoot(config, 'dfmcp_status');
+  const dirs = initRunDirectories({ runRoot });
+  const role = normalizeRole(config?.seatRole);
+
+  const stagesOverview = {};
+  let detectedActiveStage = null;
+  for (let s = 1; s <= 4; s += 1) {
+    const st = readRawStageState(dirs.scratchDir, s);
+    if (!st) continue;
+    stagesOverview[String(s)] = {
+      current_state: st.current_state || (st.sealed ? STAGE_STATES.SEALED : 'LEGACY'),
+      sealed: Boolean(st.sealed?.tag || st.current_state === STAGE_STATES.SEALED),
+      tag: st.sealed?.tag ?? null,
+    };
+    if (!stagesOverview[String(s)].sealed || detectedActiveStage === null) {
+      detectedActiveStage = s;
+    }
+  }
+
+  const targetStage = args.stage || detectedActiveStage || 1;
+  const st = readRawStageState(dirs.scratchDir, targetStage);
+  const specFile = persistedSpecPath(dirs.scratchDir, targetStage);
+  const specExists = fs.existsSync(specFile);
+
+  if (!st) {
+    return toolJsonResult({
+      ok: true,
+      run_id: path.basename(dirs.runRoot),
+      stage: targetStage,
+      current_state: null,
+      spec_available: specExists,
+      readiness: { candidate_ready: false, tests_ready: false, ready_to_verify: false },
+      allowed_actions: getAllowedActions(null, role),
+      next_action: buildRoleScopedNextAction(null, role),
+      stages_overview: stagesOverview,
+    });
+  }
+
+  const candidateReady = Boolean(st.candidate_commit_sha);
+  const testsReady = Boolean(st.spec_tests_sha256);
+  const lastError = st.last_error
+    ? {
+      code: st.last_error.code || null,
+      phase: st.last_error.phase || null,
+      message: sanitizeSecrets(st.last_error.message || ''),
+      at: st.last_error.at || null,
+    }
+    : null;
+
+  return toolJsonResult({
+    ok: true,
+    run_id: st.run_id || path.basename(dirs.runRoot),
+    stage: st.stage || targetStage,
+    generation: st.generation || 1,
+    revision: st.revision || 1,
+    current_state: st.current_state || STAGE_STATES.PREPARED,
+    spec_sha256: st.spec_sha256 || null,
+    spec_available: specExists,
+    readiness: {
+      candidate_ready: candidateReady,
+      tests_ready: testsReady,
+      ready_to_verify: candidateReady && testsReady,
+    },
+    artifacts: {
+      base_commit_sha: st.base_commit_sha || null,
+      candidate_commit_sha: st.candidate_commit_sha || null,
+      spec_tests_sha256: st.spec_tests_sha256 || null,
+      clauses_count: st.clauses_count || 0,
+      cumulative_test_digests: st.cumulative_test_digests || {},
+      sealed_tag: st.sealed?.tag || null,
+      main_commit_sha: st.sealed?.main_commit_sha || st.sealed?.mainCommitSha || null,
+      // Keep raw test file names hidden from Builder for strict blind isolation.
+      ...(role === 'spec-auditor' || role === 'verifier' || role === 'all' || !role
+        ? { test_files: st.test_files || [] }
+        : {}),
+    },
+    verification: {
+      valid_proof_binding_digest: st.valid_proof?.binding_digest || null,
+      active_verification: st.active_verification
+        ? {
+          attempt_id: st.active_verification.attempt_id,
+          phase: st.active_verification.phase,
+          current_suite: st.active_verification.current_suite,
+          current_test: st.active_verification.current_test,
+          elapsed_ms: st.active_verification.elapsed_ms,
+          remaining_budget_ms: st.active_verification.remaining_budget_ms,
+          last_heartbeat_at: st.active_verification.last_heartbeat_at,
+          stale: Boolean(st.active_verification.stale),
+        }
+        : null,
+      attempts: (st.verification_history || []).length,
+    },
+    retries: {
+      failure_count: st.failure_count || 0,
+      consecutive_failure_count: st.consecutive_failure_count || 0,
+      infrastructure_error_count: st.infrastructure_error_count || 0,
+      timeout_count: st.timeout_count || 0,
+      recovery_count: st.recovery_count || 0,
+      successful_recovery_count: st.successful_recovery_count || 0,
+    },
+    last_error: lastError,
+    allowed_actions: getAllowedActions(st, role),
+    next_action: buildRoleScopedNextAction(st, role),
+    stages_overview: stagesOverview,
+  });
+}
+
+async function handleReadSpec(args, config) {
+  assertAllowedKeys(args, ['stage', 'offset', 'limit'], 'dfmcp_read_spec');
+  assertStage(args.stage, 'dfmcp_read_spec');
+  const offset = args.offset === undefined ? 0 : args.offset;
+  const limit = args.limit === undefined ? 8192 : args.limit;
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new Error('dfmcp_read_spec: offset must be an integer >= 0');
+  }
+  if (!Number.isInteger(limit) || limit < 1 || limit > 65536) {
+    throw new Error('dfmcp_read_spec: limit must be an integer between 1 and 65536');
+  }
+
+  const runRoot = requireRunRoot(config, 'dfmcp_read_spec');
+  const dirs = initRunDirectories({ runRoot });
+  const specFile = persistedSpecPath(dirs.scratchDir, args.stage);
+  if (!fs.existsSync(specFile)) {
+    return toolJsonResult({
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      stage: args.stage,
+      error: `Specification for Stage ${args.stage} has not been persisted yet. Coordinator must call dfmcp_prepare(${args.stage}) first.`,
+    });
+  }
+
+  const fullText = fs.readFileSync(specFile, 'utf8');
+  const codePoints = Array.from(fullText);
+  const totalChars = codePoints.length;
+  const boundedOffset = Math.min(offset, totalChars);
+  const slice = codePoints.slice(boundedOffset, boundedOffset + limit);
+  const chunk = slice.join('');
+  const nextOffset = boundedOffset + slice.length;
+  const hasMore = nextOffset < totalChars;
+
+  return toolJsonResult({
+    ok: true,
+    stage: args.stage,
+    spec_sha256: sha256Hex(fullText),
+    total_chars: totalChars,
+    total_bytes: Buffer.byteLength(fullText, 'utf8'),
+    offset: boundedOffset,
+    limit,
+    returned_chars: slice.length,
+    has_more: hasMore,
+    next_offset: hasMore ? nextOffset : null,
+    content: chunk,
+  });
+}
+
 export async function handleToolCall(params, config) {
   const name = params?.name;
   const args = params?.arguments ?? {};
-  const role = String(config?.seatRole || '').trim().toLowerCase();
+  const role = normalizeRole(config?.seatRole);
+  const strict = isStrictRoleMode(config);
+
+  if (!isAuthorizedRole(role, strict)) {
+    return toolJsonResult({
+      ok: false,
+      code: 'ROLE_FORBIDDEN',
+      role: role || '(unset)',
+      tool: String(name),
+      allowed_tools: [],
+      error: `Seat role '${role || '(unset)'}' is unknown or unauthorized.`,
+    });
+  }
+
   if (role && role !== 'all' && ROLE_ALLOWED_TOOLS[role]) {
     if (!ROLE_ALLOWED_TOOLS[role].includes(name)) {
       return toolJsonResult({
@@ -1159,6 +2799,7 @@ export async function handleToolCall(params, config) {
       });
     }
   }
+
   switch (name) {
     case 'dfmcp_prepare':
       return handlePrepare(args, config);
@@ -1172,6 +2813,10 @@ export async function handleToolCall(params, config) {
       return handleVerify(args, config);
     case 'dfmcp_seal':
       return handleSeal(args, config);
+    case 'dfmcp_status':
+      return handleStatus(args, config);
+    case 'dfmcp_read_spec':
+      return handleReadSpec(args, config);
     default:
       throw new Error(`Unknown tool: ${String(name)}`);
   }
@@ -1240,7 +2885,9 @@ function startStdioServer() {
             break;
           }
           case 'tools/list': {
-            sendResult(msg.id, { tools: getToolsForRole(config.seatRole) });
+            sendResult(msg.id, {
+              tools: getToolsForRole(config.seatRole, { strictRoles: config.strictRoles }),
+            });
             break;
           }
           case 'tools/call': {
@@ -1256,10 +2903,10 @@ function startStdioServer() {
         if (msg.method === 'tools/call') {
           sendResult(msg.id, {
             isError: true,
-            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: err.message }) }],
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: sanitizeSecrets(err.message) }) }],
           });
         } else {
-          sendError(msg.id, -32603, err.message);
+          sendError(msg.id, -32603, sanitizeSecrets(err.message));
         }
       }
     } finally {
