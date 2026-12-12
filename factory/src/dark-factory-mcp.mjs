@@ -895,6 +895,15 @@ async function handlePrepare(args, config) {
   const persistedSpecText = hasPersistedSpec ? fs.readFileSync(persistedFile, 'utf8') : null;
 
   if (isOfficialMode) {
+    if (diskSpecText === null && persistedSpecText === null) {
+      return toolJsonResult({
+        ok: false,
+        code: 'OFFICIAL_SPEC_MISSING',
+        stage: args.stage,
+        track: config.track || null,
+        error: `OFFICIAL_SPEC_MISSING: Official track '${config.track || 'official'}' Stage ${args.stage} specification is missing on disk (neither ${cfgSpecPath || '--spec-dir'} nor ${persistedFile} exists). Refusing to accept arbitrary inline spec_text in official mode.`,
+      });
+    }
     if (hasInlineSpec) {
       const providedSha = sha256Hex(args.spec_text);
       if (diskSpecText !== null && sha256Hex(diskSpecText) !== providedSha) {

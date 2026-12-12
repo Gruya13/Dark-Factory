@@ -535,6 +535,7 @@ test('P0-3: v1 internal PASS state cannot satisfy v2 official mode cache or seal
       [
         '--run-root', runRoot,
         '--track', 'toy',
+        '--spec-dir', path.join(HARNESS_ROOT, 'challenges/toy/spec'),
         '--harness-root', HARNESS_ROOT,
         '--harness-python', path.join(HARNESS_ROOT, '.venv/bin/python'),
       ],
@@ -542,7 +543,7 @@ test('P0-3: v1 internal PASS state cannot satisfy v2 official mode cache or seal
     );
     const { resultDir, scratchDir } = initRunDirectories({ runRoot });
 
-    await callJson('dfmcp_prepare', { stage: 1, spec_text: '# Toy Stage 1\n' }, roleCfg(officialBaseCfg, 'coordinator'));
+    await callJson('dfmcp_prepare', { stage: 1 }, roleCfg(officialBaseCfg, 'coordinator'));
     await callJson('dfmcp_write_file', { stage: 1, path: 'server.py', content: validServerPy() }, roleCfg(officialBaseCfg, 'builder'));
     await callJson('dfmcp_write_file', { stage: 1, path: 'Dockerfile', content: 'FROM python:3.12-alpine\nCMD ["python","server.py"]\n' }, roleCfg(officialBaseCfg, 'builder'));
     await callJson('dfmcp_write_file', { stage: 1, path: 'RUN.md', content: '# Run\n' }, roleCfg(officialBaseCfg, 'builder'));
@@ -1062,6 +1063,37 @@ test('boundary: completed single-stage run refuses a second stage', async () => 
     assert.equal(fs.existsSync(path.join(scratchDir, 'stage-2-state.json')), false);
     assert.equal(fs.existsSync(path.join(worktreesDir, 'stage-2-builder')), false);
     assert.equal((await callJson('dfmcp_status', {}, coord)).run_complete, true);
+  } finally {
+    makeWritable(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('boundary: official prepare returns OFFICIAL_SPEC_MISSING when both source and persisted specs are missing', async () => {
+  const { tmpDir, runRoot } = makeTempRun('df-official-missing-');
+  try {
+    const missingSpecDir = path.join(tmpDir, 'missing-spec-dir');
+    const cfg = roleCfg(parseConfig([
+      '--run-root', runRoot,
+      '--strict-roles',
+      '--track', 'dispatch',
+      '--harness-root', HARNESS_ROOT,
+      '--spec-dir', missingSpecDir,
+      '--harness-python', path.join(HARNESS_ROOT, '.venv/bin/python'),
+    ], {}), 'coordinator');
+    assert.equal(cfg.verificationMode, 'official');
+
+    const res = await callJson('dfmcp_prepare', {
+      stage: 1,
+      spec_text: 'Arbitrary inline spec without source or persisted file.',
+    }, cfg);
+    assert.equal(res.ok, false, 'Arbitrary spec_text must not succeed when official specs are missing');
+    assert.equal(res.code, 'OFFICIAL_SPEC_MISSING');
+
+    const { scratchDir, worktreesDir } = initRunDirectories({ runRoot });
+    assert.equal(fs.existsSync(path.join(scratchDir, 'stage-1-state.json')), false);
+    assert.equal(fs.existsSync(path.join(scratchDir, 'specs', 'stage-1.md')), false);
+    assert.equal(fs.existsSync(path.join(worktreesDir, 'stage-1-builder')), false);
   } finally {
     makeWritable(tmpDir);
     fs.rmSync(tmpDir, { recursive: true, force: true });
