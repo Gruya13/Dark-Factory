@@ -56,14 +56,22 @@ function makeMinimalServiceDir(rootDir, serverLogLine = 'SERVER_BOOT_OK') {
 }
 
 function assertNoLeakedGateDockerResources() {
-  const containers = execFileSync('docker', ['ps', '-a', '--filter', 'name=df-svc-', '--format', '{{.Names}}'], {
+  const containers = execFileSync('docker', ['ps', '-a', '--format', '{{.Names}}'], {
     encoding: 'utf8',
-  }).trim();
+  })
+    .split('\n')
+    .filter((n) => /^(df-svc-|df-run-|df-probe-)/.test(n.trim()));
   const networks = execFileSync('docker', ['network', 'ls', '--filter', 'name=df-gate-', '--format', '{{.Name}}'], {
     encoding: 'utf8',
   }).trim();
-  assert.equal(containers, '');
+  const images = execFileSync('docker', ['images', '--format', '{{.Repository}}:{{.Tag}}'], {
+    encoding: 'utf8',
+  })
+    .split('\n')
+    .filter((n) => n.trim().startsWith('df-stage/'));
+  assert.deepEqual(containers, []);
   assert.equal(networks, '');
+  assert.deepEqual(images, []);
 }
 
 test('checkStageDockerPrerequisites catches missing Dockerfile, RUN.md, and nested .git', () => {
@@ -210,6 +218,41 @@ test('buildStageImage enforces --network=none by default and blocks outbound net
       () => buildStageImage(stageDir, { noCache: true }),
       /docker build failed/,
     );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runIsolatedServiceGate cleans up named runner, service, network, and image when a pytest suite times out', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-gate-timeout-'));
+  try {
+    const stageDir = makeMinimalServiceDir(tmpDir, 'BOOT_MARKER_TIMEOUT');
+    const checksRoot = path.join(tmpDir, 'checks');
+    fs.mkdirSync(path.join(checksRoot, 'stage-1'), { recursive: true });
+    fs.writeFileSync(
+      path.join(checksRoot, 'stage-1', 'test_hang.py'),
+      [
+        'import time',
+        'def test_slow_suite():',
+        '    time.sleep(20)',
+        '',
+      ].join('\n'),
+    );
+
+    const res = await runIsolatedServiceGate({
+      stageDir,
+      stage: 1,
+      checksRootDir: checksRoot,
+      healthTimeoutSec: 30,
+      suiteTimeoutSec: 2,
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.failurePhase, 'suites');
+    assert.equal(res.suites.length, 1);
+    assert.equal(res.suites[0].passed, false);
+    assert.equal(res.suites[0].exitCode, 124);
+    assertNoLeakedGateDockerResources();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

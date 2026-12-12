@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,6 +11,71 @@ export const DEFAULT_HEALTH_TIMEOUT_SEC = 60;
 export const DEFAULT_BUILD_TIMEOUT_SEC = 1800;
 export const DEFAULT_SUITE_TIMEOUT_SEC = 600;
 export const DEFAULT_RUNNER_IMAGE = 'df-harness-runner';
+
+const activeGateResources = new Map();
+const TERMINATION_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+const SIGNAL_CODES = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 };
+let signalHandlersAttached = false;
+
+function runDockerSync(args) {
+  try {
+    execFileSync('docker', args, { stdio: 'ignore', timeout: 10_000 });
+  } catch {
+    // Best-effort emergency cleanup during signal termination.
+  }
+}
+
+function cleanupAllActiveGatesSync() {
+  for (const entry of activeGateResources.values()) {
+    for (const runnerName of entry.runnerNames) {
+      runDockerSync(['rm', '-f', runnerName]);
+    }
+    for (const probeName of entry.probeNames) {
+      runDockerSync(['rm', '-f', probeName]);
+    }
+    if (entry.containerName) {
+      runDockerSync(['rm', '-f', entry.containerName]);
+    }
+    if (entry.networkName) {
+      runDockerSync(['network', 'rm', entry.networkName]);
+    }
+    if (entry.imageTag && !entry.keepImage) {
+      runDockerSync(['rmi', '-f', entry.imageTag]);
+    }
+  }
+  activeGateResources.clear();
+}
+
+function detachSignalHandlers() {
+  if (!signalHandlersAttached) return;
+  for (const sig of TERMINATION_SIGNALS) {
+    process.off(sig, onTerminationSignal);
+  }
+  signalHandlersAttached = false;
+}
+
+function onTerminationSignal(sig) {
+  cleanupAllActiveGatesSync();
+  detachSignalHandlers();
+  process.exit(128 + (SIGNAL_CODES[sig] || 15));
+}
+
+function registerGateResource(suffix, entry) {
+  activeGateResources.set(suffix, entry);
+  if (!signalHandlersAttached) {
+    for (const sig of TERMINATION_SIGNALS) {
+      process.on(sig, onTerminationSignal);
+    }
+    signalHandlersAttached = true;
+  }
+}
+
+function unregisterGateResource(suffix) {
+  activeGateResources.delete(suffix);
+  if (activeGateResources.size === 0) {
+    detachSignalHandlers();
+  }
+}
 
 function execCmd(command, args, { cwd, timeoutMs = 120_000, env } = {}) {
   return new Promise((resolve, reject) => {
@@ -139,16 +204,23 @@ async function getContainerLogs(containerName, tail = 80) {
   return `--- container logs (${containerName}) ---\n${proc.stdout}${proc.stderr}`;
 }
 
+async function forceRemoveContainer(containerName) {
+  await execCmd('docker', ['rm', '-f', containerName], { timeoutMs: 30_000 }).catch(() => {});
+}
+
 async function waitHealthyInsideNetwork({
   baseUrl,
   networkName,
   containerName,
   runnerImage,
   healthTimeoutSec,
+  suffix = 'health',
+  gateEntry = null,
 }) {
   const startedAt = Date.now();
   const deadline = startedAt + healthTimeoutSec * 1000;
   let lastError = 'no response';
+  let attempt = 0;
 
   const probeScript = [
     'import httpx, sys',
@@ -164,11 +236,28 @@ async function waitHealthyInsideNetwork({
     if (!(await isContainerRunning(containerName))) {
       throw new Error(`Container ${containerName} exited before becoming healthy`);
     }
-    const probe = await execCmd(
-      'docker',
-      ['run', '--rm', '--network', networkName, runnerImage, 'python', '-c', probeScript],
-      { timeoutMs: 15_000 },
-    );
+    attempt += 1;
+    const probeName = `df-probe-${suffix}-h${attempt}`;
+    gateEntry?.probeNames.add(probeName);
+    let probe;
+    try {
+      probe = await execCmd(
+        'docker',
+        [
+          'run', '--rm',
+          '--name', probeName,
+          '--label', 'df.gate=1',
+          '--label', `df.gate.suffix=${suffix}`,
+          '--network', networkName,
+          runnerImage,
+          'python', '-c', probeScript,
+        ],
+        { timeoutMs: 15_000 },
+      );
+    } finally {
+      await forceRemoveContainer(probeName);
+      gateEntry?.probeNames.delete(probeName);
+    }
     if (probe.exitCode === 0) {
       return Date.now() - startedAt;
     }
@@ -179,7 +268,7 @@ async function waitHealthyInsideNetwork({
   throw new Error(`Service failed health check at ${baseUrl}/health within ${healthTimeoutSec}s (last: ${lastError})`);
 }
 
-async function probeOutboundBlocked({ networkName, runnerImage }) {
+async function probeOutboundBlocked({ networkName, runnerImage, suffix = 'net', gateEntry = null }) {
   const probeScript = [
     'import socket, sys',
     'try:',
@@ -190,12 +279,27 @@ async function probeOutboundBlocked({ networkName, runnerImage }) {
     '    sys.exit(0)',
   ].join('\n');
 
-  const proc = await execCmd(
-    'docker',
-    ['run', '--rm', '--network', networkName, runnerImage, 'python', '-c', probeScript],
-    { timeoutMs: 15_000 },
-  );
-  return proc.exitCode === 0;
+  const probeName = `df-probe-${suffix}-net`;
+  gateEntry?.probeNames.add(probeName);
+  try {
+    const proc = await execCmd(
+      'docker',
+      [
+        'run', '--rm',
+        '--name', probeName,
+        '--label', 'df.gate=1',
+        '--label', `df.gate.suffix=${suffix}`,
+        '--network', networkName,
+        runnerImage,
+        'python', '-c', probeScript,
+      ],
+      { timeoutMs: 15_000 },
+    );
+    return proc.exitCode === 0;
+  } finally {
+    await forceRemoveContainer(probeName);
+    gateEntry?.probeNames.delete(probeName);
+  }
 }
 
 function resolveStageCheckDir(checksRootDir, stageNum) {
@@ -277,14 +381,25 @@ export async function runIsolatedServiceGate({
   }
 
   const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 12);
+  const plannedImageTag = `df-stage/${suffix}`;
   const networkName = `df-gate-${suffix}`;
   const containerName = `df-svc-${suffix}`;
   const baseUrl = `http://${containerName}:${port}`;
 
-  let imageTag = null;
+  let imageTag = plannedImageTag;
   let networkCreated = false;
   let containerCreated = false;
   let pluginDir = null;
+
+  const gateEntry = {
+    containerName: null,
+    runnerNames: new Set(),
+    probeNames: new Set(),
+    networkName: null,
+    imageTag: plannedImageTag,
+    keepImage,
+  };
+  registerGateResource(suffix, gateEntry);
 
   const result = {
     ok: false,
@@ -300,7 +415,7 @@ export async function runIsolatedServiceGate({
 
   try {
     try {
-      const built = await buildStageImage(stageDir, { noCache, pull });
+      const built = await buildStageImage(stageDir, { tag: plannedImageTag, noCache, pull });
       imageTag = built.imageTag;
     } catch (err) {
       result.failurePhase = 'build';
@@ -315,10 +430,13 @@ export async function runIsolatedServiceGate({
       return result;
     }
     networkCreated = true;
+    gateEntry.networkName = networkName;
 
     const runArgs = [
       'run', '-d',
       '--name', containerName,
+      '--label', 'df.gate=1',
+      '--label', `df.gate.suffix=${suffix}`,
       '--cpus', String(cpus),
       '--memory', String(memory),
       '--network', networkName,
@@ -329,6 +447,7 @@ export async function runIsolatedServiceGate({
     }
     runArgs.push(imageTag);
 
+    gateEntry.containerName = containerName;
     const runProc = await execCmd('docker', runArgs, { timeoutMs: 60_000 });
     if (runProc.exitCode !== 0) {
       result.failurePhase = 'start';
@@ -344,6 +463,8 @@ export async function runIsolatedServiceGate({
         containerName,
         runnerImage,
         healthTimeoutSec,
+        suffix,
+        gateEntry,
       });
     } catch (err) {
       result.failurePhase = 'health';
@@ -352,7 +473,7 @@ export async function runIsolatedServiceGate({
     }
 
     if (verifyNoInternet) {
-      result.networkIsolated = await probeOutboundBlocked({ networkName, runnerImage });
+      result.networkIsolated = await probeOutboundBlocked({ networkName, runnerImage, suffix, gateEntry });
       if (!result.networkIsolated) {
         result.failurePhase = 'network';
         result.error = 'Internal Docker network allowed outbound connection unexpectedly';
@@ -365,24 +486,41 @@ export async function runIsolatedServiceGate({
       const suiteDir = resolveStageCheckDir(checksRootDir, k);
       if (!suiteDir) continue;
       const t0 = Date.now();
-      const proc = await execCmd(
-        'docker',
-        [
-          'run', '--rm',
-          '--network', networkName,
-          '-v', `${suiteDir}:/tests:ro`,
-          '-v', `${pluginDir}:/df_plugin:ro`,
-          '-e', 'PYTHONPATH=/df_plugin',
-          '-e', `BASE_URL=${baseUrl}`,
-          '-e', 'PYTHONDONTWRITEBYTECODE=1',
-          '-e', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD=1',
-          '-e', 'COLUMNS=200',
-          '-w', '/tests',
-          runnerImage,
-          'python', '-m', 'pytest', '-p', 'df_gate_plugin', '-q', '--base-url', baseUrl, '.',
-        ],
-        { timeoutMs: suiteTimeoutSec * 1000 },
-      );
+      const runnerName = `df-run-${suffix}-s${k}`;
+      gateEntry.runnerNames.add(runnerName);
+      let proc;
+      try {
+        proc = await execCmd(
+          'docker',
+          [
+            'run', '--rm',
+            '--name', runnerName,
+            '--label', 'df.gate=1',
+            '--label', `df.gate.suffix=${suffix}`,
+            '--network', networkName,
+            '-v', `${suiteDir}:/tests:ro`,
+            '-v', `${pluginDir}:/df_plugin:ro`,
+            '-e', 'PYTHONPATH=/df_plugin',
+            '-e', `BASE_URL=${baseUrl}`,
+            '-e', 'PYTHONDONTWRITEBYTECODE=1',
+            '-e', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD=1',
+            '-e', 'COLUMNS=200',
+            '-w', '/tests',
+            runnerImage,
+            'python', '-m', 'pytest', '-p', 'df_gate_plugin', '-q', '--base-url', baseUrl, '.',
+          ],
+          { timeoutMs: suiteTimeoutSec * 1000 },
+        );
+      } catch (err) {
+        proc = {
+          exitCode: err.timedOut ? 124 : 1,
+          stdout: err.stdout || '',
+          stderr: [err.stderr || '', err.message].filter(Boolean).join('\n'),
+        };
+      } finally {
+        await forceRemoveContainer(runnerName);
+        gateEntry.runnerNames.delete(runnerName);
+      }
       const suiteRes = {
         stage: k,
         suiteDir,
@@ -402,15 +540,21 @@ export async function runIsolatedServiceGate({
     result.ok = result.failurePhase === null;
     return result;
   } finally {
+    for (const runnerName of gateEntry.runnerNames) {
+      await forceRemoveContainer(runnerName);
+    }
+    for (const probeName of gateEntry.probeNames) {
+      await forceRemoveContainer(probeName);
+    }
     if (containerCreated) {
       try {
         result.containerLogs = await getContainerLogs(containerName);
       } catch {
         // Ignore log capture errors during teardown.
       }
-      await execCmd('docker', ['rm', '-f', containerName], { timeoutMs: 30_000 }).catch(() => {});
     }
-    if (networkCreated) {
+    await forceRemoveContainer(containerName);
+    if (networkCreated || gateEntry.networkName) {
       await execCmd('docker', ['network', 'rm', networkName], { timeoutMs: 30_000 }).catch(() => {});
     }
     if (imageTag && !keepImage) {
@@ -419,6 +563,7 @@ export async function runIsolatedServiceGate({
     if (pluginDir) {
       fs.rmSync(pluginDir, { recursive: true, force: true });
     }
+    unregisterGateResource(suffix);
   }
 }
 
