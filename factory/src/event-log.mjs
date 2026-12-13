@@ -239,7 +239,7 @@ export function replayEventLog({ eventsPath, strict = false } = {}) {
     }
 
     const stage = ev.stage;
-    if (!Number.isInteger(stage) || stage < 1 || stage > 4) continue;
+    if (!Number.isInteger(stage) || stage < 1 || stage > 8) continue;
     const key = String(stage);
 
     try {

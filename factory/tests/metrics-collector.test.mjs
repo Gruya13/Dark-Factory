@@ -138,3 +138,69 @@ test('collectRunMetrics supports dark-factory-mcp snake_case schema and MEMORY.m
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('collectRunMetrics separates confirmed auditor catches from test-defect failures and ambiguous failures', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-metrics-attr-'));
+  const scratchDir = path.join(tmpDir, 'scratch');
+  fs.mkdirSync(path.join(scratchDir, 'logs'), { recursive: true });
+
+  try {
+    // Stage 1: genuine service bug caught (commit changed, same tests).
+    fs.writeFileSync(
+      path.join(scratchDir, 'stage-1-state.json'),
+      JSON.stringify({
+        stage: 1,
+        verifications: {
+          'c1a::t1': { ok: false, failure_phase: 'suites' },
+          'c1b::t1': { ok: true, failure_phase: null },
+        },
+        sealed: { main_commit_sha: 'm1', tag: 'stage-1-green' },
+      }),
+    );
+
+    // Stage 2: test defect fixed by Spec-Auditor (same commit, tests changed) — mirrors ledger Stage 2 / Ticket Drop Stage 1.
+    fs.writeFileSync(
+      path.join(scratchDir, 'stage-2-state.json'),
+      JSON.stringify({
+        stage: 2,
+        verifications: {
+          '3e6a6e0::d5d59692': { ok: false, failure_phase: 'suites' },
+          '3e6a6e0::16b2d61e': { ok: true, failure_phase: null },
+        },
+        sealed: { main_commit_sha: 'm2', tag: 'stage-2-green' },
+      }),
+    );
+
+    // Stage 4: both commit and tests changed before passing — mirrors ledger Stage 4.
+    fs.writeFileSync(
+      path.join(scratchDir, 'stage-4-state.json'),
+      JSON.stringify({
+        stage: 4,
+        verifications: {
+          'b6cfc6a::a8fc04c6': { ok: false, failure_phase: 'suites' },
+          'eaa48b7::801924a5': { ok: true, failure_phase: null },
+        },
+        sealed: { main_commit_sha: 'm4', tag: 'stage-4-green' },
+      }),
+    );
+
+    const { metrics } = collectRunMetrics({ scratchDir, runId: 'attr-run' });
+    assert.equal(metrics.totalAuditorCatches, 1);
+    assert.equal(metrics.totalTestDefectFailures, 1);
+    assert.equal(metrics.totalAmbiguousSuiteFailures, 1);
+
+    assert.equal(metrics.stages['1'].auditorCatches, 1);
+    assert.equal(metrics.stages['1'].testDefectFailures, 0);
+    assert.equal(metrics.stages['1'].ambiguousSuiteFailures, 0);
+
+    assert.equal(metrics.stages['2'].auditorCatches, 0);
+    assert.equal(metrics.stages['2'].testDefectFailures, 1);
+    assert.equal(metrics.stages['2'].ambiguousSuiteFailures, 0);
+
+    assert.equal(metrics.stages['4'].auditorCatches, 0);
+    assert.equal(metrics.stages['4'].testDefectFailures, 0);
+    assert.equal(metrics.stages['4'].ambiguousSuiteFailures, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

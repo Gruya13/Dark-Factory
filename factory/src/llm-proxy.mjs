@@ -930,6 +930,7 @@ export function createLlmProxyServer({
   port = 8080,
 } = {}) {
   let latestConfig = config;
+  let activeUsageLogPath = usageLogPath ? path.resolve(usageLogPath) : null;
   const limiters = new Map();
 
   function getLimiter(key, maxConcurrency) {
@@ -1063,7 +1064,29 @@ export function createLlmProxyServer({
     if (req.method === 'GET' && pathname === '/health') {
       const models = Object.keys(cfg?.models || {}).filter((k) => k !== '*');
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', models }));
+      res.end(JSON.stringify({ status: 'ok', models, usageLogPath: activeUsageLogPath }));
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/admin/usage-log') {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+        return;
+      }
+      const nextPath = typeof body?.usageLogPath === 'string' ? body.usageLogPath.trim() : '';
+      if (!nextPath || !nextPath.endsWith('.jsonl')) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'usageLogPath must be a non-empty .jsonl file path' }));
+        return;
+      }
+      activeUsageLogPath = path.resolve(nextPath);
+      fs.mkdirSync(path.dirname(activeUsageLogPath), { recursive: true });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, usageLogPath: activeUsageLogPath }));
       return;
     }
 
@@ -1103,7 +1126,7 @@ export function createLlmProxyServer({
       try {
         const result = await invokeWithFailover(route, requestedModel, body, incomingMode);
         const usage = extractUsageSummary(result.payload);
-        appendUsageRecord(usageLogPath, {
+        appendUsageRecord(activeUsageLogPath, {
           timestamp: new Date().toISOString(),
           requestId,
           requestedModel,
@@ -1130,7 +1153,7 @@ export function createLlmProxyServer({
         res.end(JSON.stringify(result.payload));
       } catch (err) {
         const status = err.status || 502;
-        appendUsageRecord(usageLogPath, {
+        appendUsageRecord(activeUsageLogPath, {
           timestamp: new Date().toISOString(),
           requestId,
           requestedModel,

@@ -40,12 +40,30 @@ import {
   verdictKey,
 } from './stage-state-machine.mjs';
 import { appendEvent } from './event-log.mjs';
+import {
+  loadSpecManifest,
+  specManifestPath,
+  specTextMatchesCanonical,
+  validateStageAgainstManifest,
+} from './spec-manifest.mjs';
 
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const SERVER_INFO = { name: 'dark-factory-mcp', version: '0.2.0' };
 const DEFAULT_MAX_RECOVERIES = 3;
 const DEFAULT_MAX_STAGES = 4;
+const MAX_ALLOWED_STAGE = 8;
 const activeSeals = new Set();
+
+export const AUDITOR_GATE_CONTRACT = Object.freeze({
+  execution_model: 'single_shared_container_no_restart',
+  rules: [
+    'One shared service container is started for the entire internal gate verification run; cumulative suites stage-1..stage-N run sequentially against that same running instance.',
+    'No automatic container restart or SIGKILL happens between tests or between stage suites in internal mode (official harness tracks that test restart/SIGKILL handle it separately via harness/control.py); never block waiting on an external restart hook.',
+    'Every test must be self-contained and state-independent: use unique identifiers per test and never assume an empty store or fresh process from earlier tests or earlier stage suites.',
+    'Never assume an undocumented /reset endpoint unless explicitly defined in the specification.',
+    'Use synchronous def test_* functions with httpx.Client (.status_code, never .status) and explicit assertions (no pytest.skip or swallowed exceptions).',
+  ],
+});
 
 export const TOOLS = [
   {
@@ -57,7 +75,7 @@ export const TOOLS = [
         stage: {
           type: 'integer',
           minimum: 1,
-          maximum: 4,
+          maximum: 8,
           description: 'Stage number (1..4).',
         },
         spec_text: {
@@ -79,7 +97,7 @@ export const TOOLS = [
         stage: {
           type: 'integer',
           minimum: 1,
-          maximum: 4,
+          maximum: 8,
           description: 'Stage number (1..4).',
         },
         path: {
@@ -106,7 +124,7 @@ export const TOOLS = [
         stage: {
           type: 'integer',
           minimum: 1,
-          maximum: 4,
+          maximum: 8,
           description: 'Stage number (1..4).',
         },
         summary: {
@@ -128,7 +146,7 @@ export const TOOLS = [
         stage: {
           type: 'integer',
           minimum: 1,
-          maximum: 4,
+          maximum: 8,
           description: 'Stage number (1..4).',
         },
         clauses_count: {
@@ -150,7 +168,7 @@ export const TOOLS = [
         stage: {
           type: 'integer',
           minimum: 1,
-          maximum: 4,
+          maximum: 8,
           description: 'Stage number (1..4).',
         },
         commit_sha: {
@@ -177,7 +195,7 @@ export const TOOLS = [
         stage: {
           type: 'integer',
           minimum: 1,
-          maximum: 4,
+          maximum: 8,
           description: 'Stage number (1..4).',
         },
         commit_sha: {
@@ -204,7 +222,7 @@ export const TOOLS = [
         stage: {
           type: 'integer',
           minimum: 1,
-          maximum: 4,
+          maximum: 8,
           description: 'Optional stage number (1..4); defaults to active or highest prepared stage.',
         },
       },
@@ -220,7 +238,7 @@ export const TOOLS = [
         stage: {
           type: 'integer',
           minimum: 1,
-          maximum: 4,
+          maximum: 8,
           description: 'Stage number (1..4).',
         },
         offset: {
@@ -301,14 +319,17 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     totalVerifyTimeoutSec: parsePositiveInt(env.DF_VERIFY_TIMEOUT_SEC, DEFAULT_TOTAL_VERIFY_TIMEOUT_SEC),
     heartbeatIntervalMs: parsePositiveInt(env.DF_HEARTBEAT_INTERVAL_MS, DEFAULT_HEARTBEAT_INTERVAL_MS),
     maxRecoveries: parsePositiveInt(env.DF_MAX_RECOVERIES, DEFAULT_MAX_RECOVERIES),
-    maxStages: Math.min(4, Math.max(1, parsePositiveInt(env.DF_MAX_STAGES, DEFAULT_MAX_STAGES))),
+    maxStages: Math.min(MAX_ALLOWED_STAGE, Math.max(1, parsePositiveInt(env.DF_MAX_STAGES, DEFAULT_MAX_STAGES))),
     strictRoles: env.DF_STRICT_ROLES === '1' || env.NODE_ENV === 'production',
+    specManifest: env.DF_SPEC_MANIFEST || '',
+    allowInlineSpec: env.DF_ALLOW_INLINE_SPEC === '1',
   };
 
   const flagMap = {
     '--run-root': 'runRoot',
     '--scaffold-dir': 'scaffoldDir',
     '--spec-dir': 'specDir',
+    '--spec-manifest': 'specManifest',
     '--track': 'track',
     '--harness-root': 'harnessRoot',
     '--harness-python': 'harnessPython',
@@ -343,6 +364,10 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
       cfg.strictRoles = true;
       continue;
     }
+    if (arg === '--allow-inline-spec') {
+      cfg.allowInlineSpec = true;
+      continue;
+    }
     const eqIdx = arg.indexOf('=');
     if (eqIdx !== -1) {
       const flag = arg.slice(0, eqIdx);
@@ -360,7 +385,7 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
   }
 
   cfg.seatRole = normalizeRole(cfg.seatRole);
-  cfg.maxStages = Math.min(4, Math.max(1, parsePositiveInt(cfg.maxStages, DEFAULT_MAX_STAGES)));
+  cfg.maxStages = Math.min(MAX_ALLOWED_STAGE, Math.max(1, parsePositiveInt(cfg.maxStages, DEFAULT_MAX_STAGES)));
   if (!cfg.verificationMode) {
     cfg.verificationMode = cfg.track ? 'official' : 'internal';
   }
@@ -433,8 +458,8 @@ function assertAllowedKeys(args, allowedKeys, toolName) {
 }
 
 function assertStage(stage, toolName) {
-  if (!Number.isInteger(stage) || stage < 1 || stage > 4) {
-    throw new Error(`${toolName}: stage must be an integer between 1 and 4`);
+  if (!Number.isInteger(stage) || stage < 1 || stage > MAX_ALLOWED_STAGE) {
+    throw new Error(`${toolName}: stage must be an integer between 1 and ${MAX_ALLOWED_STAGE}`);
   }
 }
 
@@ -477,10 +502,19 @@ function withStageStateLock(scratchDir, stage, fn) {
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
       try {
-        const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > 30_000) {
-          fs.rmSync(lockPath, { force: true });
-          continue;
+        const rawPid = fs.readFileSync(lockPath, 'utf8').trim();
+        const ownerPid = Number.parseInt(rawPid, 10);
+        if (Number.isInteger(ownerPid) && ownerPid > 0) {
+          if (!isPidAlive(ownerPid)) {
+            fs.rmSync(lockPath, { force: true });
+            continue;
+          }
+        } else {
+          const stat = fs.statSync(lockPath);
+          if (Date.now() - stat.mtimeMs > 30_000) {
+            fs.rmSync(lockPath, { force: true });
+            continue;
+          }
         }
       } catch {
         continue;
@@ -764,10 +798,159 @@ function checkPreviousStageSealed(dirs, stage) {
 
 function syncSpecCopies(dirs, stage, specContentExact, auditorSpecPath, worktreeSpecPath) {
   const canonicalPath = persistedSpecPath(dirs.scratchDir, stage);
-  atomicWriteFileSync(canonicalPath, specContentExact);
+  const expectedSha = sha256Hex(specContentExact);
+  const existingCanonicalSha = fs.existsSync(canonicalPath) && fs.statSync(canonicalPath).isFile()
+    ? sha256Hex(fs.readFileSync(canonicalPath, 'utf8'))
+    : null;
+  if (existingCanonicalSha !== expectedSha) {
+    atomicWriteFileSync(canonicalPath, specContentExact);
+  }
   atomicWriteFileSync(auditorSpecPath, specContentExact);
   atomicWriteFileSync(worktreeSpecPath, specContentExact);
   return canonicalPath;
+}
+
+function isSpecLockedMode(config, dirs) {
+  if (!config || config.allowInlineSpec) return false;
+  const autoManifest = dirs ? specManifestPath(dirs.scratchDir) : null;
+  const hasAutoManifest = Boolean(autoManifest && fs.existsSync(autoManifest) && fs.statSync(autoManifest).isFile());
+  return Boolean(
+    config.specManifest
+    || hasAutoManifest
+    || config.verificationMode === 'official'
+    || config.track
+    || config.specDir,
+  );
+}
+
+function checkLockedSpecForStage({
+  config,
+  dirs,
+  stage,
+  specText = null,
+  expectedSha256 = null,
+  requireExpectedSha256 = false,
+}) {
+  const isOfficialMode = config.verificationMode === 'official' || Boolean(config.track);
+  const explicitManifest = config.specManifest ? path.resolve(config.specManifest) : null;
+  const autoManifest = specManifestPath(dirs.scratchDir);
+  const hasAutoManifest = fs.existsSync(autoManifest) && fs.statSync(autoManifest).isFile();
+
+  if (config.allowInlineSpec && (explicitManifest || isOfficialMode)) {
+    return {
+      ok: false,
+      code: 'SPEC_CONFLICT',
+      stage,
+      error: 'SPEC_CONFLICT: --allow-inline-spec cannot be combined with official track mode or --spec-manifest.',
+    };
+  }
+
+  const manifestFile = explicitManifest || (!config.allowInlineSpec && hasAutoManifest ? autoManifest : null);
+  if (manifestFile) {
+    const loaded = loadSpecManifest(manifestFile);
+    if (!loaded.ok) {
+      const code = isOfficialMode && loaded.code === 'SPEC_SOURCE_MISSING'
+        ? 'OFFICIAL_SPEC_MISSING'
+        : loaded.code;
+      return { ok: false, code, stage, error: loaded.error };
+    }
+    return validateStageAgainstManifest({
+      manifest: loaded.manifest,
+      scratchDir: dirs.scratchDir,
+      specDir: config.specDir || loaded.manifest.spec_dir || null,
+      stage,
+      expectedSha256,
+      requireExpectedSha256,
+      specText,
+      requireOfficial: isOfficialMode,
+    });
+  }
+
+  if (!config.allowInlineSpec && (isOfficialMode || config.specDir)) {
+    const cfgSpecPath = config.specDir
+      ? path.join(path.resolve(config.specDir), `stage-${stage}.md`)
+      : null;
+    const hasDiskSpec = Boolean(cfgSpecPath && fs.existsSync(cfgSpecPath) && fs.statSync(cfgSpecPath).isFile());
+    const persistedFile = persistedSpecPath(dirs.scratchDir, stage);
+    const hasPersistedSpec = Boolean(fs.existsSync(persistedFile) && fs.statSync(persistedFile).isFile());
+    const diskSpecText = hasDiskSpec ? fs.readFileSync(cfgSpecPath, 'utf8') : null;
+    const persistedSpecText = hasPersistedSpec ? fs.readFileSync(persistedFile, 'utf8') : null;
+
+    if (diskSpecText === null && persistedSpecText === null) {
+      const missingCode = isOfficialMode ? 'OFFICIAL_SPEC_MISSING' : 'SPEC_SOURCE_MISSING';
+      return {
+        ok: false,
+        code: missingCode,
+        stage,
+        track: config.track || null,
+        error: isOfficialMode
+          ? `OFFICIAL_SPEC_MISSING: Official track '${config.track || 'official'}' Stage ${stage} specification is missing on disk (neither ${cfgSpecPath || '--spec-dir'} nor ${persistedFile} exists). Refusing to accept arbitrary inline spec_text in official mode.`
+          : `SPEC_SOURCE_MISSING: Locked Stage ${stage} specification is missing on disk (neither ${cfgSpecPath || '--spec-dir'} nor ${persistedFile} exists). Pass --allow-inline-spec for ad-hoc inline runs.`,
+      };
+    }
+
+    const diskSha = diskSpecText !== null ? sha256Hex(diskSpecText) : null;
+    const persistedSha = persistedSpecText !== null ? sha256Hex(persistedSpecText) : null;
+    const canonicalSha = diskSha || persistedSha;
+
+    if (diskSha && persistedSha && diskSha !== persistedSha) {
+      return {
+        ok: false,
+        code: 'SPEC_CONFLICT',
+        stage,
+        existing_spec_sha256: diskSha,
+        provided_spec_sha256: persistedSha,
+        error: `SPEC_CONFLICT: Stage ${stage} source spec (${diskSha}) conflicts with persisted copy (${persistedSha}).`,
+      };
+    }
+
+    const canonicalText = diskSpecText !== null ? diskSpecText : persistedSpecText;
+    if (typeof specText === 'string' && specText.trim().length > 0) {
+      const providedSha = sha256Hex(specText);
+      const matchesCanonical = canonicalText !== null && specTextMatchesCanonical(specText, canonicalText);
+      if (!matchesCanonical && providedSha !== canonicalSha) {
+        return {
+          ok: false,
+          code: 'SPEC_CONFLICT',
+          stage,
+          existing_spec_sha256: canonicalSha,
+          provided_spec_sha256: providedSha,
+          error: `SPEC_CONFLICT: Stage ${stage} locked specification on disk (${canonicalSha}) differs from provided inline spec_text (${providedSha}). Pass identical spec text or omit spec_text.`,
+        };
+      }
+    }
+
+    const hasExpectedSha = typeof expectedSha256 === 'string' && expectedSha256.length > 0;
+    if (requireExpectedSha256 && !hasExpectedSha) {
+      return {
+        ok: false,
+        code: 'SPEC_CONFLICT',
+        stage,
+        existing_spec_sha256: canonicalSha,
+        actual_spec_sha256: null,
+        error: `SPEC_CONFLICT: Stage ${stage} state is missing spec_sha256 for locked specification (${canonicalSha}).`,
+      };
+    }
+    if (hasExpectedSha && expectedSha256 !== canonicalSha) {
+      return {
+        ok: false,
+        code: 'SPEC_CONFLICT',
+        stage,
+        existing_spec_sha256: canonicalSha,
+        actual_spec_sha256: expectedSha256,
+        error: `SPEC_CONFLICT: Stage ${stage} state spec_sha256 (${expectedSha256}) differs from locked specification (${canonicalSha}).`,
+      };
+    }
+
+    return {
+      ok: true,
+      stage,
+      specSha256: canonicalSha,
+      canonicalText: diskSpecText !== null ? diskSpecText : persistedSpecText,
+    };
+  }
+
+  return { ok: true, unlocked: true };
 }
 
 function readStageMetadataFallback(scratchDir, stage) {
@@ -883,66 +1066,39 @@ async function handlePrepare(args, config) {
   }
 
   const hasInlineSpec = typeof args.spec_text === 'string' && args.spec_text.trim().length > 0;
+  const specLock = checkLockedSpecForStage({
+    config,
+    dirs,
+    stage: args.stage,
+    specText: hasInlineSpec ? args.spec_text : null,
+  });
+  if (!specLock.ok) {
+    return toolJsonResult({
+      ok: false,
+      code: specLock.code,
+      stage: args.stage,
+      ...(config.track ? { track: config.track } : {}),
+      ...(specLock.expected_spec_sha256 ? { existing_spec_sha256: specLock.expected_spec_sha256 } : {}),
+      ...(specLock.existing_spec_sha256 ? { existing_spec_sha256: specLock.existing_spec_sha256 } : {}),
+      ...(specLock.provided_spec_sha256 ? { provided_spec_sha256: specLock.provided_spec_sha256 } : {}),
+      ...(specLock.code === 'SPEC_CONFLICT' ? {
+        next_action: `ACTION_REQUIRED: A locked specification already exists on disk for Stage ${args.stage}. Do NOT pass inline spec_text — call dfmcp_prepare({ stage: ${args.stage} }) WITHOUT spec_text, then read the exact specification with dfmcp_read_spec({ stage: ${args.stage} }).`,
+      } : {}),
+      error: specLock.error,
+    });
+  }
+
   const cfgSpecPath = config.specDir
     ? path.join(path.resolve(config.specDir), `stage-${args.stage}.md`)
     : null;
   const hasDiskSpec = Boolean(cfgSpecPath && fs.existsSync(cfgSpecPath) && fs.statSync(cfgSpecPath).isFile());
   const persistedFile = persistedSpecPath(dirs.scratchDir, args.stage);
   const hasPersistedSpec = Boolean(fs.existsSync(persistedFile) && fs.statSync(persistedFile).isFile());
-  const isOfficialMode = config.verificationMode === 'official' || Boolean(config.track);
 
   const diskSpecText = hasDiskSpec ? fs.readFileSync(cfgSpecPath, 'utf8') : null;
   const persistedSpecText = hasPersistedSpec ? fs.readFileSync(persistedFile, 'utf8') : null;
 
-  if (isOfficialMode) {
-    if (diskSpecText === null && persistedSpecText === null) {
-      return toolJsonResult({
-        ok: false,
-        code: 'OFFICIAL_SPEC_MISSING',
-        stage: args.stage,
-        track: config.track || null,
-        error: `OFFICIAL_SPEC_MISSING: Official track '${config.track || 'official'}' Stage ${args.stage} specification is missing on disk (neither ${cfgSpecPath || '--spec-dir'} nor ${persistedFile} exists). Refusing to accept arbitrary inline spec_text in official mode.`,
-      });
-    }
-    if (hasInlineSpec) {
-      const providedSha = sha256Hex(args.spec_text);
-      if (diskSpecText !== null && sha256Hex(diskSpecText) !== providedSha) {
-        const expectedSha = sha256Hex(diskSpecText);
-        return toolJsonResult({
-          ok: false,
-          code: 'SPEC_CONFLICT',
-          stage: args.stage,
-          existing_spec_sha256: expectedSha,
-          provided_spec_sha256: providedSha,
-          error: `SPEC_CONFLICT: Official track '${config.track || 'official'}' Stage ${args.stage} specification on disk (${expectedSha}) differs from provided inline spec_text (${providedSha}). Pass identical spec text or omit spec_text.`,
-        });
-      }
-      if (persistedSpecText !== null && sha256Hex(persistedSpecText) !== providedSha) {
-        const expectedSha = sha256Hex(persistedSpecText);
-        return toolJsonResult({
-          ok: false,
-          code: 'SPEC_CONFLICT',
-          stage: args.stage,
-          existing_spec_sha256: expectedSha,
-          provided_spec_sha256: providedSha,
-          error: `SPEC_CONFLICT: Persisted official Stage ${args.stage} specification (${expectedSha}) differs from provided inline spec_text (${providedSha}). Pass identical spec text or omit spec_text.`,
-        });
-      }
-    } else if (diskSpecText !== null && persistedSpecText !== null && sha256Hex(diskSpecText) !== sha256Hex(persistedSpecText)) {
-      const expectedSha = sha256Hex(diskSpecText);
-      const persistedSha = sha256Hex(persistedSpecText);
-      return toolJsonResult({
-        ok: false,
-        code: 'SPEC_CONFLICT',
-        stage: args.stage,
-        existing_spec_sha256: expectedSha,
-        provided_spec_sha256: persistedSha,
-        error: `SPEC_CONFLICT: Official track Stage ${args.stage} source spec (${expectedSha}) conflicts with persisted copy (${persistedSha}).`,
-      });
-    }
-  }
-
-  if (!hasInlineSpec && !hasDiskSpec && !hasPersistedSpec) {
+  if (!hasInlineSpec && !hasDiskSpec && !hasPersistedSpec && typeof specLock.canonicalText !== 'string') {
     return toolJsonResult({
       ok: false,
       code: 'PRECONDITION_FAILED',
@@ -951,12 +1107,22 @@ async function handlePrepare(args, config) {
     });
   }
 
-  const rawSpecExact = hasInlineSpec
-    ? args.spec_text
-    : hasDiskSpec
-      ? diskSpecText
-      : persistedSpecText;
-  const specSource = hasInlineSpec ? 'inline' : hasDiskSpec ? 'spec-dir' : 'persisted';
+  const rawSpecExact = !specLock.unlocked && typeof specLock.canonicalText === 'string'
+    ? specLock.canonicalText
+    : hasInlineSpec
+      ? args.spec_text
+      : typeof specLock.canonicalText === 'string'
+        ? specLock.canonicalText
+        : hasDiskSpec
+          ? diskSpecText
+          : persistedSpecText;
+  const specSource = !specLock.unlocked && specLock.canonicalText !== undefined
+    ? (config.specManifest ? 'spec-manifest' : 'spec-dir')
+    : hasInlineSpec
+      ? 'inline'
+      : hasDiskSpec
+        ? 'spec-dir'
+        : 'persisted';
   const specSha256 = sha256Hex(rawSpecExact);
   const specBytes = Buffer.byteLength(rawSpecExact, 'utf8');
   const runId = path.basename(dirs.runRoot);
@@ -1124,6 +1290,7 @@ async function handlePrepare(args, config) {
     specText: rawSpecExact.trim(),
     specSource,
     baseCommitSha: lockResult.prepared.baseCommitSha,
+    auditor_gate_contract: AUDITOR_GATE_CONTRACT,
   });
 }
 
@@ -1413,6 +1580,24 @@ async function handleRegisterTests(args, config) {
           code: 'SEALING_IN_PROGRESS',
           stage: args.stage,
           error: `SEALING_IN_PROGRESS: Stage ${args.stage} is currently being sealed; test registration is locked.`,
+        },
+      };
+    }
+
+    const specLock = checkLockedSpecForStage({
+      config,
+      dirs,
+      stage: args.stage,
+      expectedSha256: prevState?.spec_sha256 || null,
+      requireExpectedSha256: true,
+    });
+    if (!specLock.ok) {
+      return {
+        earlyPayload: {
+          ok: false,
+          code: specLock.code,
+          stage: args.stage,
+          error: specLock.error,
         },
       };
     }
@@ -1866,6 +2051,16 @@ async function handleVerify(args, config) {
   try {
     reservation = withStageStateLock(dirs.scratchDir, args.stage, () => {
       let state = loadNormalizedState(dirs, args.stage, harnessMeta);
+      const specLock = checkLockedSpecForStage({
+        config,
+        dirs,
+        stage: args.stage,
+        expectedSha256: state.spec_sha256 || null,
+        requireExpectedSha256: true,
+      });
+      if (!specLock.ok) {
+        return { errorPayload: { ok: false, code: specLock.code, stage: args.stage, error: specLock.error } };
+      }
       const specTestsSha256 = state.spec_tests_sha256;
       const latestCumul = collectCumulativeSuites(dirs, args.stage);
       if (!latestCumul.ok) {
@@ -2375,7 +2570,7 @@ async function handleVerify(args, config) {
       latest_commit_sha: completed.state?.candidate_commit_sha || null,
       current_spec_tests_sha256: completed.state?.spec_tests_sha256 || null,
       error: completed.error || `STALE_RESULT: Inputs changed while verification ${attemptId} was running. Stale result discarded; re-run dfmcp_verify against current inputs.`,
-      next_action: `Do NOT seal stale commit ${resolvedSha}. Re-run dfmcp_verify(stage=${args.stage}, commit_sha="${completed.state?.candidate_commit_sha || resolvedSha}") against current inputs.`,
+      next_action: `Do NOT seal stale commit ${resolvedSha}. Re-run dfmcp_verify(stage=${args.stage}, commit_sha="${completed.state?.candidate_commit_sha || resolvedSha}"${completed.state?.spec_tests_sha256 ? `, spec_tests_sha256="${completed.state.spec_tests_sha256}"` : ''}) against current inputs.`,
     });
   }
 
@@ -2459,6 +2654,17 @@ async function handleSeal(args, config) {
     let state = loadNormalizedState(dirs, args.stage, harnessMeta);
     if (!state) {
       return { error: { ok: false, code: 'PROOF_REQUIRED', error: `No stage state found for Stage ${args.stage}.` } };
+    }
+
+    const specLock = checkLockedSpecForStage({
+      config,
+      dirs,
+      stage: args.stage,
+      expectedSha256: state.spec_sha256 || null,
+      requireExpectedSha256: true,
+    });
+    if (!specLock.ok) {
+      return { error: { ok: false, code: specLock.code, stage: args.stage, error: specLock.error } };
     }
 
     if (state.current_state === STAGE_STATES.SEALED || (state.sealed?.tag && (state.sealed.main_commit_sha || state.sealed.mainCommitSha))) {
@@ -2788,18 +2994,24 @@ async function handleSeal(args, config) {
   });
 }
 
-function buildRoleScopedNextAction(state, role, { maxStages = DEFAULT_MAX_STAGES } = {}) {
+function buildRoleScopedNextAction(state, role, { maxStages = DEFAULT_MAX_STAGES, specLocked = false } = {}) {
   if (!state) {
-    return role === 'coordinator' || role === 'all' || !role
-      ? 'Call dfmcp_prepare({ stage: 1, spec_text: "..." }) to begin Stage 1.'
-      : 'Wait for Coordinator to prepare Stage 1.';
+    if (role === 'coordinator' || role === 'all' || !role) {
+      return specLocked
+        ? 'Call dfmcp_prepare({ stage: 1 }) WITHOUT spec_text (locked spec is on disk) and read it via dfmcp_read_spec({ stage: 1 }).'
+        : 'Call dfmcp_prepare({ stage: 1, spec_text: "..." }) to begin Stage 1.';
+    }
+    return 'Wait for Coordinator to prepare Stage 1.';
   }
   const s = state.current_state;
   if (s === STAGE_STATES.SEALED) {
     if (state.stage < maxStages) {
-      return role === 'coordinator' || role === 'all' || !role
-        ? `Stage ${state.stage} is SEALED. Call dfmcp_prepare(${state.stage + 1}) to begin Stage ${state.stage + 1}.`
-        : `Stage ${state.stage} is SEALED. Wait for Coordinator to prepare Stage ${state.stage + 1}.`;
+      if (role === 'coordinator' || role === 'all' || !role) {
+        return specLocked
+          ? `Stage ${state.stage} is SEALED. Call dfmcp_prepare({ stage: ${state.stage + 1} }) WITHOUT spec_text (locked spec is on disk) and read it via dfmcp_read_spec({ stage: ${state.stage + 1} }).`
+          : `Stage ${state.stage} is SEALED. Call dfmcp_prepare(${state.stage + 1}) to begin Stage ${state.stage + 1}.`;
+      }
+      return `Stage ${state.stage} is SEALED. Wait for Coordinator to prepare Stage ${state.stage + 1}.`;
     }
     return `All requested stages (${maxStages}/${maxStages}) completed and sealed. Run complete.`;
   }
@@ -2863,6 +3075,8 @@ async function handleStatus(args, config) {
   const st = loadNormalizedState(dirs, targetStage, harnessMeta.ok ? harnessMeta : null);
   const specFile = persistedSpecPath(dirs.scratchDir, targetStage);
   const specExists = fs.existsSync(specFile);
+  const specLocked = isSpecLockedMode(config, dirs);
+  const auditorContractField = role === 'spec-auditor' ? { gate_contract: AUDITOR_GATE_CONTRACT } : {};
 
   if (!st) {
     return toolJsonResult({
@@ -2874,9 +3088,11 @@ async function handleStatus(args, config) {
       next_stage: nextStage,
       current_state: null,
       spec_available: specExists,
+      spec_locked: specLocked,
+      ...auditorContractField,
       readiness: { candidate_ready: false, tests_ready: false, ready_to_verify: false },
       allowed_actions: getAllowedActions(null, role, { maxStages }),
-      next_action: buildRoleScopedNextAction(null, role, { maxStages }),
+      next_action: buildRoleScopedNextAction(null, role, { maxStages, specLocked }),
       stages_overview: stagesOverview,
     });
   }
@@ -2910,6 +3126,8 @@ async function handleStatus(args, config) {
     current_state: currentState,
     spec_sha256: st.spec_sha256 || null,
     spec_available: specExists,
+    spec_locked: specLocked,
+    ...auditorContractField,
     readiness: {
       candidate_ready: candidateReady,
       tests_ready: testsReady,
@@ -2957,7 +3175,7 @@ async function handleStatus(args, config) {
     },
     last_error: lastError,
     allowed_actions: getAllowedActions(st, role, { maxStages }),
-    next_action: buildRoleScopedNextAction(st, role, { maxStages }),
+    next_action: buildRoleScopedNextAction(st, role, { maxStages, specLocked }),
     stages_overview: stagesOverview,
   });
 }
@@ -2998,6 +3216,21 @@ async function handleReadSpec(args, config) {
     });
   }
 
+  const specLock = checkLockedSpecForStage({
+    config,
+    dirs,
+    stage: args.stage,
+    expectedSha256: stageState?.spec_sha256 || null,
+  });
+  if (!specLock.ok) {
+    return toolJsonResult({
+      ok: false,
+      code: specLock.code,
+      stage: args.stage,
+      error: specLock.error,
+    });
+  }
+
   const specFile = persistedSpecPath(dirs.scratchDir, args.stage);
   if (!fs.existsSync(specFile) && isCoordOrAll && config.specDir) {
     const cfgSpecPath = path.join(path.resolve(config.specDir), `stage-${args.stage}.md`);
@@ -3005,7 +3238,11 @@ async function handleReadSpec(args, config) {
       atomicWriteFileSync(specFile, fs.readFileSync(cfgSpecPath, 'utf8'));
     }
   }
-  if (!fs.existsSync(specFile)) {
+  let fullText = fs.existsSync(specFile) ? fs.readFileSync(specFile, 'utf8') : null;
+  if (fullText === null && isCoordOrAll && typeof specLock.canonicalText === 'string') {
+    fullText = specLock.canonicalText;
+  }
+  if (fullText === null) {
     return toolJsonResult({
       ok: false,
       code: 'PRECONDITION_FAILED',
@@ -3014,7 +3251,6 @@ async function handleReadSpec(args, config) {
     });
   }
 
-  const fullText = fs.readFileSync(specFile, 'utf8');
   const codePoints = Array.from(fullText);
   const totalChars = codePoints.length;
   const boundedOffset = Math.min(offset, totalChars);
@@ -3034,6 +3270,7 @@ async function handleReadSpec(args, config) {
     returned_chars: slice.length,
     has_more: hasMore,
     next_offset: hasMore ? nextOffset : null,
+    ...(role === 'spec-auditor' || role === 'all' || !role ? { gate_contract: AUDITOR_GATE_CONTRACT } : {}),
     content: chunk,
   });
 }

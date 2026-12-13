@@ -84,8 +84,8 @@ function installPreCommitGuard(resultDir) {
 }
 
 function validateStageNumber(stage) {
-  if (!Number.isInteger(stage) || stage < 1 || stage > 4) {
-    throw new Error(`Invalid stage ${String(stage)}: expected integer 1..4`);
+  if (!Number.isInteger(stage) || stage < 1 || stage > 8) {
+    throw new Error(`Invalid stage ${String(stage)}: expected integer 1..8`);
   }
 }
 
@@ -453,6 +453,13 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
     let hasSourceFile = false;
     let hasHealthRoute = false;
     let hasPortBinding = false;
+    const dockerfilePath = path.join(stageDir, 'Dockerfile');
+    if (fs.existsSync(dockerfilePath) && fs.statSync(dockerfilePath).isFile()) {
+      const dockerText = fs.readFileSync(dockerfilePath, 'utf8');
+      if (/\bPORT\b/.test(dockerText)) {
+        hasPortBinding = true;
+      }
+    }
     walkFilesAndLinks(stageDir, (fullPath, relPath, stat, baseName) => {
       if (!stat.isFile() || stat.isSymbolicLink()) return;
       if (baseName === 'Dockerfile' || baseName === 'RUN.md' || baseName === 'README.md') return;
@@ -474,7 +481,7 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
         if (srcText === null) {
           srcText = fs.readFileSync(fullPath, 'utf8');
         }
-        if (/\/health\b/.test(srcText)) hasHealthRoute = true;
+        if (/\/health\b|['"]health['"]/.test(srcText)) hasHealthRoute = true;
         if (/\bPORT\b/.test(srcText)) hasPortBinding = true;
       }
       if (ext === '.py' && stat.size > 0) {
@@ -529,12 +536,12 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
     if (FORBIDDEN_INTERNAL_NAMES.has(baseName)) {
       problems.push(`Forbidden internal factory artifact present in submission tree: ${relPath}`);
     }
-    if (/^stage-[1-4]-spec\.md$/i.test(baseName)) {
+    if (/^stage-[1-8]-spec\.md$/i.test(baseName)) {
       const realSpec = path.resolve(absWorktree, '..', `stage-${stage}-spec.md`);
       problems.push(`Do NOT create ${relPath} inside ${stagePrefix}/; delete it and read the REAL specification at ${realSpec} via cat ${realSpec}`);
     }
 
-    if (/^stage-[1-4]$/.test(parts[0]) && parts.length > 1) {
+    if (/^stage-[1-8]$/.test(parts[0]) && parts.length > 1) {
       if (baseName === '.git') {
         problems.push(`Nested .git entry is forbidden inside ${parts[0]}/: ${relPath}`);
       }

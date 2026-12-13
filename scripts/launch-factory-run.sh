@@ -35,6 +35,8 @@ SEAT_PREFIX=""
 OWNER_HANDLE="grujovic.igor89"
 DRY_RUN="0"
 PREPARE_ONLY="0"
+ALLOW_INLINE_SPEC="0"
+SPEC_MANIFEST=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -61,6 +63,7 @@ while [[ $# -gt 0 ]]; do
     --owner) OWNER_HANDLE="$2"; shift 2 ;;
     --dry-run) DRY_RUN="1"; shift 1 ;;
     --prepare-only) PREPARE_ONLY="1"; shift 1 ;;
+    --allow-inline-spec) ALLOW_INLINE_SPEC="1"; shift 1 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -82,6 +85,10 @@ for s in $STAGE_LIST; do
 done
 if (( MAX_STAGES < 1 )); then
   MAX_STAGES="4"
+fi
+if (( MAX_STAGES > 8 )); then
+  echo "Error: maximum supported stage is 8 (got MAX_STAGES=${MAX_STAGES})" >&2
+  exit 2
 fi
 
 if [[ -n "$TRACK" ]]; then
@@ -110,6 +117,20 @@ else
     echo "Error: --spec-dir directory not found: $SPEC_DIR" >&2
     exit 2
   fi
+fi
+
+if [[ "$ALLOW_INLINE_SPEC" == "1" && ( -n "$SPEC_DIR" || -n "$TRACK" ) ]]; then
+  echo "SPEC_CONFLICT: --allow-inline-spec cannot be used together with --spec-dir or --track." >&2
+  exit 2
+fi
+
+if [[ -n "$SPEC_DIR" && -d "$SPEC_DIR" ]]; then
+  for s in $STAGE_LIST; do
+    if [[ ! -s "${SPEC_DIR}/stage-${s}.md" ]]; then
+      echo "SPEC_SOURCE_MISSING: Missing or empty stage specification file: ${SPEC_DIR}/stage-${s}.md" >&2
+      exit 2
+    fi
+  done
 fi
 
 if [[ "$PRESET" == "3-frontier" ]]; then
@@ -149,11 +170,17 @@ mkdir -p \
   "${SCRATCH_DIR}/logs"
 
 if [[ -n "$SPEC_DIR" && -d "$SPEC_DIR" ]]; then
-  for s in $STAGE_LIST; do
-    if [[ -f "${SPEC_DIR}/stage-${s}.md" ]]; then
-      cp "${SPEC_DIR}/stage-${s}.md" "${SCRATCH_DIR}/specs/stage-${s}.md"
-    fi
-  done
+  VERIFICATION_MODE="internal"
+  if [[ -n "$TRACK" ]]; then
+    VERIFICATION_MODE="official"
+  fi
+  node "${ROOT_DIR}/factory/src/spec-manifest.mjs" \
+    --scratch-dir "$SCRATCH_DIR" \
+    --spec-dir "$SPEC_DIR" \
+    --stages "$STAGE_LIST" \
+    --verification-mode "$VERIFICATION_MODE" \
+    --track "$TRACK" >/dev/null
+  SPEC_MANIFEST="${SCRATCH_DIR}/specs/manifest.json"
 fi
 
 sync_mandate() {
@@ -216,12 +243,25 @@ COMMON_MCP_ARGS=(
 if [[ -n "$SPEC_DIR" ]]; then
   COMMON_MCP_ARGS+=(--mcp-arg "--spec-dir" --mcp-arg "$SPEC_DIR")
 fi
+if [[ -n "$SPEC_MANIFEST" ]]; then
+  COMMON_MCP_ARGS+=(--mcp-arg "--spec-manifest" --mcp-arg "$SPEC_MANIFEST")
+fi
 if [[ -n "$TRACK" ]]; then
   COMMON_MCP_ARGS+=(--mcp-arg "--track" --mcp-arg "$TRACK")
 fi
 if [[ -n "$SCAFFOLD_DIR" ]]; then
   COMMON_MCP_ARGS+=(--mcp-arg "--scaffold-dir" --mcp-arg "$SCAFFOLD_DIR")
 fi
+if [[ "$ALLOW_INLINE_SPEC" == "1" ]]; then
+  COMMON_MCP_ARGS+=(--mcp-arg "--allow-inline-spec")
+fi
+
+BUILDER_TRUST_ARGS=(--trust-dir "${SCRATCH_DIR}/worktrees")
+AUDITOR_TRUST_ARGS=(--trust-dir "${SCRATCH_DIR}/auditor")
+for s in $(seq 1 "$MAX_STAGES"); do
+  BUILDER_TRUST_ARGS+=(--trust-dir "${SCRATCH_DIR}/worktrees/stage-${s}-builder")
+  AUDITOR_TRUST_ARGS+=(--trust-dir "${SCRATCH_DIR}/auditor/stage-${s}")
+done
 
 # 1. Proxy Codex home (Coordinator + Verifier, or all 4 in proxy-only preset).
 "${ROOT_DIR}/scripts/setup-codex-home.sh" \
@@ -234,16 +274,8 @@ fi
   --trust-dir "$RESULT_DIR" \
   --trust-dir "${SCRATCH_DIR}/seats/coordinator" \
   --trust-dir "${SCRATCH_DIR}/seats/verifier" \
-  --trust-dir "${SCRATCH_DIR}/worktrees" \
-  --trust-dir "${SCRATCH_DIR}/worktrees/stage-1-builder" \
-  --trust-dir "${SCRATCH_DIR}/worktrees/stage-2-builder" \
-  --trust-dir "${SCRATCH_DIR}/worktrees/stage-3-builder" \
-  --trust-dir "${SCRATCH_DIR}/worktrees/stage-4-builder" \
-  --trust-dir "${SCRATCH_DIR}/auditor" \
-  --trust-dir "${SCRATCH_DIR}/auditor/stage-1" \
-  --trust-dir "${SCRATCH_DIR}/auditor/stage-2" \
-  --trust-dir "${SCRATCH_DIR}/auditor/stage-3" \
-  --trust-dir "${SCRATCH_DIR}/auditor/stage-4" >/dev/null
+  "${BUILDER_TRUST_ARGS[@]}" \
+  "${AUDITOR_TRUST_ARGS[@]}" >/dev/null
 
 cat > "${CODEX_HOME_DIR}/seat-models.env" <<EOF
 DF_SEAT_MODEL_A="${MODEL_A}"
@@ -262,11 +294,7 @@ if [[ "$PRESET" == "3-frontier" ]]; then
       --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
       "${COMMON_MCP_ARGS[@]}" \
       --trust-dir "$RESULT_DIR" \
-      --trust-dir "${SCRATCH_DIR}/auditor" \
-      --trust-dir "${SCRATCH_DIR}/auditor/stage-1" \
-      --trust-dir "${SCRATCH_DIR}/auditor/stage-2" \
-      --trust-dir "${SCRATCH_DIR}/auditor/stage-3" \
-      --trust-dir "${SCRATCH_DIR}/auditor/stage-4" >/dev/null
+      "${AUDITOR_TRUST_ARGS[@]}" >/dev/null
   elif [[ "$DRY_RUN" != "1" ]]; then
     echo "Error: ${HOME}/.codex/auth.json missing for 3-frontier subscription seat" >&2
     exit 1
@@ -277,11 +305,17 @@ if [[ "$PRESET" == "3-frontier" ]]; then
   if [[ -n "$SPEC_DIR" ]]; then
     AGY_EXTRA_ARGS+=(--spec-dir "$SPEC_DIR")
   fi
+  if [[ -n "$SPEC_MANIFEST" ]]; then
+    AGY_EXTRA_ARGS+=(--spec-manifest "$SPEC_MANIFEST")
+  fi
   if [[ -n "$TRACK" ]]; then
     AGY_EXTRA_ARGS+=(--track "$TRACK")
   fi
   if [[ -n "$SCAFFOLD_DIR" ]]; then
     AGY_EXTRA_ARGS+=(--scaffold-dir "$SCAFFOLD_DIR")
+  fi
+  if [[ "$ALLOW_INLINE_SPEC" == "1" ]]; then
+    AGY_EXTRA_ARGS+=(--allow-inline-spec)
   fi
   "${ROOT_DIR}/scripts/setup-agy-home.sh" \
     --gemini-dir "$AGY_GEMINI_DIR" \
@@ -295,11 +329,7 @@ if [[ "$PRESET" == "3-frontier" ]]; then
     "${AGY_EXTRA_ARGS[@]}" \
     --seat-role "builder" \
     --instructions-file "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md" \
-    --trust-dir "${SCRATCH_DIR}/worktrees" \
-    --trust-dir "${SCRATCH_DIR}/worktrees/stage-1-builder" \
-    --trust-dir "${SCRATCH_DIR}/worktrees/stage-2-builder" \
-    --trust-dir "${SCRATCH_DIR}/worktrees/stage-3-builder" \
-    --trust-dir "${SCRATCH_DIR}/worktrees/stage-4-builder" >/dev/null
+    "${BUILDER_TRUST_ARGS[@]}" >/dev/null
 
   cp "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md" "${SCRATCH_DIR}/worktrees/GEMINI.md"
   chmod 0644 "${SCRATCH_DIR}/worktrees/GEMINI.md"
@@ -310,7 +340,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 
-# Ensure local llm-proxy.mjs is healthy.
+# Ensure local llm-proxy.mjs is healthy and isolated to this run's usage log.
 if ! curl -fsS "${PROXY_URL%/v1}/health" >/dev/null 2>&1; then
   nohup node "${ROOT_DIR}/factory/src/llm-proxy.mjs" \
     --config "$UPSTREAMS_FILE" \
@@ -321,6 +351,9 @@ if ! curl -fsS "${PROXY_URL%/v1}/health" >/dev/null 2>&1; then
   sleep 1
   curl -fsS "${PROXY_URL%/v1}/health" >/dev/null
 fi
+curl -fsS -X POST "${PROXY_URL%/v1}/admin/usage-log" \
+  -H "Content-Type: application/json" \
+  -d "{\"usageLogPath\":\"${SCRATCH_DIR}/logs/llm-usage.jsonl\"}" >/dev/null 2>&1 || true
 
 BAND_BIN="${HOME}/.local/bin/band"
 PROXY_WRAPPER="${ROOT_DIR}/scripts/codex-df-seat.sh"
@@ -422,6 +455,14 @@ if [[ "$PREPARE_ONLY" == "1" ]]; then
   exit 0
 fi
 
+for _ in 1 2 3 4 5 6 7 8; do
+  SEAT_STATUS=$("$BAND_BIN" list 2>&1 | grep -E "${OWNER_HANDLE}/(${SEAT_PREFIX}-coordinator|${SEAT_PREFIX}-builder|${SEAT_PREFIX}-spec-auditor|${VERIFIER_SEAT_NAME}) " || true)
+  if [[ -n "$SEAT_STATUS" ]] && ! echo "$SEAT_STATUS" | grep -qE 'Starting|Reconnecting|Stopped'; then
+    break
+  fi
+  sleep 2
+done
+
 ROOM_ID=$("$BAND_BIN" chat new \
   --as "${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator" \
   --with "${OWNER_HANDLE}/${SEAT_PREFIX}-builder" \
@@ -433,22 +474,20 @@ ROOM_ID=$("$BAND_BIN" chat new \
 
 COORD_ID=$("$BAND_BIN" room participants "$ROOM_ID" | awk -v h="${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator" '$1==h {for(i=1;i<=NF;i++) if($i ~ /^id=/) {sub(/^id=/,"",$i); sub(/\)$/,"",$i); print $i}}')
 
-if [[ -n "$SPEC_DIR" ]]; then
-  COORD_SPECS_DIR="${SCRATCH_DIR}/seats/coordinator/task-specs"
-  mkdir -p "$COORD_SPECS_DIR"
-  for s in $STAGE_LIST; do
-    if [[ -f "${SPEC_DIR}/stage-${s}.md" ]]; then
-      cp "${SPEC_DIR}/stage-${s}.md" "${COORD_SPECS_DIR}/stage-${s}.md"
-    fi
-  done
-fi
-
 PROMPT_FILE="${SCRATCH_DIR}/initial-prompt.md"
-cat > "$PROMPT_FILE" <<EOF
+if [[ -n "$SPEC_MANIFEST" || -n "$SPEC_DIR" ]]; then
+  cat > "$PROMPT_FILE" <<EOF
 @[[${COORD_ID}]] Execute stages (${STAGE_LIST}) sequentially and autonomously with your team (@${OWNER_HANDLE}/${SEAT_PREFIX}-builder, @${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor, @${OWNER_HANDLE}/${VERIFIER_SEAT_NAME}).
 
-Stage specification files are located in \`./task-specs/stage-N.md\` (and are also returned inline by \`dfmcp_prepare(stage)\`). Start with Stage 1 only: call \`dfmcp_prepare(1)\` first, then assign Builder and Spec-Auditor — do NOT tag Verifier during kickoff. Proceed to Stage N+1 only after Stage N is sealed. Do not ask the user questions.
+Locked stage specifications are preloaded in the factory manifest. Start with Stage 1 only: call \`dfmcp_prepare({ stage: 1 })\` WITHOUT \`spec_text\` (and inspect via \`dfmcp_read_spec({ stage: 1 })\`), then assign Builder and Spec-Auditor — do NOT tag Verifier during kickoff. Proceed to Stage N+1 only after Stage N is sealed. Do not ask the user questions.
 EOF
+else
+  cat > "$PROMPT_FILE" <<EOF
+@[[${COORD_ID}]] Execute stages (${STAGE_LIST}) sequentially and autonomously with your team (@${OWNER_HANDLE}/${SEAT_PREFIX}-builder, @${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor, @${OWNER_HANDLE}/${VERIFIER_SEAT_NAME}).
+
+No preloaded spec files exist on disk. For each stage N, call \`dfmcp_prepare({ stage: N, spec_text: "..." })\` with the exact stage specification before assigning Builder and Spec-Auditor — do NOT tag Verifier during kickoff. Proceed to Stage N+1 only after Stage N is sealed. Do not ask the user questions.
+EOF
+fi
 
 "$BAND_BIN" room send "$ROOM_ID" --mention "$COORD_ID" "$(cat "$PROMPT_FILE")" >/dev/null
 

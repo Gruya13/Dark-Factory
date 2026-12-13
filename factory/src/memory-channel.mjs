@@ -57,8 +57,8 @@ export function appendStageMemory({
   conventions = [],
   notes = '',
 }) {
-  if (!Number.isInteger(stage) || stage < 1 || stage > 4) {
-    throw new Error(`Invalid stage ${String(stage)}: expected integer 1..4`);
+  if (!Number.isInteger(stage) || stage < 1 || stage > 8) {
+    throw new Error(`Invalid stage ${String(stage)}: expected integer 1..8`);
   }
   if (!commitSha || typeof commitSha !== 'string') {
     throw new Error('commitSha must be a non-empty string');

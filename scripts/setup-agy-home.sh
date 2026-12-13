@@ -7,6 +7,7 @@ MODEL_LABEL="Gemini 4 Hydrogen (High)"
 MCP_SCRIPT="/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs"
 RUN_ROOT=""
 SPEC_DIR=""
+SPEC_MANIFEST=""
 TRACK=""
 HARNESS_ROOT=""
 HARNESS_PYTHON=""
@@ -14,6 +15,7 @@ SCAFFOLD_DIR=""
 SEAT_ROLE="builder"
 INSTRUCTIONS_FILE=""
 STRICT_ROLES="0"
+ALLOW_INLINE_SPEC="0"
 MAX_STAGES=""
 TRUST_DIRS=()
 
@@ -30,6 +32,7 @@ Options:
   --mcp-script <path>        Path to dark-factory-mcp.mjs
   --run-root <path>          Active factory run root directory
   --spec-dir <path>          Optional specification directory
+  --spec-manifest <path>     Optional locked spec manifest.json path
   --track <name>             Optional track name
   --harness-root <path>      Optional harness repository root
   --harness-python <path>    Optional harness python interpreter
@@ -37,6 +40,7 @@ Options:
   --seat-role <role>         DF_SEAT_ROLE for factory MCP server (default: builder)
   --instructions-file <path> Optional mandate/instructions markdown copied to config/GEMINI.md
   --strict-roles             Enforce strict role fail-closed mode on factory MCP
+  --allow-inline-spec        Explicitly allow ad-hoc inline spec_text without a manifest
   --max-stages <n>           Maximum configured stages for the run (1..4)
   --trust-dir <path>         Trusted workspace directory (repeatable)
   -h, --help                 Show this help message
@@ -63,6 +67,9 @@ while [[ $# -gt 0 ]]; do
     --spec-dir)
       [[ $# -ge 2 ]] || { echo "Error: --spec-dir requires a value" >&2; exit 2; }
       SPEC_DIR="$2"; shift 2 ;;
+    --spec-manifest)
+      [[ $# -ge 2 ]] || { echo "Error: --spec-manifest requires a value" >&2; exit 2; }
+      SPEC_MANIFEST="$2"; shift 2 ;;
     --track)
       [[ $# -ge 2 ]] || { echo "Error: --track requires a value" >&2; exit 2; }
       TRACK="$2"; shift 2 ;;
@@ -83,6 +90,8 @@ while [[ $# -gt 0 ]]; do
       INSTRUCTIONS_FILE="$2"; shift 2 ;;
     --strict-roles)
       STRICT_ROLES="1"; shift 1 ;;
+    --allow-inline-spec)
+      ALLOW_INLINE_SPEC="1"; shift 1 ;;
     --max-stages)
       [[ $# -ge 2 ]] || { echo "Error: --max-stages requires a value" >&2; exit 2; }
       MAX_STAGES="$2"; shift 2 ;;
@@ -123,7 +132,7 @@ else
 fi
 
 TRUST_JSON="$(printf '%s\n' "${TRUST_DIRS[@]:-}")"
-python3 - "$GEMINI_DIR" "$MODEL_LABEL" "$MCP_SCRIPT" "$RUN_ROOT" "$SPEC_DIR" "$TRACK" "$HARNESS_ROOT" "$HARNESS_PYTHON" "$SCAFFOLD_DIR" "$SEAT_ROLE" "$STRICT_ROLES" "$MAX_STAGES" "$TRUST_JSON" <<'PY'
+python3 - "$GEMINI_DIR" "$MODEL_LABEL" "$MCP_SCRIPT" "$RUN_ROOT" "$SPEC_DIR" "$SPEC_MANIFEST" "$TRACK" "$HARNESS_ROOT" "$HARNESS_PYTHON" "$SCAFFOLD_DIR" "$SEAT_ROLE" "$STRICT_ROLES" "$ALLOW_INLINE_SPEC" "$MAX_STAGES" "$TRUST_JSON" <<'PY'
 import json
 import pathlib
 import sys
@@ -134,15 +143,17 @@ import sys
     mcp_script,
     run_root,
     spec_dir,
+    spec_manifest,
     track,
     harness_root,
     harness_python,
     scaffold_dir,
     seat_role,
     strict_roles,
+    allow_inline_spec,
     max_stages,
     trust_raw,
-) = sys.argv[1:14]
+) = sys.argv[1:16]
 
 root = pathlib.Path(gemini_dir)
 args = [mcp_script]
@@ -150,6 +161,8 @@ if run_root:
     args.extend(["--run-root", run_root])
 if spec_dir:
     args.extend(["--spec-dir", spec_dir])
+if spec_manifest:
+    args.extend(["--spec-manifest", spec_manifest])
 if track:
     args.extend(["--track", track])
 if harness_root:
@@ -162,12 +175,18 @@ if max_stages:
     args.extend(["--max-stages", max_stages])
 if strict_roles == "1":
     args.append("--strict-roles")
+if allow_inline_spec == "1":
+    args.append("--allow-inline-spec")
 
 mcp_env = {
     "DF_SEAT_ROLE": seat_role,
 }
 if strict_roles == "1":
     mcp_env["DF_STRICT_ROLES"] = "1"
+if spec_manifest:
+    mcp_env["DF_SPEC_MANIFEST"] = spec_manifest
+if allow_inline_spec == "1":
+    mcp_env["DF_ALLOW_INLINE_SPEC"] = "1"
 
 mcp_cfg = {
     "mcpServers": {

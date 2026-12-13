@@ -13,7 +13,8 @@ set -euo pipefail
 
 ROOT_DIR="/home/gru/Projects/Dark-Factory"
 HARNESS_ROOT="${ROOT_DIR}/arena/tlv-buildathon-2026"
-HARNESS_PYTHON="${HARNESS_ROOT}/.venv/bin/python"
+HARNESS_PYTHON=""
+HARNESS_PYTHON_SET="0"
 
 RUN_ROOT=""
 ROOM_JSON=""
@@ -31,6 +32,8 @@ Options:
   --run-root <dir>          Run directory containing result/ and scratch/
   --room-json <path>        Exported Band room.json path
   --track <name>            Challenge track name (default: toy)
+  --harness-root <dir>      Official harness repo root (default: arena/tlv-buildathon-2026)
+  --harness-python <path>   Python binary with harness dependencies
   --usage-log <path>        Optional override for llm-usage.jsonl
   --room-transcript <path>  Optional override for room-messages.txt
   --skip-harness-run        Skip official `harness run --all --mode isolated`
@@ -44,6 +47,8 @@ while [[ $# -gt 0 ]]; do
     --run-root) RUN_ROOT="$2"; shift 2 ;;
     --room-json) ROOM_JSON="$2"; shift 2 ;;
     --track) TRACK="$2"; shift 2 ;;
+    --harness-root) HARNESS_ROOT="$2"; shift 2 ;;
+    --harness-python) HARNESS_PYTHON="$2"; HARNESS_PYTHON_SET="1"; shift 2 ;;
     --usage-log) USAGE_LOG="$2"; shift 2 ;;
     --room-transcript) ROOM_TRANSCRIPT="$2"; shift 2 ;;
     --skip-harness-run) SKIP_HARNESS_RUN="1"; shift 1 ;;
@@ -52,6 +57,14 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+if [[ "$HARNESS_PYTHON_SET" == "0" ]]; then
+  if [[ -x "${HARNESS_ROOT}/.venv/bin/python" ]]; then
+    HARNESS_PYTHON="${HARNESS_ROOT}/.venv/bin/python"
+  else
+    HARNESS_PYTHON="$(command -v python3)"
+  fi
+fi
 
 if [[ -z "$RUN_ROOT" || -z "$ROOM_JSON" ]]; then
   usage >&2

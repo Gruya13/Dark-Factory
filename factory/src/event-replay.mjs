@@ -36,7 +36,7 @@ function parseArgs(argv) {
 
 export function compareReplayedWithPersistedStates(scratchDir, replayedStages) {
   const mismatches = [];
-  for (const stage of [1, 2, 3, 4]) {
+  for (let stage = 1; stage <= 8; stage += 1) {
     const stateFile = path.join(path.resolve(scratchDir), `stage-${stage}-state.json`);
     const replayed = replayedStages[String(stage)] || null;
     if (!fs.existsSync(stateFile)) {

@@ -37,6 +37,57 @@ function readMemorySealedStages(scratchDir) {
   return map;
 }
 
+function parseVerificationIdentity(key, record) {
+  const sep = key.includes('::') ? '::' : ':';
+  const parts = key.split(sep);
+  return {
+    commitSha: record?.commit_sha || record?.commitSha || parts[0] || null,
+    testsSha: record?.spec_tests_sha256 || record?.specTestsSha256 || parts[1] || null,
+    record,
+  };
+}
+
+function classifySuiteFailures(verificationsObj) {
+  const entries = Object.entries(verificationsObj || {}).map(([k, v]) => parseVerificationIdentity(k, v));
+  const passing = entries.filter((e) => e.record && e.record.ok === true);
+  let auditorCatches = 0;
+  let testDefectFailures = 0;
+  let ambiguousSuiteFailures = 0;
+
+  for (const e of entries) {
+    const v = e.record;
+    if (!v || v.ok !== false) continue;
+    const isSuiteFail = (
+      v.failure_phase === 'suites'
+      || v.failurePhase === 'suites'
+      || (Array.isArray(v.suites) && v.suites.some((s) => s.passed === false))
+    );
+    if (!isSuiteFail) continue;
+
+    const fixedByCodeOnly = passing.some((p) => (
+      p.commitSha && e.commitSha && p.commitSha !== e.commitSha
+      && p.testsSha && e.testsSha && p.testsSha === e.testsSha
+    ));
+    if (fixedByCodeOnly) {
+      auditorCatches += 1;
+      continue;
+    }
+
+    const fixedByTestsOnly = passing.some((p) => (
+      p.commitSha && e.commitSha && p.commitSha === e.commitSha
+      && p.testsSha && e.testsSha && p.testsSha !== e.testsSha
+    ));
+    if (fixedByTestsOnly) {
+      testDefectFailures += 1;
+      continue;
+    }
+
+    ambiguousSuiteFailures += 1;
+  }
+
+  return { auditorCatches, testDefectFailures, ambiguousSuiteFailures };
+}
+
 /**
  * Collect objective run metrics (`metrics.json`) from `scratch/stage-*-state.json` and `llm-usage.jsonl`
  * for evidence-based Run #1 vs #2 vs #3 comparisons in FACTORY.md.
@@ -59,6 +110,8 @@ export function collectRunMetrics({
   const stagesSummary = {};
   let stagesPassed = 0;
   let totalAuditorCatches = 0;
+  let totalTestDefectFailures = 0;
+  let totalAmbiguousSuiteFailures = 0;
   let totalEscalations3Strike = 0;
   let totalConfirmedEscalations = 0;
   let totalVerificationDurationMs = 0;
@@ -85,7 +138,7 @@ export function collectRunMetrics({
     }
   }
 
-  for (let stage = 1; stage <= 4; stage += 1) {
+  for (let stage = 1; stage <= 8; stage += 1) {
     const statePath = path.join(absScratch, `stage-${stage}-state.json`);
     const replayedStage = replay?.stages?.[String(stage)] || null;
     if (!fs.existsSync(statePath) && !replayedStage) continue;
@@ -99,11 +152,11 @@ export function collectRunMetrics({
     const history = Array.isArray(state.verification_history) ? state.verification_history : null;
     const isV2 = (state.schema_version || 0) >= 2;
     const failedVerifies = verifications.filter((v) => v && v.ok === false);
-    const auditorCatches = failedVerifies.filter((v) => (
-      v.failure_phase === 'suites'
-      || v.failurePhase === 'suites'
-      || (Array.isArray(v.suites) && v.suites.some((s) => s.passed === false))
-    )).length;
+    const {
+      auditorCatches,
+      testDefectFailures,
+      ambiguousSuiteFailures,
+    } = classifySuiteFailures(state.verifications);
 
     const actualAttempts = history ? history.length : (replayMetrics?.actualVerificationAttempts ?? verifications.length);
     const confirmedFailures = isV2
@@ -142,6 +195,8 @@ export function collectRunMetrics({
     const sealed = Boolean(sealedCommit);
     if (sealed) stagesPassed += 1;
     totalAuditorCatches += auditorCatches;
+    totalTestDefectFailures += testDefectFailures;
+    totalAmbiguousSuiteFailures += ambiguousSuiteFailures;
     totalEscalations3Strike += escalations3Strike;
     totalConfirmedEscalations += confirmedEscalations;
     totalVerificationDurationMs += verificationDurationMs;
@@ -164,6 +219,8 @@ export function collectRunMetrics({
       actualVerificationAttempts: actualAttempts,
       failedVerifies: failedVerifies.length,
       auditorCatches,
+      testDefectFailures,
+      ambiguousSuiteFailures,
       escalations3Strike,
       confirmedEscalations,
       confirmedFailures,
@@ -283,6 +340,8 @@ export function collectRunMetrics({
     testRevisions: testRevisionsTotal,
     confirmedEscalations: totalConfirmedEscalations,
     totalAuditorCatches,
+    totalTestDefectFailures,
+    totalAmbiguousSuiteFailures,
     totalEscalations3Strike,
     stages: stagesSummary,
     llm: {

@@ -171,8 +171,8 @@ export function createInitialStageState({
   candidateBranch = null,
   timestamp = new Date().toISOString(),
 } = {}) {
-  if (!Number.isInteger(stage) || stage < 1 || stage > 4) {
-    throw makeTransitionError(`Invalid stage ${String(stage)}: expected integer 1..4`, 'INVALID_STAGE');
+  if (!Number.isInteger(stage) || stage < 1 || stage > 8) {
+    throw makeTransitionError(`Invalid stage ${String(stage)}: expected integer 1..8`, 'INVALID_STAGE');
   }
   return {
     schema_version: SCHEMA_VERSION,

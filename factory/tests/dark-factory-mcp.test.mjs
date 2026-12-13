@@ -729,8 +729,8 @@ test('dfmcp_prepare inline spec_text overrides --spec-dir and dfmcp_register_tes
   fs.mkdirSync(staleSpecDir, { recursive: true });
   fs.writeFileSync(path.join(staleSpecDir, 'stage-1.md'), '# STALE OTHER PROJECT SPEC\n');
 
-  const coord = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SPEC_DIR: staleSpecDir, DF_SEAT_ROLE: 'coordinator' } });
-  const auditor = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SPEC_DIR: staleSpecDir, DF_SEAT_ROLE: 'spec-auditor' } });
+  const coord = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SPEC_DIR: staleSpecDir, DF_ALLOW_INLINE_SPEC: '1', DF_SEAT_ROLE: 'coordinator' } });
+  const auditor = createMcpClient({ env: { DF_RUN_ROOT: runRoot, DF_SPEC_DIR: staleSpecDir, DF_ALLOW_INLINE_SPEC: '1', DF_SEAT_ROLE: 'spec-auditor' } });
 
   try {
     for (const c of [coord, auditor]) {

@@ -34,7 +34,7 @@ export function collectDashboardSnapshot(runRoot, { nowMs = Date.now(), eventsLi
   let minPreparedAt = null;
   let maxUpdatedAt = null;
 
-  for (let stage = 1; stage <= 4; stage += 1) {
+  for (let stage = 1; stage <= 8; stage += 1) {
     const p = path.join(scratchDir, `stage-${stage}-state.json`);
     if (!fs.existsSync(p)) continue;
     let st;

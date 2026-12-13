@@ -11,7 +11,7 @@ export const DEFAULT_BUILD_TIMEOUT_SEC = 180;
 export const DEFAULT_START_TIMEOUT_SEC = 60;
 export const DEFAULT_HEALTH_TIMEOUT_SEC = 60;
 export const DEFAULT_SUITE_TIMEOUT_SEC = 180;
-export const DEFAULT_OFFICIAL_TIMEOUT_SEC = 180;
+export const DEFAULT_OFFICIAL_TIMEOUT_SEC = 300;
 export const DEFAULT_TOTAL_VERIFY_TIMEOUT_SEC = 480;
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 5000;
 export const DEFAULT_RUNNER_IMAGE = 'df-harness-runner';
@@ -103,11 +103,24 @@ function execCmd(command, args, { cwd, timeoutMs = 120_000, env, onStdoutLine, o
     let outRem = '';
     let errRem = '';
     let timedOut = false;
+    let forceKillTimer = null;
 
     const timer = timeoutMs > 0
       ? setTimeout(() => {
         timedOut = true;
-        child.kill('SIGKILL');
+        // Send SIGTERM first so harnesses/runners can clean up Docker containers in finally blocks.
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Process already exited.
+        }
+        forceKillTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Process already exited.
+          }
+        }, 5000);
       }, timeoutMs)
       : null;
 
@@ -139,10 +152,12 @@ function execCmd(command, args, { cwd, timeoutMs = 120_000, env, onStdoutLine, o
     });
     child.on('error', (err) => {
       if (timer) clearTimeout(timer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
       reject(err);
     });
     child.on('close', (code) => {
       if (timer) clearTimeout(timer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
       if (onStdoutLine && outRem.length > 0) onStdoutLine(outRem);
       if (onStderrLine && errRem.length > 0) onStderrLine(errRem);
       if (timedOut) {
@@ -487,8 +502,8 @@ export async function runIsolatedServiceGate({
   verifyNoInternet = true,
   dockerBin = 'docker',
 }) {
-  if (!Number.isInteger(stage) || stage < 1 || stage > 4) {
-    throw new Error(`Invalid stage ${String(stage)}: expected integer 1..4`);
+  if (!Number.isInteger(stage) || stage < 1 || stage > 8) {
+    throw new Error(`Invalid stage ${String(stage)}: expected integer 1..8`);
   }
 
   const gateStartedAt = Date.now();
@@ -893,7 +908,7 @@ export async function runOfficialHarnessGate({
   const ok = !timedOut
     && proc.exitCode === 0
     && report !== null
-    && report.claimed_stage === String(stage)
+    && String(report.claimed_stage) === String(stage)
     && !report.overshoot;
 
   return {
