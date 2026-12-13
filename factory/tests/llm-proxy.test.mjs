@@ -687,3 +687,108 @@ test('parseChatSseToCompletion reassembles multi-chunk SSE tool_calls and usage 
   assert.equal(comp.usage.prompt_tokens, 3456);
   assert.equal(comp.usage.completion_tokens, 42);
 });
+
+test('proxy retries once on truncated length tool_calls JSON and recovers valid tool call cleanly', async () => {
+  const seenRequests = [];
+  const mockUpstream = await startMockServer(async (req, res) => {
+    const body = await readReqJson(req);
+    seenRequests.push(body);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (seenRequests.length === 1) {
+      res.end(JSON.stringify({
+        id: 'chat-trunc-1',
+        model: 'deepseek-chat',
+        choices: [{
+          index: 0,
+          finish_reason: 'length',
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{
+              id: 'call_trunc',
+              type: 'function',
+              function: { name: 'jam_send', arguments: '{"body":"huge truncated json' },
+            }],
+          },
+        }],
+        usage: { prompt_tokens: 1000, completion_tokens: 6000, total_tokens: 7000 },
+      }));
+      return;
+    }
+    res.end(JSON.stringify({
+      id: 'chat-rec-2',
+      model: 'deepseek-chat',
+      choices: [{
+        index: 0,
+        finish_reason: 'tool_calls',
+        message: {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{
+            id: 'call_ok',
+            type: 'function',
+            function: { name: 'jam_send', arguments: '{"body":"short handoff"}' },
+          }],
+        },
+      }],
+      usage: { prompt_tokens: 1100, completion_tokens: 25, total_tokens: 1125 },
+    }));
+  });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-proxy-trunc-'));
+  const upstreamsPath = path.join(tmpDir, 'upstreams.json');
+  fs.writeFileSync(upstreamsPath, JSON.stringify({
+    models: {
+      'deepseek-flash': {
+        primary: { baseUrl: mockUpstream.url, model: 'deepseek-chat', maxTokens: 8192 },
+      },
+    },
+  }));
+  const proxy = createLlmProxyServer({
+    configPath: upstreamsPath,
+    usageLogPath: path.join(tmpDir, 'usage.jsonl'),
+    host: '127.0.0.1',
+    port: 0,
+  });
+  const proxyPort = await proxy.start();
+
+  try {
+    const resp = await fetch(`http://127.0.0.1:${proxyPort}/v1/responses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-flash',
+        stream: false,
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Dispatch Stage 1' }] }],
+      }),
+    });
+    assert.equal(resp.status, 200);
+    const json = await resp.json();
+    assert.equal(seenRequests.length, 2);
+    assert.match(seenRequests[1].messages.at(-1).content, /truncated at max_tokens/i);
+    assert.equal(json.status, 'completed');
+    assert.equal(json.output[0].type, 'function_call');
+    assert.equal(json.output[0].name, 'jam_send');
+    assert.equal(json.output[0].arguments, '{"body":"short handoff"}');
+
+    // Direct translation of unrecovered truncated tool_calls must mark status incomplete rather than returning bogus tool call.
+    const unrecovered = translateChatCompletionToResponsesObject({
+      choices: [{
+        index: 0,
+        finish_reason: 'length',
+        message: {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'c_bad', type: 'function', function: { name: 'jam_send', arguments: '{"body":"cut' } }],
+        },
+      }],
+    }, 'deepseek-flash');
+    assert.equal(unrecovered.status, 'incomplete');
+    assert.equal(unrecovered.incomplete_details?.reason, 'max_output_tokens');
+    assert.equal(unrecovered.output.some((item) => item.type === 'function_call'), false);
+  } finally {
+    await proxy.stop();
+    await mockUpstream.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -675,3 +675,179 @@ test('official-friction: official dispatch prepare rejects truncated inline spec
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('prepare-compact: dfmcp_prepare truncates >2KB specText while keeping full digest, bytes, and short-dispatch next_action', async () => {
+  const { tmpDir, runRoot } = makeTempRun('df-prepare-compact-');
+  const specDir = path.join(tmpDir, 'specs');
+  fs.mkdirSync(specDir, { recursive: true });
+  const largeSpec = `# Stage 1 Large Spec\n${'Requirement line with details.\n'.repeat(480)}`;
+  assert.ok(Buffer.byteLength(largeSpec, 'utf8') > 14_000);
+  fs.writeFileSync(path.join(specDir, 'stage-1.md'), largeSpec, 'utf8');
+
+  try {
+    const manifestMod = await import('../src/spec-manifest.mjs');
+    const dirs = initRunDirectories({ runRoot });
+    const manifest = manifestMod.createSpecManifest({
+      scratchDir: dirs.scratchDir,
+      specDir,
+      stages: [1],
+      verificationMode: 'internal',
+    });
+    const baseCfg = parseConfig([
+      '--run-root', runRoot,
+      '--strict-roles',
+      '--spec-dir', specDir,
+      '--spec-manifest', manifest.manifestPath,
+    ], {});
+    const coord = roleCfg(baseCfg, 'coordinator');
+
+    const prep = await callJson('dfmcp_prepare', { stage: 1 }, coord);
+    assert.equal(prep.ok, true);
+    assert.equal(prep.spec_text_truncated, true);
+    assert.ok(prep.specText.length < 700, `Expected compact preview < 700 chars, got ${prep.specText.length}`);
+    assert.equal(prep.spec_bytes, Buffer.byteLength(largeSpec, 'utf8'));
+    assert.equal(prep.spec_sha256, sha256(largeSpec));
+    assert.match(prep.next_action || '', /NEVER paste full specification text into jam_send/i);
+    assert.match(prep.next_action || '', /dfmcp_read_spec/);
+  } finally {
+    makeWritable(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('superseded-tests: register_tests validates superseded_tests.json, binds it into spec_tests_sha256, and verify forwards supersededNodeIdsByStage & recovery guidance', async () => {
+  const { tmpDir, runRoot } = makeTempRun('df-superseded-');
+  let capturedSuperseded = null;
+  try {
+    const cfg = parseConfig(['--run-root', runRoot, '--strict-roles', '--allow-inline-spec', '--max-stages', '2'], {});
+    const coord = roleCfg(cfg, 'coordinator');
+    const builder = roleCfg(cfg, 'builder');
+    const auditor = roleCfg(cfg, 'spec-auditor');
+    const verifierOk1 = roleCfg(cfg, 'verifier', { _isolatedGateRunner: okGateRunner(1) });
+
+    assert.equal((await callJson('dfmcp_prepare', { stage: 1, spec_text: '# Stage 1\nStrict rule.\n' }, coord)).ok, true);
+    await callJson('dfmcp_write_file', { stage: 1, path: 'server.py', content: validServerPy('s1') }, builder);
+    await callJson('dfmcp_write_file', {
+      stage: 1,
+      path: 'Dockerfile',
+      content: 'FROM python:3.12-alpine\nCMD ["python","server.py"]\n',
+    }, builder);
+    await callJson('dfmcp_write_file', { stage: 1, path: 'RUN.md', content: '# Run\n' }, builder);
+    const c1 = await callJson('dfmcp_commit', { stage: 1, summary: 's1' }, builder);
+    assert.equal(c1.ok, true);
+
+    await callJson('dfmcp_write_file', { stage: 1, path: 'test_stage_1.py', content: validTestPy(1) }, auditor);
+
+    // 1. superseded_tests.json is forbidden on Stage 1.
+    const sup1Write = await callJson('dfmcp_write_file', {
+      stage: 1,
+      path: 'superseded_tests.json',
+      content: JSON.stringify({ superseded: [{ stage: 1, nodeid: 'test_stage_1.py::test_stage_1_health', reason: 'invalid on stage 1' }] }),
+    }, auditor);
+    assert.equal(sup1Write.ok, true);
+    const sup1Reg = await callJson('dfmcp_register_tests', { stage: 1, clauses_count: 2 }, auditor);
+    assert.equal(sup1Reg.ok, false);
+    assert.equal(sup1Reg.code, 'PRECONDITION_FAILED');
+    fs.unlinkSync(sup1Write.full_path);
+
+    const t1 = await callJson('dfmcp_register_tests', { stage: 1, clauses_count: 2 }, auditor);
+    assert.equal(t1.ok, true);
+    assert.equal((await callJson('dfmcp_verify', { stage: 1, commit_sha: c1.commit_sha, spec_tests_sha256: t1.spec_tests_sha256 }, verifierOk1)).ok, true);
+    assert.equal((await callJson('dfmcp_seal', { stage: 1, commit_sha: c1.commit_sha, spec_tests_sha256: t1.spec_tests_sha256 }, verifierOk1)).ok, true);
+
+    // Prepare Stage 2 & check AUDITOR_GATE_CONTRACT mentions implementation_stage / superseded_tests.json.
+    const prep2 = await callJson('dfmcp_prepare', { stage: 2, spec_text: '# Stage 2\nRelaxes Stage 1 rule.\n' }, coord);
+    assert.equal(prep2.ok, true);
+    assert.match(JSON.stringify(prep2.auditor_gate_contract), /superseded_tests\.json/);
+
+    await callJson('dfmcp_write_file', { stage: 2, path: 'server.py', content: validServerPy('s2') }, builder);
+    const c2 = await callJson('dfmcp_commit', { stage: 2, summary: 's2' }, builder);
+    assert.equal(c2.ok, true);
+    await callJson('dfmcp_write_file', { stage: 2, path: 'test_stage_2.py', content: validTestPy(2) }, auditor);
+
+    // 2. Reject invalid schemas on Stage 2 (target stage >= 2, short reason, missing file).
+    for (const badObj of [
+      { superseded: [{ stage: 2, nodeid: 'test_stage_2.py::test_stage_2_health', reason: 'cannot target stage 2' }] },
+      { superseded: [{ stage: 1, nodeid: 'test_stage_1.py::test_stage_1_health', reason: 'short' }] },
+      { superseded: [{ stage: 1, nodeid: 'nonexistent.py::test_x', reason: 'Stage 2 spec explicitly relaxes this rule.' }] },
+    ]) {
+      const wBad = await callJson('dfmcp_write_file', {
+        stage: 2,
+        path: 'superseded_tests.json',
+        content: JSON.stringify(badObj),
+      }, auditor);
+      const rBad = await callJson('dfmcp_register_tests', { stage: 2, clauses_count: 2 }, auditor);
+      assert.equal(rBad.ok, false);
+      assert.equal(rBad.code, 'PRECONDITION_FAILED');
+      fs.unlinkSync(wBad.full_path);
+    }
+
+    // 3. Register Stage 2 without overrides; frozen Stage 1 failure + Stage 2 pass returns recovery guidance.
+    const t2Plain = await callJson('dfmcp_register_tests', { stage: 2, clauses_count: 2 }, auditor);
+    assert.equal(t2Plain.ok, true);
+    const verifierStage1Fail = roleCfg(cfg, 'verifier', {
+      _isolatedGateRunner: async () => ({
+        ok: false,
+        resultCode: 'TEST_FAILURE',
+        stage: 2,
+        networkIsolated: true,
+        healthReadyMs: 50,
+        suites: [
+          { stage: 1, passed: false, exitCode: 1, durationMs: 25, timedOut: false, stdout: 'FAILED test_stage_1.py::test_stage_1_not_found' },
+          { stage: 2, passed: true, exitCode: 0, durationMs: 30, timedOut: false },
+        ],
+        containerLogs: '',
+        failurePhase: 'suites',
+        error: 'Cumulative suite stage-1 failed with exit code 1',
+      }),
+    });
+    const vFail = await callJson('dfmcp_verify', {
+      stage: 2,
+      commit_sha: c2.commit_sha,
+      spec_tests_sha256: t2Plain.spec_tests_sha256,
+    }, verifierStage1Fail);
+    assert.equal(vFail.ok, false);
+    assert.match(vFail.next_action || '', /superseded_tests\.json/);
+
+    // 4. Write valid superseded_tests.json, confirm spec_tests_sha256 changes, and confirm gate receives supersededNodeIdsByStage.
+    await callJson('dfmcp_write_file', {
+      stage: 2,
+      path: 'superseded_tests.json',
+      content: JSON.stringify({
+        superseded: [{
+          stage: 1,
+          nodeid: 'test_stage_1.py::test_stage_1_not_found',
+          reason: 'Stage 2 specification relaxes Stage 1 rule for this path.',
+        }],
+      }),
+    }, auditor);
+    const t2WithSuperseded = await callJson('dfmcp_register_tests', { stage: 2, clauses_count: 2 }, auditor);
+    assert.equal(t2WithSuperseded.ok, true);
+    assert.notEqual(t2WithSuperseded.spec_tests_sha256, t2Plain.spec_tests_sha256);
+
+    const verifierCapture = roleCfg(cfg, 'verifier', {
+      _isolatedGateRunner: async (opts) => {
+        capturedSuperseded = opts.supersededNodeIdsByStage;
+        return okGateRunner(2)();
+      },
+    });
+    const vPass = await callJson('dfmcp_verify', {
+      stage: 2,
+      commit_sha: c2.commit_sha,
+      spec_tests_sha256: t2WithSuperseded.spec_tests_sha256,
+    }, verifierCapture);
+    assert.equal(vPass.ok, true);
+    assert.deepEqual(capturedSuperseded, { '1': ['test_stage_1.py::test_stage_1_not_found'] });
+
+    const s2 = await callJson('dfmcp_seal', {
+      stage: 2,
+      commit_sha: c2.commit_sha,
+      spec_tests_sha256: t2WithSuperseded.spec_tests_sha256,
+    }, verifierCapture);
+    assert.equal(s2.ok, true);
+    assert.equal(s2.current_state, 'SEALED');
+  } finally {
+    makeWritable(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -487,6 +487,22 @@ export function translateResponsesRequestToChat(
   return chatPayload;
 }
 
+function isValidJsonArgs(raw) {
+  if (typeof raw !== 'string') return true;
+  try {
+    JSON.parse(raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function hasTruncatedToolCall(chatJson) {
+  const choice = chatJson?.choices?.[0];
+  const toolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
+  return toolCalls.some((tc) => !isValidJsonArgs(tc?.function?.arguments));
+}
+
 /**
  * Convert an OpenAI Chat Completions JSON response into an OpenAI Responses object,
  * always preserving `requestedModel` so `harness/usage.py` records the declared mandate model.
@@ -516,6 +532,10 @@ export function translateChatCompletionToResponsesObject(
       text = '';
     }
   }
+  const finishReason = choice.finish_reason || null;
+  const validToolCalls = toolCalls.filter((tc) => isValidJsonArgs(tc?.function?.arguments));
+  const droppedTruncatedTools = validToolCalls.length < toolCalls.length;
+  toolCalls = validToolCalls;
   const output = [];
 
   if (text.length > 0 || toolCalls.length === 0) {
@@ -559,11 +579,13 @@ export function translateChatCompletionToResponsesObject(
   );
   const outputTokens = Number(u.completion_tokens ?? u.output_tokens ?? 0);
   const totalTokens = Number(u.total_tokens ?? (inputTokens + outputTokens));
+  const isIncomplete = toolCalls.length === 0 && (finishReason === 'length' || droppedTruncatedTools);
 
   return {
     id: chatJson?.id || `resp_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`,
     object: 'response',
-    status: 'completed',
+    status: isIncomplete ? 'incomplete' : 'completed',
+    ...(isIncomplete ? { incomplete_details: { reason: 'max_output_tokens' } } : {}),
     model: requestedModel || chatJson?.model || 'default',
     output,
     usage: {
@@ -1004,7 +1026,20 @@ export function createLlmProxyServer({
           if (typeof endpoint.reasoningEffort === 'string' && endpoint.reasoningEffort.length > 0) {
             chatReq.reasoning_effort = endpoint.reasoningEffort;
           }
-          const chatJson = await fetchJsonWithRetries(`${baseUrl}/chat/completions`, chatReq, endpoint);
+          let chatJson = await fetchJsonWithRetries(`${baseUrl}/chat/completions`, chatReq, endpoint);
+          if (hasTruncatedToolCall(chatJson)) {
+            const retryChatReq = {
+              ...chatReq,
+              messages: [
+                ...(chatReq.messages || []),
+                {
+                  role: 'user',
+                  content: 'Your previous tool call was truncated at max_tokens with invalid JSON arguments. Emit a short, valid tool call (under 1,500 characters) and reference files on disk or dfmcp_read_spec instead of pasting large text.',
+                },
+              ],
+            };
+            chatJson = await fetchJsonWithRetries(`${baseUrl}/chat/completions`, retryChatReq, endpoint);
+          }
           const allowedToolNames = new Set(
             (chatReq.tools || []).map((t) => t?.function?.name).filter(Boolean),
           );

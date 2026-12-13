@@ -577,7 +577,7 @@ if [[ -n "$SPEC_MANIFEST" || -n "$SPEC_DIR" ]]; then
   cat > "$PROMPT_FILE" <<EOF
 @[[${COORD_ID}]] Execute stages (${STAGE_LIST}) sequentially and autonomously with your team (@${OWNER_HANDLE}/${SEAT_PREFIX}-builder, @${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor, @${OWNER_HANDLE}/${VERIFIER_SEAT_NAME}).
 
-Locked stage specifications are preloaded in the factory manifest. Start with Stage 1 only: call \`dfmcp_prepare({ stage: 1 })\` WITHOUT \`spec_text\` (and inspect via \`dfmcp_read_spec({ stage: 1 })\`), then assign Builder and Spec-Auditor — do NOT tag Verifier during kickoff. Proceed to Stage N+1 only after Stage N is sealed. Do not ask the user questions.
+Locked stage specifications are preloaded in the factory manifest. Start with Stage 1 only: call \`dfmcp_prepare({ stage: 1 })\` WITHOUT \`spec_text\` (and inspect via \`dfmcp_read_spec({ stage: 1 })\`), then send TWO SHORT (< 1,200 chars) \`jam_send\` kickoffs (Builder and Spec-Auditor ONLY; never Verifier during kickoff) passing only stage, \`spec_sha256\`, exact workspace/spec paths, and instructing both seats to read the full spec via \`dfmcp_read_spec({ stage: N })\` or the on-disk spec file — NEVER paste full specification text into \`jam_send\`. Proceed to Stage N+1 only after Stage N is sealed. Do not ask the user questions.
 EOF
 else
   cat > "$PROMPT_FILE" <<EOF

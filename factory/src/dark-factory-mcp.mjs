@@ -62,6 +62,7 @@ export const AUDITOR_GATE_CONTRACT = Object.freeze({
     'Every test must be self-contained and state-independent: use unique identifiers per test and never assume an empty store or fresh process from earlier tests or earlier stage suites.',
     'Never assume an undocumented /reset endpoint unless explicitly defined in the specification.',
     'Use synchronous def test_* functions with httpx.Client (.status_code, never .status) and explicit assertions (no pytest.skip or swallowed exceptions).',
+    'Both --implementation-stage and the pytest fixture implementation_stage are exposed at runtime (defaulting to the stage under verification). For stage > 1, if the Stage N specification explicitly relaxes or supersedes a rule enforced by a frozen earlier stage suite k < stage, declare ONLY those superseded node IDs in Stage N superseded_tests.json (e.g. {"superseded":[{"stage":1,"nodeid":"test_stage_1.py::test_old_rule","reason":"Stage N spec relaxes ..."}]}) via dfmcp_write_file and cover the new rule in test_stage_N.py.',
   ],
 });
 
@@ -595,6 +596,127 @@ function syncPyFiles(srcDir, destDir, relFiles) {
   }
 }
 
+const SUPERSEDED_TESTS_FILE = 'superseded_tests.json';
+
+function listRegisteredCheckFiles(rootDir) {
+  const files = listPythonFilesRelative(rootDir);
+  const supersededPath = path.join(rootDir, SUPERSEDED_TESTS_FILE);
+  if (fs.existsSync(supersededPath) && fs.statSync(supersededPath).isFile()) {
+    files.push(SUPERSEDED_TESTS_FILE);
+    files.sort(codePointSort);
+  }
+  return files;
+}
+
+function loadAndValidateSupersededTests(dirPath, stage, dirs = null) {
+  if (!dirPath) return { ok: true, byStage: {}, entries: [] };
+  const filePath = path.join(dirPath, SUPERSEDED_TESTS_FILE);
+  if (!fs.existsSync(filePath)) {
+    return { ok: true, byStage: {}, entries: [] };
+  }
+  if (!fs.statSync(filePath).isFile()) {
+    return {
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      error: `${SUPERSEDED_TESTS_FILE} must be a regular JSON file.`,
+    };
+  }
+  if (stage <= 1) {
+    return {
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      error: `${SUPERSEDED_TESTS_FILE} is only allowed for stage > 1 to supersede earlier frozen stage tests.`,
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      error: `Invalid JSON in ${SUPERSEDED_TESTS_FILE}: ${err.message}`,
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.superseded) || parsed.superseded.length === 0 || parsed.superseded.length > 20) {
+    return {
+      ok: false,
+      code: 'PRECONDITION_FAILED',
+      error: `${SUPERSEDED_TESTS_FILE} must be an object with a non-empty "superseded" array (1..20 entries).`,
+    };
+  }
+
+  const byStage = {};
+  const entries = [];
+  const nodeidPattern = /^[A-Za-z0-9_./-]+\.py(?:::[A-Za-z0-9_[\].-]+)+$/;
+  const seen = new Set();
+
+  for (let i = 0; i < parsed.superseded.length; i += 1) {
+    const item = parsed.superseded[i];
+    if (!item || typeof item !== 'object') {
+      return {
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        error: `${SUPERSEDED_TESTS_FILE}[${i}] must be an object {stage, nodeid, reason}.`,
+      };
+    }
+    const targetStage = item.stage;
+    if (!Number.isInteger(targetStage) || targetStage < 1 || targetStage >= stage) {
+      return {
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        error: `${SUPERSEDED_TESTS_FILE}[${i}].stage must be an integer 1..${stage - 1} (cannot supersede current or future stages).`,
+      };
+    }
+    const rawNodeid = typeof item.nodeid === 'string' ? item.nodeid.trim().replace(/^\.\//, '') : '';
+    if (!nodeidPattern.test(rawNodeid) || rawNodeid.includes('..') || rawNodeid.startsWith('/')) {
+      return {
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        error: `${SUPERSEDED_TESTS_FILE}[${i}].nodeid "${item.nodeid}" must have format "<rel_test_file>.py::<test_name>".`,
+      };
+    }
+    const reason = typeof item.reason === 'string' ? item.reason.trim() : '';
+    if (reason.length < 10) {
+      return {
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        error: `${SUPERSEDED_TESTS_FILE}[${i}].reason must explain the later-stage override (>= 10 chars).`,
+      };
+    }
+
+    if (dirs) {
+      const kState = readRawStageState(dirs.scratchDir, targetStage);
+      const kSnap = kState?.test_snapshot_dir && fs.existsSync(kState.test_snapshot_dir)
+        ? kState.test_snapshot_dir
+        : null;
+      const kDir = kSnap || path.join(dirs.checksDir, `stage-${targetStage}`);
+      const relPy = rawNodeid.split('::', 1)[0];
+      const targetPyPath = path.resolve(kDir, relPy);
+      if (!targetPyPath.startsWith(path.resolve(kDir) + path.sep) || !fs.existsSync(targetPyPath)) {
+        return {
+          ok: false,
+          code: 'PRECONDITION_FAILED',
+          error: `${SUPERSEDED_TESTS_FILE}[${i}].nodeid references missing file "${relPy}" in Stage ${targetStage}.`,
+        };
+      }
+    }
+
+    const dedupKey = `${targetStage}::${rawNodeid}`;
+    if (!seen.has(dedupKey)) {
+      seen.add(dedupKey);
+      const keyStr = String(targetStage);
+      if (!byStage[keyStr]) byStage[keyStr] = [];
+      byStage[keyStr].push(rawNodeid);
+      entries.push({ stage: targetStage, nodeid: rawNodeid, reason });
+    }
+  }
+
+  return { ok: true, byStage, entries };
+}
+
 function createImmutableTestSnapshot(checksDir, stage, specTestsSha256, srcDir, relFiles) {
   const snapshotDir = path.join(checksDir, 'snapshots', `stage-${stage}`, specTestsSha256);
   if (!fs.existsSync(snapshotDir)) {
@@ -738,13 +860,14 @@ function collectCumulativeSuites(dirs, stage, stateMap = new Map()) {
       missing.push(k);
       continue;
     }
+    const registeredFiles = listRegisteredCheckFiles(chosenDir);
     const pyFiles = listPythonFilesRelative(chosenDir);
     const testFiles = filterTestPyFiles(pyFiles);
     if (testFiles.length === 0) {
       missing.push(k);
       continue;
     }
-    const diskSha = computeFilesSha256(chosenDir, pyFiles);
+    const diskSha = computeFilesSha256(chosenDir, registeredFiles);
     if (kState?.spec_tests_sha256 && kState.spec_tests_sha256 !== diskSha) {
       return {
         ok: false,
@@ -1275,6 +1398,12 @@ async function handlePrepare(args, config) {
     });
   }
 
+  const trimmedSpecText = rawSpecExact.trim();
+  const isTruncatedSpecText = specBytes > 2000;
+  const returnedSpecText = isTruncatedSpecText
+    ? `${trimmedSpecText.slice(0, 500).trim()}\n... [truncated in dfmcp_prepare; read full spec via dfmcp_read_spec({ stage: ${args.stage} }) or on-disk file]`
+    : trimmedSpecText;
+
   return toolJsonResult({
     ok: true,
     stage: lockResult.prepared.stage,
@@ -1283,14 +1412,18 @@ async function handlePrepare(args, config) {
     current_state: lockResult.state.current_state,
     spec_sha256: specSha256,
     spec_bytes: specBytes,
+    ...(isTruncatedSpecText ? { spec_text_truncated: true } : {}),
     builderWorktreeDir: lockResult.prepared.builderWorktreeDir,
     stageDir: lockResult.prepared.stageDir,
     auditorDir: lockResult.prepared.auditorDir,
     builderSpecPath: lockResult.worktreeSpecPath,
-    specText: rawSpecExact.trim(),
+    specText: returnedSpecText,
     specSource,
     baseCommitSha: lockResult.prepared.baseCommitSha,
     auditor_gate_contract: AUDITOR_GATE_CONTRACT,
+    ...(!lockResult.alreadySealed ? {
+      next_action: `Stage ${args.stage} is ready. Send TWO SHORT jam_send messages (< 1,200 chars each): one to Builder and one to Spec-Auditor (NEVER Verifier during kickoff). NEVER paste full specification text into jam_send (BAND 5,000-char limit and tool-call output truncation); pass ONLY stage=${args.stage}, spec_sha256="${specSha256}", stageDir="${lockResult.prepared.stageDir}", builderSpecPath="${lockResult.worktreeSpecPath}" (to Builder), auditorDir="${lockResult.prepared.auditorDir}" (to Spec-Auditor), and instruct both seats to read the exact spec via dfmcp_read_spec({ stage: ${args.stage} }) or the on-disk spec file.`,
+    } : {}),
   });
 }
 
@@ -1744,14 +1877,28 @@ async function handleRegisterTests(args, config) {
       };
     }
 
-    if (path.resolve(sourceDir) !== path.resolve(targetChecksDir)) {
-      syncPyFiles(sourceDir, targetChecksDir, sourcePyFiles);
+    const supersededCheck = loadAndValidateSupersededTests(sourceDir, args.stage, dirs);
+    if (!supersededCheck.ok) {
+      return {
+        earlyPayload: {
+          ok: false,
+          code: supersededCheck.code,
+          stage: args.stage,
+          error: `ACTION_REQUIRED: ${supersededCheck.error} Rewrite or remove ${SUPERSEDED_TESTS_FILE} via dfmcp_write_file, then call dfmcp_register_tests again.`,
+        },
+      };
     }
 
+    const sourceFilesToSync = listRegisteredCheckFiles(sourceDir);
+    if (path.resolve(sourceDir) !== path.resolve(targetChecksDir)) {
+      syncPyFiles(sourceDir, targetChecksDir, sourceFilesToSync);
+    }
+
+    const registeredAllFiles = listRegisteredCheckFiles(targetChecksDir);
     const registeredPyFiles = listPythonFilesRelative(targetChecksDir);
     const registeredTestFiles = filterTestPyFiles(registeredPyFiles);
-    const finalSha = computeFilesSha256(targetChecksDir, registeredPyFiles);
-    const snapshotDir = createImmutableTestSnapshot(dirs.checksDir, args.stage, finalSha, targetChecksDir, registeredPyFiles);
+    const finalSha = computeFilesSha256(targetChecksDir, registeredAllFiles);
+    const snapshotDir = createImmutableTestSnapshot(dirs.checksDir, args.stage, finalSha, targetChecksDir, registeredAllFiles);
 
     const cumulativeDigests = {};
     for (let k = 1; k < args.stage; k += 1) {
@@ -1761,7 +1908,7 @@ async function handleRegisterTests(args, config) {
       } else {
         const kDir = path.join(dirs.checksDir, `stage-${k}`);
         if (fs.existsSync(kDir)) {
-          const kFiles = listPythonFilesRelative(kDir);
+          const kFiles = listRegisteredCheckFiles(kDir);
           if (kFiles.length > 0) cumulativeDigests[String(k)] = computeFilesSha256(kDir, kFiles);
         }
       }
@@ -2348,11 +2495,18 @@ async function handleVerify(args, config) {
     git(dirs.resultDir, ['worktree', 'add', '--detach', tmpWorktree, resolvedSha]);
     const stageDir = path.join(tmpWorktree, `stage-${args.stage}`);
 
+    const currentSuiteDir = suiteDirs[String(args.stage)];
+    const supersededCheck = loadAndValidateSupersededTests(currentSuiteDir, args.stage, dirs);
+    if (!supersededCheck.ok) {
+      throw Object.assign(new Error(supersededCheck.error), { code: supersededCheck.code });
+    }
+
     isolatedRes = await isolatedGateRunner({
       stageDir,
       stage: args.stage,
       checksRootDir: dirs.checksDir,
       suiteDirOverrides: suiteDirs,
+      supersededNodeIdsByStage: supersededCheck.byStage,
       buildTimeoutSec: config.buildTimeoutSec,
       startTimeoutSec: config.startTimeoutSec,
       healthTimeoutSec: config.healthTimeoutSec,
@@ -2586,6 +2740,18 @@ async function handleVerify(args, config) {
   }
 
   const ok = Boolean(completed.ok);
+  const currentStagePassed = suitesSummary.find((s) => s.stage === args.stage)?.passed === true;
+  const failedEarlierStages = suitesSummary.filter((s) => s.stage < args.stage && s.passed === false).map((s) => s.stage);
+  const hasSupersededCandidate = Boolean(
+    !ok
+    && args.stage > 1
+    && completed.resultCode === RESULT_CODES.TEST_FAILURE
+    && currentStagePassed
+    && failedEarlierStages.length > 0,
+  );
+  const supersededGuidance = hasSupersededCandidate
+    ? ` NOTE FOR COORDINATOR & SPEC-AUDITOR: Stage ${args.stage} suite passed while ONLY frozen earlier suite(s) [${failedEarlierStages.join(', ')}] failed. If Stage ${args.stage}'s spec explicitly relaxes or supersedes a rule tested by Stage ${failedEarlierStages.join(', ')}, Coordinator should direct Spec-Auditor to declare ONLY those superseded node IDs with reason in Stage ${args.stage} superseded_tests.json (e.g. {"superseded":[{"stage":${failedEarlierStages[0]},"nodeid":"test_stage_${failedEarlierStages[0]}.py::test_...","reason":"..."}]}) via dfmcp_write_file, ensure test_stage_${args.stage}.py covers the new contract, and call dfmcp_register_tests.`
+    : '';
   return toolJsonResult({
     ok,
     ...(ok ? {} : { code: completed.resultCode }),
@@ -2613,8 +2779,10 @@ async function handleVerify(args, config) {
       : completed.state.current_state === STAGE_STATES.RECOVERY
         ? `Verification hit ${completed.resultCode} (${completed.record.failure_phase}) for Stage ${args.stage} (not an application test failure; Docker resources cleaned up; recovery_count=${completed.state.recovery_count || 0}). Send ONE concise jam_send to Coordinator's exact @handle reporting this infrastructure/recovery status and wait: a bounded retry (up to 2 recovery retries per pair) on this same (commit_sha, spec_tests_sha256) pair is permitted if Coordinator instructs retry, then reply 'Done.'.`
         : completed.state.escalation_recommended
-          ? `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}, consecutive=${completed.state.consecutive_failure_count}, same_diagnosis=${completed.state.same_diagnosis_count}) for Stage ${args.stage}. Escalate to Coordinator's exact @handle via jam_send with the repeated error pattern and attempted commit hashes (or wait for new Builder/Spec-Auditor inputs), then reply 'Done.'.`
-          : `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}) for Stage ${args.stage}! Immediately call jam_send to Builder's exact @handle with failure_phase="${completed.record.failure_phase}" and the verbatim distilled_logs, then reply 'Done.'.`,
+          ? `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}, consecutive=${completed.state.consecutive_failure_count}, same_diagnosis=${completed.state.same_diagnosis_count}) for Stage ${args.stage}. Escalate to Coordinator's exact @handle via jam_send with the repeated error pattern and attempted commit hashes (or wait for new Builder/Spec-Auditor inputs), then reply 'Done.'.${supersededGuidance}`
+          : hasSupersededCandidate
+            ? `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}) in Stage ${failedEarlierStages.join(', ')} while Stage ${args.stage} passed. Report to Coordinator's exact @handle (and if regression, also Builder's @handle) with failure_phase="${completed.record.failure_phase}" and distilled_logs.${supersededGuidance} Then reply 'Done.'.`
+            : `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}) for Stage ${args.stage}! Immediately call jam_send to Builder's exact @handle with failure_phase="${completed.record.failure_phase}" and the verbatim distilled_logs, then reply 'Done.'.`,
   });
 }
 

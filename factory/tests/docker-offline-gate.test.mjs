@@ -257,3 +257,91 @@ test('runIsolatedServiceGate cleans up named runner, service, network, and image
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('runIsolatedServiceGate passes --implementation-stage and deselects ONLY superseded earlier-stage nodeids cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-gate-supersede-'));
+  try {
+    const stageDir = makeMinimalServiceDir(tmpDir, 'BOOT_MARKER_SUPERSEDE');
+    const checksRoot = path.join(tmpDir, 'checks');
+    fs.mkdirSync(path.join(checksRoot, 'stage-1'), { recursive: true });
+    fs.mkdirSync(path.join(checksRoot, 'stage-2'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(checksRoot, 'stage-1', 'test_stage_1.py'),
+      [
+        'import os, httpx',
+        'BASE_URL = os.environ["BASE_URL"]',
+        'def test_kept_health():',
+        '    r = httpx.get(f"{BASE_URL}/health", timeout=2.0)',
+        '    assert r.status_code == 200',
+        'def test_strict_rule_superseded_in_stage_2():',
+        '    r = httpx.get(f"{BASE_URL}/items", timeout=2.0)',
+        '    assert r.status_code == 409',
+        'def test_implementation_stage_fixture(implementation_stage):',
+        '    assert implementation_stage == 2',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(checksRoot, 'stage-2', 'test_stage_2.py'),
+      [
+        'import os, httpx',
+        'BASE_URL = os.environ["BASE_URL"]',
+        'def test_stage_2_relaxed_rule():',
+        '    r = httpx.get(f"{BASE_URL}/items", timeout=2.0)',
+        '    assert r.status_code == 200',
+        '    assert r.json()["items"] == [1, 2]',
+        '',
+      ].join('\n'),
+    );
+
+    // 1. Without supersededNodeIdsByStage, Stage 1 fails on the superseded strict rule.
+    const failRes = await runIsolatedServiceGate({
+      stageDir,
+      stage: 2,
+      checksRootDir: checksRoot,
+      healthTimeoutSec: 30,
+      suiteTimeoutSec: 30,
+    });
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.resultCode, 'TEST_FAILURE');
+    assert.equal(failRes.suites[0].passed, false);
+    assert.equal(failRes.suites[1].passed, true);
+
+    // 2. Deselecting ONLY the superseded nodeid allows Stage 1 (with implementation_stage == 2) + Stage 2 to pass.
+    const passRes = await runIsolatedServiceGate({
+      stageDir,
+      stage: 2,
+      checksRootDir: checksRoot,
+      supersededNodeIdsByStage: {
+        1: ['test_stage_1.py::test_strict_rule_superseded_in_stage_2'],
+      },
+      healthTimeoutSec: 30,
+      suiteTimeoutSec: 30,
+    });
+    assert.equal(passRes.ok, true, passRes.error || '');
+    assert.equal(passRes.suites[0].passed, true);
+    assert.equal(passRes.suites[1].passed, true);
+
+    // 3. Guardrail: deselecting every test in an earlier suite must fail cleanly.
+    const allDeselectedRes = await runIsolatedServiceGate({
+      stageDir,
+      stage: 2,
+      checksRootDir: checksRoot,
+      supersededNodeIdsByStage: {
+        1: [
+          'test_stage_1.py::test_kept_health',
+          'test_stage_1.py::test_strict_rule_superseded_in_stage_2',
+          'test_stage_1.py::test_implementation_stage_fixture',
+        ],
+      },
+      healthTimeoutSec: 30,
+      suiteTimeoutSec: 30,
+    });
+    assert.equal(allDeselectedRes.ok, false);
+    assert.equal(allDeselectedRes.suites[0].passed, false);
+    assertNoLeakedGateDockerResources();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

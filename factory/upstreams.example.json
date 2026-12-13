@@ -20,6 +20,7 @@
           "request_user_input",
           "view_image"
         ],
+        "maxTokens": 8192,
         "maxRetries": 2,
         "retryBaseMs": 500,
         "timeoutMs": 120000
@@ -60,6 +61,7 @@
           "request_user_input",
           "view_image"
         ],
+        "maxTokens": 8192,
         "maxRetries": 2,
         "retryBaseMs": 500,
         "timeoutMs": 120000
