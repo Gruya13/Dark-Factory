@@ -63,6 +63,7 @@ export const AUDITOR_GATE_CONTRACT = Object.freeze({
     'Never assume an undocumented /reset endpoint unless explicitly defined in the specification.',
     'Use synchronous def test_* functions with httpx.Client (.status_code, never .status) and explicit assertions (no pytest.skip or swallowed exceptions).',
     'Both --implementation-stage and the pytest fixture implementation_stage are exposed at runtime (defaulting to the stage under verification). For stage > 1, if the Stage N specification explicitly relaxes or supersedes a rule enforced by a frozen earlier stage suite k < stage, declare ONLY those superseded node IDs in Stage N superseded_tests.json (e.g. {"superseded":[{"stage":1,"nodeid":"test_stage_1.py::test_old_rule","reason":"Stage N spec relaxes ..."}]}) via dfmcp_write_file and cover the new rule in test_stage_N.py.',
+    'When a specification sets a response deadline or concurrency target, keep populated latency and concurrency tests representative yet concise so each suite finishes well inside the 180s internal per-suite timeout, and measure individual response times (reporting the slowest case).',
   ],
 });
 
