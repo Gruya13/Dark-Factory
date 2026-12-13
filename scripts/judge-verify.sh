@@ -23,6 +23,7 @@ USAGE_LOG=""
 ROOM_TRANSCRIPT=""
 SKIP_HARNESS_RUN="0"
 KEEP_TMP="0"
+STRICT_COMMITTED="0"
 
 usage() {
   cat <<'EOF'
@@ -37,6 +38,7 @@ Options:
   --usage-log <path>        Optional override for llm-usage.jsonl
   --room-transcript <path>  Optional override for room-messages.txt
   --skip-harness-run        Skip official `harness run --all --mode isolated`
+  --strict-committed        Fail if room.json or usage.json are missing from clean git clone
   --keep-tmp                Keep temporary /tmp/judge-clean-clone-* directory
   -h, --help                Show help
 EOF
@@ -52,6 +54,7 @@ while [[ $# -gt 0 ]]; do
     --usage-log) USAGE_LOG="$2"; shift 2 ;;
     --room-transcript) ROOM_TRANSCRIPT="$2"; shift 2 ;;
     --skip-harness-run) SKIP_HARNESS_RUN="1"; shift 1 ;;
+    --strict-committed) STRICT_COMMITTED="1"; shift 1 ;;
     --keep-tmp) KEEP_TMP="1"; shift 1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -104,7 +107,16 @@ SUBMISSION="${TMP_DIR}/submission"
 echo "=== [1/7] Clean git clone -> ${SUBMISSION} ==="
 git clone --no-hardlinks --quiet "$RESULT_SRC" "$SUBMISSION"
 git -C "$SUBMISSION" fetch --tags --quiet
-cp "$ROOM_JSON" "${SUBMISSION}/room.json"
+ROOM_COMMITTED="1"
+if [[ ! -f "${SUBMISSION}/room.json" ]]; then
+  ROOM_COMMITTED="0"
+  if [[ "$STRICT_COMMITTED" == "1" ]]; then
+    echo "STRICT_COMMITTED_FAIL: room.json is not committed in ${RESULT_SRC}" >&2
+    exit 1
+  fi
+  echo "WARN: room.json is not committed in clean clone; copying from ${ROOM_JSON} for check." >&2
+  cp "$ROOM_JSON" "${SUBMISSION}/room.json"
+fi
 echo "Tags: $(git -C "$SUBMISSION" tag --list 'stage-*-green' | tr '\n' ' ')"
 
 echo "=== [2/7] Forbidden-artifact & symlink hygiene scan ==="
@@ -125,10 +137,20 @@ PYTHONPATH="$HARNESS_ROOT" "$HARNESS_PYTHON" -m harness check --track "$TRACK" "
 
 echo "=== [4/7] Official harness usage & model review ==="
 USAGE_OUT="${SUBMISSION}/usage.json"
-if [[ -f "${RESULT_SRC}/usage.json" ]]; then
-  cp "${RESULT_SRC}/usage.json" "$USAGE_OUT"
-else
-  PYTHONPATH="$HARNESS_ROOT" "$HARNESS_PYTHON" -m harness usage --out "$USAGE_OUT" "$RUN_ROOT"
+USAGE_COMMITTED="1"
+if [[ ! -f "$USAGE_OUT" ]]; then
+  USAGE_COMMITTED="0"
+  if [[ "$STRICT_COMMITTED" == "1" ]]; then
+    echo "STRICT_COMMITTED_FAIL: usage.json is not committed in ${RESULT_SRC}" >&2
+    exit 1
+  fi
+  if [[ -f "${RESULT_SRC}/usage.json" ]]; then
+    echo "WARN: usage.json exists untracked in ${RESULT_SRC}; copying for check." >&2
+    cp "${RESULT_SRC}/usage.json" "$USAGE_OUT"
+  else
+    echo "WARN: usage.json not committed in ${RESULT_SRC}; generating locally for check." >&2
+    PYTHONPATH="$HARNESS_ROOT" "$HARNESS_PYTHON" -m harness usage --out "$USAGE_OUT" "$RUN_ROOT"
+  fi
 fi
 
 PYTHONPATH="$HARNESS_ROOT" "$HARNESS_PYTHON" - "$SUBMISSION" "$USAGE_OUT" <<'PY'
@@ -209,10 +231,37 @@ else
     --mode isolated \
     --out "${TMP_DIR}/harness-run-out"
   HARNESS_RUN_EXECUTED="1"
+
+  SUMMARY_JSON="${TMP_DIR}/harness-run-out/summary.json"
+  if [[ ! -f "$SUMMARY_JSON" ]]; then
+    echo "FAIL: summary.json missing after official harness run: ${SUMMARY_JSON}" >&2
+    exit 1
+  fi
+  PYTHONPATH="$HARNESS_ROOT" "$HARNESS_PYTHON" - "$SUMMARY_JSON" "$STAGE_COUNT" <<'PY'
+import json
+import pathlib
+import sys
+
+summary = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+expected_count = int(sys.argv[2])
+folders = summary.get("folders") or {}
+for stage_num in range(1, expected_count + 1):
+    key = str(stage_num)
+    entry = folders.get(key)
+    if not isinstance(entry, dict):
+        raise SystemExit(f"SUMMARY_STAGE_MISSING: stage-{key} missing from summary.json folders")
+    claimed = entry.get("claimed") is True
+    overshoot = entry.get("overshoot")
+    print(f"Summary stage-{key}: claimed={claimed}, overshoot={overshoot}, share={entry.get('share')}")
+    if overshoot:
+        raise SystemExit(f"SUMMARY_STAGE_OVERSHOOT: stage-{key} has overshoot={overshoot}")
+    if not claimed:
+        raise SystemExit(f"SUMMARY_STAGE_NOT_CLAIMED: stage-{key} did not claim its stage in summary.json")
+PY
 fi
 
 if [[ "$HARNESS_RUN_EXECUTED" == "1" ]]; then
-  echo "JUDGE_VERIFY_OK run=$(basename "$RUN_ROOT") track=${TRACK} stages_built=${STAGE_COUNT} harness_run=executed"
+  echo "JUDGE_VERIFY_OK run=$(basename "$RUN_ROOT") track=${TRACK} stages_built=${STAGE_COUNT} harness_run=executed room_committed=${ROOM_COMMITTED} usage_committed=${USAGE_COMMITTED}"
 else
   echo "JUDGE_VERIFY_INCOMPLETE run=$(basename "$RUN_ROOT") track=${TRACK} stages_built=${STAGE_COUNT} harness_run=skipped reason=${HARNESS_SKIP_REASON}"
   if [[ "$HARNESS_SKIP_REASON" == "missing-challenge-dir" ]]; then

@@ -1,6 +1,6 @@
-# Proof-Gated Dark Factory v2.1 — Operativni Manifest
+# Proof-Gated Dark Factory v2.2 — Operativni Manifest
 
-> Glavni referentni dokument za učešće na **Starfield Labs × BAND Dark Factory Hackathon** (14.–21. decembar 2026; rok za predaju: **ponedeljak, 21. decembar u 18:00 CET / 17:00 UTC**).
+> Glavni referentni dokument za učešće na **Starfield Labs × BAND Dark Factory Hackathon** (14.–21. decembar 2026; rok za predaju: **ponedeljak, 21. decembar u 18:00 CET / 17:00 UTC**). Zvanični paket [`arena/starfield-buildathon-2026`](file:///home/gru/Projects/Dark-Factory/arena/starfield-buildathon-2026) (`d21d7bc`, track `exposure`, `54/54` SHA-256 potvrđeno) preuzet i verifikovan (**`90/90` testova zeleno**).
 
 ---
 
@@ -37,10 +37,10 @@ Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski p
 - [x] **Kick-off & Live Q&A, BAND Pro kod i YouTube video:** Kick-off je **ponedeljak, 14. decembar u 18:00 CET (`17:00 UTC`)** na Starfield Labs Discord **Main Stage**-u (dele se faze, testovi i težine bodovanja; `ofermend` daje **BAND Pro promo kod** na kick-offu). Zadatak još nije objavljen zaključno sa 11. dec uveče (očekuje se ~12. dec uz email + site notifikaciju). Demo video (≤ 5 min, sa obaveznim snimkom BAND Desktop sobe) prihvata **YouTube link ili direktan upload**. Proglašenje pobednika: kraj prve nedelje januara.
 - [x] **Struktura mandata iz tutorijala (`write-agent-mandate-ai-hackathon-team`):** organizatori preporučuju 4 jasna naslova (`## Owns`, `## Picks up work`, `## Passes work on`, `## Says no when`) + strogi generički test (*„da li drugi tim za potpuno drugačiji zadatak može koristiti mandate kakvi jesu”*).
 
-**Prilagođena 3-Frontier multi-harness strategija (11. decembar — bez `≤ 32B` ograničenja, provereno uživo u BAND sobi):**
-- **`Coordinator` + `Verifier` (Familija #1 — `Codex` `codex-app-server` + `DeepSeek API`):** `deepseek-flash` (i `deepseek-flash-verifier` bez `exec_command`/`write_stdin`) preko `~/.codex-dark-factory` → `llm-proxy.mjs`.
+**Prilagođena 3-Frontier multi-harness strategija (11.–13. decembar — bez `≤ 32B` ograničenja, mapiranje modela i provajdera):**
+- **`Coordinator` + `Verifier` (Familija #1 — `Codex` `codex-app-server` + `DeepSeek API`):** `deepseek-flash` (Coordinator) i `deepseek-flash-verifier` (Verifier — lokalni alias u `upstreams.json` ka `https://api.deepseek.com/v1` `deepseek-flash` sa nezavisnim `maxConcurrency: 2` slotom, dok `mandates/spike-verifier.md` deklariše stvarni `Model: deepseek-flash`; oba bez shell-a uz `-c features.shell_tool=false`) preko `~/.codex-dark-factory` → `llm-proxy.mjs`.
 - **`Builder` (Familija #2 — `Antigravity` `agy acp` + Google Gemini 4):** `gemini-4-hydrogen` (`thought_level: high` / `Gemini 4 Hydrogen (High)`) u izolovanom `~/.gemini-df-builder` (`scripts/setup-agy-home.sh` + `scripts/agy-df-builder.sh`), sa isključivo `factory` MCP serverom (`DF_SEAT_ROLE=builder`) i Builder mandatom u `config/GEMINI.md`.
-- **`Spec-Auditor` (Familija #3 — `Codex` `codex-app-server` + OpenAI ChatGPT pretplata):** `gpt-6.2-sol` (`--runtime-effort high`, `--runtime-auth subscription`) u izolovanom `~/.codex-df-chatgpt` (`scripts/codex-df-chatgpt-seat.sh`, bez `llm-proxy.mjs` i bez globalnog `agents_gpt.md`), za 0 korelisanih slepih tačaka naspram `Builder`-a.
+- **`Spec-Auditor` (Familija #3 — `Codex` `codex-app-server` + OpenAI ChatGPT pretplata):** `gpt-6.2-sol` (`--runtime-effort high`, `--runtime-auth subscription`, `-c features.shell_tool=false`, sada podržan i u `starfield-buildathon-2026/harness/usage.py` `PRICES`) u izolovanom `~/.codex-df-chatgpt` (`scripts/codex-df-chatgpt-seat.sh`, bez `llm-proxy.mjs` i bez globalnog `agents_gpt.md`), za 0 korelisanih slepih tačaka naspram `Builder`-a.
 *(Napomena: `twilightster` pitao 11. dec da li BAND routine od strane Lead agenta spada u steering — bez odgovora organizatora, ne oslanjamo se na to. API + Colab `~265.6 CU` sa `L4`/`A100` ostaju spremni kao puna lokalna/cloud rezerva.)*
 
 ### Tabela izvora pravila i status provere
@@ -258,34 +258,40 @@ Dark-Factory/
   - **Nezavisna eksterna crna-kutija / `SIGKILL` provera nad `stage-4/` (`10/10` PASS, ocena `9.6/10`):** offline build `2.0 s`, 50-thread SQLite `claim` (`WAL + synchronous=NORMAL + BEGIN IMMEDIATE`), `Idempotency-Key`, virtuelni sat/DLQ/monotoni `fencing_token`, Web UI `0` `innerHTML` + `++refreshSeq`, `depends_on` DAG, SHA-256 `/audit` lanac, `btrfs` `200` upisa za `0.25 s` (`1.25 ms/tx`, **41×** brže od starog ledger `51.94 ms/commit`), stvarni `docker kill -s KILL` + `/data` zamena kontejnera i tamper detekcija (`GET /audit/verify` → `valid: False`); sitna opaska: `store.py` (883L) i `static/index.html` (593L) mogu u sitnije module.
 - [x] **Pred-takmičarski sistematski audit & 7 zakrpa pred objavu zadatka (`pre-kickoff-audit.test.mjs`, **`83/83` testova**):**
   - Graceful `SIGTERM` → 5 s → `SIGKILL` timeout + `DEFAULT_OFFICIAL_TIMEOUT_SEC = 300` + `String(claimed_stage)` u [`docker-offline-gate.mjs`](file:///home/gru/Projects/Dark-Factory/factory/src/docker-offline-gate.mjs); per-run `POST /admin/usage-log` u [`llm-proxy.mjs`](file:///home/gru/Projects/Dark-Factory/factory/src/llm-proxy.mjs); ispravljen kickoff prompt bez `./task-specs/`, dinamički `--trust-dir` do `--max-stages` i čekanje da 4 seat-a budu `Connected` u [`launch-factory-run.sh`](file:///home/gru/Projects/Dark-Factory/scripts/launch-factory-run.sh); tehnički plafon `1..8` faza kroz sve module (uz netaknut default `4`); PID-svesni `withStageStateLock` oporavak mrtvog PID-a; fleksibilniji `PORT`/`"health"` u `validateSubmissionHygiene`; `--harness-root`/`--harness-python` u [`judge-verify.sh`](file:///home/gru/Projects/Dark-Factory/scripts/judge-verify.sh) (`5/5` novih testova, **`83/83`** ceo suite).
-- [x] **Zamrzavanje mandata git tagom `mandates-frozen-pre-reveal` (`80c89df`):** anotirani tag nepromenjen i mandati netaknuti pre objave zadatka (`0` `vocabulary.py` prekršaja).
+- [x] **Starfield × BAND v2.2 audit zakrpe za zvanični `exposure` paket ([`starfield-audit.test.mjs`](file:///home/gru/Projects/Dark-Factory/factory/tests/starfield-audit.test.mjs), **`90/90` testova zeleno**):**
+  - **Klasifikacija `harness run` infra vs app grešaka:** [`runOfficialHarnessGate`](file:///home/gru/Projects/Dark-Factory/factory/src/docker-offline-gate.mjs), [`dark-factory-mcp.mjs`](file:///home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs) i [`log-distiller.mjs`](file:///home/gru/Projects/Dark-Factory/factory/src/log-distiller.mjs) čitaju `report.json` (`state`, `checks`) i `startup.log` — nedostupan Docker / kvar runner-a (`state="error"`, prazan `checks`) daje `INFRASTRUCTURE_ERROR` → `RECOVERY` (uz dozvoljen ograničen retry istog para bez `ALREADY_FAILED`), dok stvarni build/health/test padovi ostaju `BUILD_FAILURE`/`HEALTH_FAILURE`/`TEST_FAILURE`.
+  - **Fail-closed provera tima & proxy loga ([`launch-factory-run.sh`](file:///home/gru/Projects/Dark-Factory/scripts/launch-factory-run.sh)):** ne šalje kickoff poruku ako sva 4 očekivana naloga nisu pojedinačno `Connected` u `band list`, prisutna u `band room participants`, ako `COORD_ID` nije tačno jedan neprazan ID (sa podrškom za `(id=...)` i `(role=..., id=...)`) ili ako `POST /admin/usage-log` + `GET /health` ne potvrde izolovan `usageLogPath`.
+  - **Zaštita soba & stroža sudijska provera:** [`reset-live-room.sh`](file:///home/gru/Projects/Dark-Factory/scripts/reset-live-room.sh) podrazumevano čuva postojeće BAND sobe (zahteva `--delete-all-rooms`) i sužava Docker čišćenje na `df-*` prefikse (`--prune-docker` opciono); [`judge-verify.sh`](file:///home/gru/Projects/Dark-Factory/scripts/judge-verify.sh) dodaje `--strict-committed`, upozorava kad `room.json`/`usage.json` nisu commit-ovani u `result/`, i u Koraku 7 obavezno proverava `summary.json` (`claimed=True` i `!overshoot` za sve faze); [`setup-codex-home.sh`](file:///home/gru/Projects/Dark-Factory/scripts/setup-codex-home.sh) podržava opcioni `--tool-timeout-sec` (default `600`).
+  - **Generički mandati za pun chunked spec handoff & `RECOVERY` retry ([`factory/mandates/*.md`](file:///home/gru/Projects/Dark-Factory/factory/mandates/coordinator.md)):** ažurirani za numerisano slanje dugih faza (`<= 4,000` znakova po poruci), paginirani `dfmcp_read_spec` (`next_offset` dok `has_more=false`) uključujući `Verifier`-a, rešavanje odsutnog seat-a u sobi, i ograničeni retry izuzetak pri `RECOVERY`; [`mandates-lint.test.mjs`](file:///home/gru/Projects/Dark-Factory/factory/tests/mandates-lint.test.mjs) potvrđuje `0` prekršaja kroz **oba** paketa (`tlv-buildathon-2026` i `starfield-buildathon-2026` uključujući `exposure`). *(Istorijski anotirani tag `mandates-frozen-pre-reveal` na `80c89df` ostavljen netaknut.)*
+- [x] **Zamrzavanje inicijalnih mandata git tagom `mandates-frozen-pre-reveal` (`80c89df`):** anotirani tag netaknut iz faze pre objave zadatka.
 
 ---
 
 ### FAZA III — Otkrivanje Zadatka, Pre-Kickoff Provere i `harness` Diff (`0–4 CU` iz rezerve)
 
-#### Dan 7–8 — Subota–Nedelja, 12.–13. decembar: Analiza Zadatka, Praktični Testovi i Post-Reveal Lint
-- [ ] Čitanje objavljenog zadatka (~12. dec) **bez dodavanja task-specifičnih detalja u mandate**
-- [ ] **Dva praktična testa pre 14. decembra:** (1) ponoviti isti **ledger** prompt na v2 u čistoj BAND sobi i prvo proveriti `events.jsonl` / `stage-4-state.json` da li watchdog beleži `TIMEOUT` / `RECOVERY` kod 600s zastoja; (2) na `official` režimu (`--track dispatch`) potvrditi uživo tok bez `SPEC_CONFLICT` trenja (`dfmcp_prepare` bez `spec_text` + `dfmcp_read_spec`).
-- [ ] **[RT-08]** `diff` zvaničnog `harness/` paketa naspram `arena/tlv-buildathon-2026/harness/` i provera svih pravila u tabeli izvora (posebno `control.py` / `KILLED` `SIGKILL` provera trajnosti nad zvaničnim track-om).
-- [ ] **[RT-11]** *Post-reveal lint* mandata protiv rečnika novog zadatka (dozvoljene samo generičke izmene uz novi git tag)
-- [x] `docker pull` baznih Python slika (`python:3.12-alpine`, `python:3.12-slim` uz postojeće `node:22-alpine`/`node:22-bookworm-slim` i `df-harness-runner`); ostaje proba snimanja BAND Desktop prozora posle objave zadatka / pre Run #1
+#### Dan 7–8 — Subota–Nedelja, 12.–13. decembar: Analiza Zadatka, `starfield-buildathon-2026` Diff i Post-Reveal Lint
+- [x] Preuzet zvanični paket [`arena/starfield-buildathon-2026`](file:///home/gru/Projects/Dark-Factory/arena/starfield-buildathon-2026) (`d21d7bc`, track `exposure`, `.venv` Python `3.12.16` sa `requirements.txt`, `54/54` SHA-256 u `kickoff-manifest.json` potvrđeno; spec veličine: Stage 1 `14,284 B`, Stage 2 `10,527 B`, Stage 3 `5,327 B`, Stage 4 `5,566 B` — **bez unošenja `exposure` pojmova u mandate**).
+- [x] **[RT-08]** `diff` zvaničnog `harness/` naspram `arena/tlv-buildathon-2026/harness/`: izmenjeno **5 od 17** fajlova (`check.py` `_other_track` detekcija tuđeg track-a, `cli.py` `SUITE_TIMEOUT=3600` i `dd.stop(runner)` na timeout u `isolated` režimu, `control.py` dodat `"exposure"` u `KILLED` `SIGKILL` listu, `docker_driver.py` dodat `host_cpus()`, `usage.py` dodate cene za `claude-haiku-5-5`, `gpt-6-sol`, `gpt-6.2-sol`, `gpt-6.2-astra`). Napomena za `exposure` bodovanje: faze 3 i 4 nose 70% Exposure komponente i zahtevaju lokalno poređenje dnevnog plana naspram početne strategije simulatorom organizatora (`participant-guide.md`).
+- [x] **[RT-11]** *Post-reveal lint* i Starfield *preflight* (`launch-factory-run.sh --preset 3-frontier --track exposure --harness-root "$H" --harness-python "$H/.venv/bin/python" --dry-run`): potvrđeno `OK — exposure, official, 4/4 SHA-256, mandati` (`check._mandates(..., "exposure") = []`).
+- [x] `docker pull` baznih Python slika (`python:3.12-alpine`, `python:3.12-slim` uz postojeće `node:22-alpine`/`node:22-bookworm-slim` i `df-harness-runner`); ostaje čista živa `exposure` proba u novoj BAND sobi i provera snimanja BAND Desktop prozora pred Run #1.
 
 ---
 
 ### FAZA IV — Zvanični Build Window: 3 Glavna + 1 Rezervni 3-Frontier Run (Colab `~265.6 CU` kao rezerva)
 
 #### Dan 9 — Ponedeljak, 14. decembar (od 18:00 CET): Kick-off i Zvanični Run #1
-- [ ] Kick-off stream: preuzimanje zvaničnih faza/testova, unos BAND Pro promo koda, usklađivanje težina bodovanja (stages / app quality / collaboration)
-- [ ] Pre-Run Checklist: `scripts/ensure-services.sh` (proxy, BAND Desktop, Docker), zaključan `upstreams.json` (sa tačnim deklarisanim `Model:` ID-evima), `scripts/launch-factory-run.sh --preset 3-frontier --prepare-only --run-id official-run-1` (uz `--spec-dir` ili `--spec-dir ""`), nova prazna BAND soba, čist `runs/official-run-1/result/` repo + prazan `MEMORY.md`, `systemd-inhibit` + `scripts/record-run.sh` (`h264_vaapi`)
+- [ ] Kick-off stream: provera da li je organizator ažurirao `starfield-buildathon-2026`, unos BAND Pro promo koda, usklađivanje težina bodovanja (stages / app quality / collaboration)
+- [ ] Pre-Run Checklist: `scripts/ensure-services.sh` (proxy, BAND Desktop, Docker), zaključan `upstreams.json` (sa tačnim deklarisanim `Model:` ID-evima), čista pokretačka komanda sa obaveznim Starfield parametrima (`H="/home/gru/Projects/Dark-Factory/arena/starfield-buildathon-2026"`; **bez `--spec-dir` i bez `toy` `--scaffold-dir`**):
+  `scripts/launch-factory-run.sh --preset 3-frontier --track exposure --harness-root "$H" --harness-python "$H/.venv/bin/python" --prepare-only --run-id official-run-1`
+  + nova prazna BAND soba, čist `runs/official-run-1/result/` repo + prazan `MEMORY.md`, `systemd-inhibit` + `scripts/record-run.sh` (`h264_vaapi`)
 - [ ] Pokretanje i završetak Zvaničnog Run-a #1 (`0` intervencija) + čuvanje `metrics.json`, `usage.json`, `room.json` i `cu-ledger.md`
 
 #### Dan 10–11 — Utorak–Sreda, 15.–16. decembar: Forenzika i Zvanični Run #2
-- [ ] Analiza padova iz Run-a #1 i isključivo **generička** unapređenja fabrike uz obavezni `harness check`
-- [ ] Čist Zvanični Run #2 od nule (`scripts/launch-factory-run.sh --preset 3-frontier --prepare-only --run-id official-run-2`, nova soba, prazan `MEMORY.md`, `systemd-inhibit`, snimanje)
+- [ ] Analiza padova iz Run-a #1 i isključivo **generička** unapređenja fabrike uz obavezni `harness check --track exposure`
+- [ ] Čist Zvanični Run #2 od nule (`scripts/launch-factory-run.sh --preset 3-frontier --track exposure --harness-root "$H" --harness-python "$H/.venv/bin/python" --prepare-only --run-id official-run-2`, nova soba, prazan `MEMORY.md`, `systemd-inhibit`, snimanje)
 
 #### Dan 12–13 — Četvrtak–Petak, 17.–18. decembar: Optimizacija Brzine, Run #3 i Rezervni Slot
-- [ ] Fino podešavanje paralelizma (`Builder` || `Spec-Auditor`, ili po potrebi Colab `L4`/`A100` iz `~265.6 CU` rezerve) radi kraćeg *delivery time*-a u `room.json`
+- [ ] Fino podešavanje paralelizma i parametara za `exposure` (dnevni plan naspram početne strategije, `restart`/persistencija i poređenje kroz simulator organizatora)
 - [ ] Čist Zvanični Run #3 (i po potrebi Run #4 iz rezervnog slota) + izbor jednog najboljeg kompletnog run-a (njegov repo sa neizmenjenom git istorijom + njegov `room.json` + njegov video)
 
 ---
@@ -294,10 +300,10 @@ Dark-Factory/
 
 #### Dan 14 — Subota, 19. decembar: `FACTORY.md` i „Judge Simulation“ nad Čistim Klonom
 - [ ] Pisanje `README.md`, `FACTORY.md` (arhitektura, tabela `metrics.json` Run #1 vs #2 vs #3, troškovi iz `llm-usage.jsonl` + `usage.json`, poreklo modula iz `Agent 2.0` i `Palimpsest`, dokazani primeri klauzula → auditorov test → uhvaćeni bag → zelen commit)
-- [ ] Jednokomandna **Judge Simulation** provera nad čistim klonom (`scripts/judge-verify.sh --run-root runs/official-run-N --room-json <path> --track <track>`):
-  - `harness check` → `0 problem(s)` i `usage.review()` bez `disallowed` zastavica
+- [ ] Jednokomandna **Judge Simulation** provera nad čistim klonom (`H="/home/gru/Projects/Dark-Factory/arena/starfield-buildathon-2026"; scripts/judge-verify.sh --run-root runs/official-run-N --room-json <path> --track exposure --harness-root "$H" --harness-python "$H/.venv/bin/python" --strict-committed`):
+  - `harness check --track exposure` → `0 problem(s)` i `usage.review()` bez `disallowed` zastavica
   - `docker build --network=none --no-cache` za svaki `stage-N/Dockerfile`
-  - `harness run --all --mode isolated` + ručni UI/API test prema `stage-N/RUN.md` (i provera da `manifest.md` nije u predajnom repou)
+  - `harness run --track exposure --all --mode isolated` + provera `summary.json` (`claimed=true`, `0` overshoot) + ručni UI/API test prema `stage-N/RUN.md` (i provera da `manifest.md` nije u predajnom repou, a `room.json`/`usage.json` jesu)
 
 #### Dan 15 — Nedelja, 20. decembar: Demo Video i PDF Prezentacija
 - [ ] Montaža `demo.mp4` (≤ 5 min, < 300 MB) sa obaveznim snimkom BAND Desktop sobe u radu + demonstracijom izolovanog servisa i uhvaćenog baga

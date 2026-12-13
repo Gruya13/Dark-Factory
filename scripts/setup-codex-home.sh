@@ -7,6 +7,7 @@ MODEL_NAME="qwen2.5-14b"
 AUTH_MODE="proxy"
 REASONING_EFFORT=""
 DISABLE_SHELL="0"
+TOOL_TIMEOUT_SEC="600"
 SOURCE_AUTH="${HOME}/.codex/auth.json"
 MCP_SCRIPT="/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs"
 MCP_ARGS=()
@@ -25,6 +26,7 @@ Options:
   --model <name>            Default model name (default: qwen2.5-14b)
   --reasoning-effort <lvl>  Optional model_reasoning_effort (e.g. low|medium|high)
   --disable-shell           Disable built-in shell_tool in Codex [features]
+  --tool-timeout-sec <sec>  Codex MCP tool_timeout_sec (default: 600)
   --source-auth <path>      Source auth.json for subscription mode (default: $HOME/.codex/auth.json)
   --mcp-script <path>       Path to dark-factory-mcp.mjs (default: /home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs)
   --mcp-arg <arg>           Extra CLI argument appended to dark-factory-mcp.mjs (repeatable)
@@ -70,6 +72,11 @@ while [[ $# -gt 0 ]]; do
     --disable-shell)
       DISABLE_SHELL="1"
       shift 1
+      ;;
+    --tool-timeout-sec)
+      [[ $# -ge 2 ]] || { echo "Error: --tool-timeout-sec requires a value" >&2; exit 2; }
+      TOOL_TIMEOUT_SEC="$2"
+      shift 2
       ;;
     --source-auth)
       [[ $# -ge 2 ]] || { echo "Error: --source-auth requires a value" >&2; exit 2; }
@@ -158,7 +165,7 @@ trap 'rm -f "$TMP_CONFIG"' EXIT
   printf ']\n'
   printf 'env_vars = ["DF_SEAT_ROLE", "DF_STRICT_ROLES"]\n'
   printf 'startup_timeout_sec = 30\n'
-  printf 'tool_timeout_sec = 600\n'
+  printf 'tool_timeout_sec = %s\n' "$TOOL_TIMEOUT_SEC"
   printf 'default_tools_approval_mode = "approve"\n'
 
   if [[ ${#TRUST_DIRS[@]} -gt 0 ]]; then

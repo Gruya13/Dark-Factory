@@ -268,6 +268,7 @@ export function diagnoseFailure({
     }
   }
   if (officialRes && !officialRes.ok) {
+    if (officialRes.startupLog) combinedParts.push(officialRes.startupLog);
     for (const logText of Object.values(officialRes.logsByStage || {})) {
       if (logText) combinedParts.push(logText);
     }
@@ -303,19 +304,19 @@ export function diagnoseFailure({
     category = 'STALE_INPUT';
     affectedArtifact = 'verification_proof';
     recommendedAction = `Inputs changed (${commitSha ? commitSha.slice(0, 12) : 'commit'}, ${specTestsSha256 ? specTestsSha256.slice(0, 12) : 'tests'}); re-run dfmcp_verify against current inputs.`;
-  } else if (resultCode === 'TIMEOUT' || failurePhase === 'timeout') {
+  } else if (resultCode === 'TIMEOUT' || failurePhase === 'timeout' || failurePhase === 'official_harness_timeout') {
     category = 'INFRASTRUCTURE_FAILURE';
     affectedArtifact = `${stageLabel} verification budget`;
-    recommendedAction = 'Check for blocking I/O (e.g. fsync/locks/deadlocks), confirm cleanup completed, and notify Coordinator before any retry.';
-  } else if (resultCode === 'INFRASTRUCTURE_ERROR' || resultCode === 'INTERRUPTED' || failurePhase === 'network' || failurePhase === 'watchdog_recovery' || failurePhase === 'docker') {
+    recommendedAction = 'Check for blocking I/O (e.g. fsync/locks/deadlocks), confirm cleanup completed, and notify Coordinator before any bounded recovery retry.';
+  } else if (resultCode === 'INFRASTRUCTURE_ERROR' || resultCode === 'INTERRUPTED' || failurePhase === 'network' || failurePhase === 'watchdog_recovery' || failurePhase === 'docker' || failurePhase === 'official_harness_infra') {
     category = 'INFRASTRUCTURE_FAILURE';
     affectedArtifact = 'docker_environment';
-    recommendedAction = 'Verify Docker daemon and offline network setup, reconcile stale containers, and notify Coordinator before any retry.';
-  } else if (resultCode === 'BUILD_FAILURE' || failurePhase === 'build' || failurePhase === 'prerequisites') {
+    recommendedAction = 'Verify Docker daemon, image runner, and offline network setup, reconcile stale containers, and notify Coordinator for bounded recovery retry.';
+  } else if (resultCode === 'BUILD_FAILURE' || failurePhase === 'build' || failurePhase === 'prerequisites' || failurePhase === 'official_harness_build') {
     category = 'APPLICATION_ERROR';
     affectedArtifact = `${stageLabel}/Dockerfile`;
     recommendedAction = `Fix Dockerfile or missing artifacts in ${stageLabel}/ using dfmcp_write_file (no network installs), commit via dfmcp_commit, and re-verify.`;
-  } else if (resultCode === 'HEALTH_FAILURE' || failurePhase === 'health' || failurePhase === 'start') {
+  } else if (resultCode === 'HEALTH_FAILURE' || failurePhase === 'health' || failurePhase === 'start' || failurePhase === 'official_harness_health') {
     category = 'APPLICATION_ERROR';
     affectedArtifact = `${stageLabel} container /health`;
     recommendedAction = `Fix startup crash, PORT binding, or GET /health 200 JSON {"status":"ok"} in ${stageLabel}/, commit via dfmcp_commit, and re-verify.`;

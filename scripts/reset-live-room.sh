@@ -5,6 +5,32 @@ set -euo pipefail
 # syncs 3-Frontier mandates and isolated Codex/ChatGPT/Antigravity homes, deletes old BAND rooms,
 # and verifies all 4 seats + proxy are ready for a fresh room in BAND Desktop.
 
+DELETE_ALL_ROOMS="0"
+PRUNE_DOCKER="0"
+
+usage() {
+  cat <<'EOF'
+Usage: reset-live-room.sh [options]
+
+Safe defaults: preserves existing BAND rooms and only removes Dark Factory containers/networks
+(`df-svc-*`, `df-run-*`, `df-probe-*`, `df-judge-check-*`, `df-gate-*`).
+
+Options:
+  --delete-all-rooms   Explicitly delete all existing BAND rooms (ONLY use after exporting room.json!)
+  --prune-docker       Also prune broad Docker names (`stage-*`, `reading-room*`)
+  -h, --help           Show help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --delete-all-rooms) DELETE_ALL_ROOMS="1"; shift 1 ;;
+    --prune-docker) PRUNE_DOCKER="1"; shift 1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
 ROOT_DIR="/home/gru/Projects/Dark-Factory"
 RUN_ROOT="${ROOT_DIR}/runs/ad-hoc-live"
 RESULT_DIR="${RUN_ROOT}/result"
@@ -19,17 +45,29 @@ PROXY_WRAPPER="${ROOT_DIR}/scripts/codex-df-seat.sh"
 CHATGPT_WRAPPER="${ROOT_DIR}/scripts/codex-df-chatgpt-seat.sh"
 AGY_WRAPPER="${ROOT_DIR}/scripts/agy-df-builder.sh"
 
-# 1. Remove any leftover BAND rooms so old room runtimes cannot wake up.
+# 1. Preserve existing BAND rooms unless --delete-all-rooms is explicitly requested.
 if band room list >/dev/null 2>&1; then
-  while IFS= read -r room_id; do
-    [[ -n "$room_id" ]] || continue
-    band room delete --yes "$room_id" >/dev/null 2>&1 || true
-  done < <(band room list 2>/dev/null | awk '/^[0-9a-f-]{36}[[:space:]]/ {print $1}')
+  EXISTING_ROOMS="$(band room list 2>/dev/null | awk '/^[0-9a-f-]{36}[[:space:]]/ {print $1}' || true)"
+  if [[ -n "$EXISTING_ROOMS" ]]; then
+    if [[ "$DELETE_ALL_ROOMS" == "1" ]]; then
+      while IFS= read -r room_id; do
+        [[ -n "$room_id" ]] || continue
+        band room delete --yes "$room_id" >/dev/null 2>&1 || true
+      done <<< "$EXISTING_ROOMS"
+    else
+      echo "PRESERVED_BAND_ROOMS: Existing rooms were NOT deleted (use --delete-all-rooms only after exporting room.json):" >&2
+      band room list >&2 || true
+    fi
+  fi
 fi
 
-# 2. Clean any leftover Docker test containers/networks.
-docker ps -a --format '{{.Names}}' | grep -E '^(df-|stage-|reading-room|df-svc-)' | xargs -r docker rm -f >/dev/null 2>&1 || true
-docker network ls --format '{{.Name}}' | grep -E '^(df-|stage-|df-gate-)' | xargs -r docker network rm >/dev/null 2>&1 || true
+# 2. Clean Dark Factory leftover test containers/networks narrowly by default.
+docker ps -a --format '{{.Names}}' | grep -E '^(df-svc-|df-run-|df-probe-|df-judge-check-)' | xargs -r docker rm -f >/dev/null 2>&1 || true
+docker network ls --format '{{.Name}}' | grep -E '^(df-gate-|df-run-)' | xargs -r docker network rm >/dev/null 2>&1 || true
+if [[ "$PRUNE_DOCKER" == "1" ]]; then
+  docker ps -a --format '{{.Names}}' | grep -E '^(df-|stage-|reading-room)' | xargs -r docker rm -f >/dev/null 2>&1 || true
+  docker network ls --format '{{.Name}}' | grep -E '^(df-|stage-)' | xargs -r docker network rm >/dev/null 2>&1 || true
+fi
 
 # 3. Reset runs/ad-hoc-live cleanly (zero spec files on disk -> chat task only).
 chmod -R u+rwx "${SCRATCH_DIR}/worktrees" "${SCRATCH_DIR}/checks" "${SCRATCH_DIR}/auditor" 2>/dev/null || true
@@ -194,13 +232,50 @@ sync_acp_seat   "grujovic.igor89/df14-builder"     "${SCRATCH_DIR}/worktrees"   
 sync_codex_seat "grujovic.igor89/df14-spec-auditor" "${SCRATCH_DIR}/auditor"           "subscription" "$CHATGPT_WRAPPER" "workspace-write" "gpt-6.2-sol"             "high" "${RESULT_DIR}/mandates/df14-spec-auditor.md"
 sync_codex_seat "grujovic.igor89/spike-verifier"   "${SCRATCH_DIR}/seats/verifier"     "inherit"      "$PROXY_WRAPPER"   "read-only"       "deepseek-flash-verifier" ""     "${RESULT_DIR}/mandates/spike-verifier.md"
 
-for _ in 1 2 3 4 5 6 7 8; do
-  STATUS=$(band list 2>&1 | grep -E 'df14-|spike-verifier' || true)
-  if [[ -n "$STATUS" ]] && ! echo "$STATUS" | grep -qE 'Starting|Reconnecting|Stopped'; then
+EXPECTED_SEATS=(
+  "grujovic.igor89/df14-coordinator"
+  "grujovic.igor89/df14-builder"
+  "grujovic.igor89/df14-spec-auditor"
+  "grujovic.igor89/spike-verifier"
+)
+
+seat_connected() {
+  local list_out="$1"
+  local handle="$2"
+  printf '%s\n' "$list_out" | awk -v h="$handle" '
+    $1 == h {
+      line = tolower($0)
+      if (line ~ /(^|[^a-z])connected([^a-z]|$)/ && line !~ /(starting|reconnecting|stopped|disconnected|error)/) {
+        ok = 1
+      }
+    }
+    END { exit !ok }
+  '
+}
+
+ALL_CONNECTED="0"
+LAST_STATUS=""
+for _ in $(seq 1 15); do
+  LAST_STATUS="$(band list 2>&1 || true)"
+  missing="0"
+  for h in "${EXPECTED_SEATS[@]}"; do
+    if ! seat_connected "$LAST_STATUS" "$h"; then
+      missing="1"
+      break
+    fi
+  done
+  if [[ "$missing" == "0" ]]; then
+    ALL_CONNECTED="1"
     break
   fi
   sleep 2
 done
+
+if [[ "$ALL_CONNECTED" != "1" ]]; then
+  echo "TEAM_INCOMPLETE: Not all 4 seats reported Connected after reset." >&2
+  printf '%s\n' "$LAST_STATUS" >&2
+  exit 1
+fi
 
 echo "=== RESET_LIVE_ROOM_OK ==="
 echo "run_root=${RUN_ROOT}"

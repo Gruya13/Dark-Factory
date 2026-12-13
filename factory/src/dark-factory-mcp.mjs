@@ -2430,8 +2430,17 @@ async function handleVerify(args, config) {
   if (isolatedRes?.ok && officialRes) {
     if (!officialRes.ok) {
       rawResultCode = officialRes.resultCode || GATE_RESULT_CODES.TEST_FAILURE;
-      failurePhase = officialRes.timedOut ? 'official_harness_timeout' : 'official_harness';
-      failureError = officialRes.stderr || `Official harness run exited ${officialRes.exitCode} (claimed=${officialRes.claimedStage}, overshoot=${officialRes.overshoot})`;
+      failurePhase = officialRes.failurePhase
+        || (officialRes.timedOut
+          ? 'official_harness_timeout'
+          : rawResultCode === GATE_RESULT_CODES.INFRASTRUCTURE_ERROR
+            ? 'official_harness_infra'
+            : 'official_harness');
+      failureError = [
+        officialRes.startupLog || '',
+        officialRes.stderr || '',
+      ].filter(Boolean).join('\n')
+        || `Official harness run exited ${officialRes.exitCode} (state=${officialRes.reportState ?? 'unknown'}, claimed=${officialRes.claimedStage}, overshoot=${officialRes.overshoot})`;
     } else {
       rawResultCode = RESULT_CODES.PASS;
     }
@@ -2466,6 +2475,8 @@ async function handleVerify(args, config) {
       ok: officialRes.ok,
       timed_out: Boolean(officialRes.timedOut),
       result_code: officialRes.resultCode,
+      failure_phase: officialRes.failurePhase ?? null,
+      state: officialRes.reportState ?? null,
       exit_code: officialRes.exitCode,
       claimed_stage: officialRes.claimedStage,
       overshoot: officialRes.overshoot,
@@ -2600,7 +2611,7 @@ async function handleVerify(args, config) {
     next_action: ok
       ? `Verification PASSED for Stage ${args.stage}! Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${resolvedSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`
       : completed.state.current_state === STAGE_STATES.RECOVERY
-        ? `Verification hit ${completed.resultCode} (${completed.record.failure_phase}) for Stage ${args.stage} (not an application test failure; Docker resources cleaned up). Send ONE concise jam_send to Coordinator's exact @handle reporting this infrastructure/recovery status and wait for updated inputs or Coordinator recovery instructions, then reply 'Done.'.`
+        ? `Verification hit ${completed.resultCode} (${completed.record.failure_phase}) for Stage ${args.stage} (not an application test failure; Docker resources cleaned up; recovery_count=${completed.state.recovery_count || 0}). Send ONE concise jam_send to Coordinator's exact @handle reporting this infrastructure/recovery status and wait: a bounded retry (up to 2 recovery retries per pair) on this same (commit_sha, spec_tests_sha256) pair is permitted if Coordinator instructs retry, then reply 'Done.'.`
         : completed.state.escalation_recommended
           ? `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}, consecutive=${completed.state.consecutive_failure_count}, same_diagnosis=${completed.state.same_diagnosis_count}) for Stage ${args.stage}. Escalate to Coordinator's exact @handle via jam_send with the repeated error pattern and attempted commit hashes (or wait for new Builder/Spec-Auditor inputs), then reply 'Done.'.`
           : `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}) for Stage ${args.stage}! Immediately call jam_send to Builder's exact @handle with failure_phase="${completed.record.failure_phase}" and the verbatim distilled_logs, then reply 'Done.'.`,

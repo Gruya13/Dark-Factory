@@ -866,6 +866,7 @@ export async function runOfficialHarnessGate({
   fs.mkdirSync(path.dirname(absOut), { recursive: true });
   let proc;
   let timedOut = false;
+  let spawnErr = null;
   try {
     proc = await execCmd(
       pythonBin,
@@ -882,8 +883,9 @@ export async function runOfficialHarnessGate({
     );
   } catch (err) {
     timedOut = Boolean(err.timedOut);
+    spawnErr = err;
     proc = {
-      exitCode: timedOut ? 124 : 1,
+      exitCode: timedOut ? 124 : (typeof err.code === 'number' ? err.code : 1),
       stdout: err.stdout || '',
       stderr: [err.stderr || '', err.message].filter(Boolean).join('\n'),
     };
@@ -892,8 +894,17 @@ export async function runOfficialHarnessGate({
   const reportPath = path.join(absOut, 'report.json');
   let report = null;
   if (fs.existsSync(reportPath)) {
-    report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    try {
+      report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    } catch {
+      report = null;
+    }
   }
+
+  const startupLogPath = path.join(absOut, 'startup.log');
+  const startupLog = fs.existsSync(startupLogPath)
+    ? fs.readFileSync(startupLogPath, 'utf8')
+    : '';
 
   const logsByStage = {};
   if (fs.existsSync(absOut)) {
@@ -905,26 +916,61 @@ export async function runOfficialHarnessGate({
     }
   }
 
+  const reportState = report?.state ?? null;
+  const hasChecks = Boolean(report?.checks && Object.keys(report.checks).length > 0);
   const ok = !timedOut
     && proc.exitCode === 0
     && report !== null
     && String(report.claimed_stage) === String(stage)
     && !report.overshoot;
 
+  let resultCode = GATE_RESULT_CODES.PASS;
+  let failurePhase = null;
+  if (timedOut) {
+    resultCode = GATE_RESULT_CODES.TIMEOUT;
+    failurePhase = 'official_harness_timeout';
+  } else if (!ok) {
+    const diagnosticText = [startupLog, proc.stderr, proc.stdout].filter(Boolean).join('\n');
+    const infraText = `${diagnosticText}`;
+    if (
+      isDockerInfrastructureError(spawnErr)
+      || isDockerInfrastructureError(infraText)
+      || /\bdocker info gave no cpu count\b/i.test(infraText)
+      || /\bcould not create network\b/i.test(infraText)
+      || /\bno module named ['"]?harness/i.test(infraText)
+    ) {
+      resultCode = GATE_RESULT_CODES.INFRASTRUCTURE_ERROR;
+      failurePhase = 'official_harness_infra';
+    } else if (reportState === 'error' && !hasChecks) {
+      if (/\b(?:docker build failed|no dockerfile at|failed to solve)\b/i.test(diagnosticText)) {
+        resultCode = GATE_RESULT_CODES.BUILD_FAILURE;
+        failurePhase = 'official_harness_build';
+      } else if (/\b(?:container exited before becoming healthy|did not serve 200 .*\/health)\b/i.test(diagnosticText)) {
+        resultCode = GATE_RESULT_CODES.HEALTH_FAILURE;
+        failurePhase = 'official_harness_health';
+      } else {
+        resultCode = GATE_RESULT_CODES.INFRASTRUCTURE_ERROR;
+        failurePhase = 'official_harness_infra';
+      }
+    } else {
+      resultCode = GATE_RESULT_CODES.TEST_FAILURE;
+      failurePhase = 'official_harness';
+    }
+  }
+
   return {
     ok,
     timedOut,
-    resultCode: timedOut
-      ? GATE_RESULT_CODES.TIMEOUT
-      : ok
-        ? GATE_RESULT_CODES.PASS
-        : GATE_RESULT_CODES.TEST_FAILURE,
+    resultCode,
+    failurePhase,
+    reportState,
     exitCode: proc.exitCode,
     claimedStage: report?.claimed_stage ?? null,
     overshoot: report?.overshoot ?? null,
     results: report?.results ?? {},
     checks: report?.checks ?? {},
     logsByStage,
+    startupLog,
     reportPath,
     stdout: proc.stdout,
     stderr: proc.stderr,

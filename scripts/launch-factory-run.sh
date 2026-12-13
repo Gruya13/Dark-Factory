@@ -351,14 +351,29 @@ if ! curl -fsS "${PROXY_URL%/v1}/health" >/dev/null 2>&1; then
   sleep 1
   curl -fsS "${PROXY_URL%/v1}/health" >/dev/null
 fi
-curl -fsS -X POST "${PROXY_URL%/v1}/admin/usage-log" \
+if ! curl -fsS -X POST "${PROXY_URL%/v1}/admin/usage-log" \
   -H "Content-Type: application/json" \
-  -d "{\"usageLogPath\":\"${SCRATCH_DIR}/logs/llm-usage.jsonl\"}" >/dev/null 2>&1 || true
+  -d "{\"usageLogPath\":\"${SCRATCH_DIR}/logs/llm-usage.jsonl\"}" >/dev/null; then
+  echo "PROXY_USAGE_LOG_FAILED: Could not set usageLogPath on ${PROXY_URL%/v1}/admin/usage-log" >&2
+  exit 1
+fi
+HEALTH_JSON="$(curl -fsS "${PROXY_URL%/v1}/health" 2>/dev/null || true)"
+if ! node -e 'const d = JSON.parse(process.argv[1] || "{}"); process.exit(d.usageLogPath === process.argv[2] ? 0 : 1);' "$HEALTH_JSON" "${SCRATCH_DIR}/logs/llm-usage.jsonl" 2>/dev/null; then
+  echo "PROXY_USAGE_LOG_MISMATCH: Proxy /health usageLogPath did not switch to ${SCRATCH_DIR}/logs/llm-usage.jsonl" >&2
+  exit 1
+fi
 
-BAND_BIN="${HOME}/.local/bin/band"
+BAND_BIN="${BAND_BIN:-${HOME}/.local/bin/band}"
+DF_SEAT_READY_ATTEMPTS="${DF_SEAT_READY_ATTEMPTS:-15}"
+DF_SEAT_READY_SLEEP="${DF_SEAT_READY_SLEEP:-2}"
 PROXY_WRAPPER="${ROOT_DIR}/scripts/codex-df-seat.sh"
 CHATGPT_WRAPPER="${ROOT_DIR}/scripts/codex-df-chatgpt-seat.sh"
 AGY_WRAPPER="${ROOT_DIR}/scripts/agy-df-builder.sh"
+
+band_has_handle() {
+  local handle="$1"
+  "$BAND_BIN" list 2>/dev/null | awk -v h="$handle" '$1 == h { found = 1 } END { exit !found }'
+}
 
 create_or_update_codex_seat() {
   local name="$1"
@@ -375,7 +390,7 @@ create_or_update_codex_seat() {
     effort_args=(--runtime-effort "$effort")
   fi
 
-  if "$BAND_BIN" list | grep -q "${handle} "; then
+  if band_has_handle "$handle"; then
     "$BAND_BIN" agent instructions set --as "$handle" --instructions-file "$mandate_file" >/dev/null
     "$BAND_BIN" runtime template set \
       --as "$handle" \
@@ -414,7 +429,7 @@ create_or_update_acp_seat() {
   local model="$4"
   local handle="${OWNER_HANDLE}/${name}"
 
-  if "$BAND_BIN" list | grep -q "${handle} "; then
+  if band_has_handle "$handle"; then
     "$BAND_BIN" runtime template set \
       --as "$handle" \
       --transport acp \
@@ -455,13 +470,56 @@ if [[ "$PREPARE_ONLY" == "1" ]]; then
   exit 0
 fi
 
-for _ in 1 2 3 4 5 6 7 8; do
-  SEAT_STATUS=$("$BAND_BIN" list 2>&1 | grep -E "${OWNER_HANDLE}/(${SEAT_PREFIX}-coordinator|${SEAT_PREFIX}-builder|${SEAT_PREFIX}-spec-auditor|${VERIFIER_SEAT_NAME}) " || true)
-  if [[ -n "$SEAT_STATUS" ]] && ! echo "$SEAT_STATUS" | grep -qE 'Starting|Reconnecting|Stopped'; then
+EXPECTED_HANDLES=(
+  "${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator"
+  "${OWNER_HANDLE}/${SEAT_PREFIX}-builder"
+  "${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor"
+  "${OWNER_HANDLE}/${VERIFIER_SEAT_NAME}"
+)
+
+seat_is_connected() {
+  local list_out="$1"
+  local handle="$2"
+  printf '%s\n' "$list_out" | awk -v h="$handle" '
+    $1 == h {
+      line = tolower($0)
+      if (line ~ /(^|[^a-z])connected([^a-z]|$)/ && line !~ /(starting|reconnecting|stopped|disconnected|error)/) {
+        ok = 1
+      }
+    }
+    END { exit !ok }
+  '
+}
+
+ALL_SEATS_CONNECTED="0"
+LAST_BAND_LIST=""
+for _ in $(seq 1 "$DF_SEAT_READY_ATTEMPTS"); do
+  LAST_BAND_LIST="$("$BAND_BIN" list 2>&1 || true)"
+  missing="0"
+  for h in "${EXPECTED_HANDLES[@]}"; do
+    if ! seat_is_connected "$LAST_BAND_LIST" "$h"; then
+      missing="1"
+      break
+    fi
+  done
+  if [[ "$missing" == "0" ]]; then
+    ALL_SEATS_CONNECTED="1"
     break
   fi
-  sleep 2
+  sleep "$DF_SEAT_READY_SLEEP"
 done
+
+if [[ "$ALL_SEATS_CONNECTED" != "1" ]]; then
+  MISSING_HANDLES=()
+  for h in "${EXPECTED_HANDLES[@]}"; do
+    if ! seat_is_connected "$LAST_BAND_LIST" "$h"; then
+      MISSING_HANDLES+=("$h")
+    fi
+  done
+  echo "TEAM_INCOMPLETE: Not all 4 seats are individually Connected (missing/unready: ${MISSING_HANDLES[*]})." >&2
+  printf '%s\n' "$LAST_BAND_LIST" >&2
+  exit 1
+fi
 
 ROOM_ID=$("$BAND_BIN" chat new \
   --as "${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator" \
@@ -469,10 +527,50 @@ ROOM_ID=$("$BAND_BIN" chat new \
   --with "${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor" \
   --with "${OWNER_HANDLE}/${VERIFIER_SEAT_NAME}")
 
+if [[ -z "$ROOM_ID" ]]; then
+  echo "ROOM_CREATE_FAILED: band chat new returned empty ROOM_ID." >&2
+  exit 1
+fi
+
 "$BAND_BIN" chat add --as "${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator" "$ROOM_ID" "$OWNER_HANDLE" >/dev/null
 "$BAND_BIN" room rename "$ROOM_ID" "$ROOM_TITLE" >/dev/null
 
-COORD_ID=$("$BAND_BIN" room participants "$ROOM_ID" | awk -v h="${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator" '$1==h {for(i=1;i<=NF;i++) if($i ~ /^id=/) {sub(/^id=/,"",$i); sub(/\)$/,"",$i); print $i}}')
+PARTICIPANTS_OUT="$("$BAND_BIN" room participants "$ROOM_ID" 2>&1 || true)"
+MISSING_IN_ROOM=()
+for h in "${EXPECTED_HANDLES[@]}"; do
+  if ! printf '%s\n' "$PARTICIPANTS_OUT" | awk -v h="$h" '$1 == h { found = 1 } END { exit !found }'; then
+    MISSING_IN_ROOM+=("$h")
+  fi
+done
+if (( ${#MISSING_IN_ROOM[@]} > 0 )); then
+  echo "ROOM_PARTICIPANTS_INCOMPLETE: Missing seats in room ${ROOM_ID}: ${MISSING_IN_ROOM[*]}." >&2
+  printf '%s\n' "$PARTICIPANTS_OUT" >&2
+  exit 1
+fi
+
+COORD_IDS=()
+while IFS= read -r cid; do
+  [[ -n "$cid" ]] && COORD_IDS+=("$cid")
+done < <(
+  printf '%s\n' "$PARTICIPANTS_OUT" | awk -v h="${OWNER_HANDLE}/${SEAT_PREFIX}-coordinator" '
+    $1 == h {
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^\(?id=/) {
+          sub(/^\(?id=/, "", $i)
+          sub(/[,)]+$/, "", $i)
+          if ($i != "") print $i
+        }
+      }
+    }
+  '
+)
+
+if (( ${#COORD_IDS[@]} != 1 )); then
+  echo "COORD_ID_INVALID: Expected exactly 1 non-empty coordinator ID in room ${ROOM_ID}, found ${#COORD_IDS[@]}." >&2
+  printf '%s\n' "$PARTICIPANTS_OUT" >&2
+  exit 1
+fi
+COORD_ID="${COORD_IDS[0]}"
 
 PROMPT_FILE="${SCRATCH_DIR}/initial-prompt.md"
 if [[ -n "$SPEC_MANIFEST" || -n "$SPEC_DIR" ]]; then
