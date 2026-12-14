@@ -1,6 +1,7 @@
 bin/*.AppImage
 arena/
 runs/
+submission-candidates/
 logs/
 node_modules/
 .env
