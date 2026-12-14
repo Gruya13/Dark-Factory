@@ -706,9 +706,13 @@ test('prepare-compact: dfmcp_prepare truncates >2KB specText while keeping full 
     assert.equal(prep.spec_text_truncated, true);
     assert.ok(prep.specText.length < 700, `Expected compact preview < 700 chars, got ${prep.specText.length}`);
     assert.equal(prep.spec_bytes, Buffer.byteLength(largeSpec, 'utf8'));
+    assert.equal(prep.spec_chars, Array.from(largeSpec).length);
+    assert.equal(prep.recommended_chunk_limit, 3500);
+    assert.ok(prep.total_chunks >= 4, `Expected total_chunks >= 4, got ${prep.total_chunks}`);
     assert.equal(prep.spec_sha256, sha256(largeSpec));
-    assert.match(prep.next_action || '', /NEVER paste full specification text into jam_send/i);
+    assert.match(prep.next_action || '', /Part k\//);
     assert.match(prep.next_action || '', /dfmcp_read_spec/);
+    assert.match(prep.next_action || '', /NEVER write Verifier's @handle/i);
   } finally {
     makeWritable(tmpDir);
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -846,6 +850,67 @@ test('superseded-tests: register_tests validates superseded_tests.json, binds it
     }, verifierCapture);
     assert.equal(s2.ok, true);
     assert.equal(s2.current_state, 'SEALED');
+  } finally {
+    makeWritable(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('handoff-routing: initial commit/registration route next_action to Coordinator; post-verification revisions route directly to Verifier', async () => {
+  const { tmpDir, runRoot } = makeTempRun('df-handoff-routing-');
+  try {
+    const cfg = parseConfig(['--run-root', runRoot, '--strict-roles', '--allow-inline-spec'], {});
+    const coord = roleCfg(cfg, 'coordinator');
+    const builder = roleCfg(cfg, 'builder');
+    const auditor = roleCfg(cfg, 'spec-auditor');
+    const verifierFail = roleCfg(cfg, 'verifier', {
+      _isolatedGateRunner: async () => ({
+        ok: false,
+        resultCode: 'TEST_FAILURE',
+        stage: 1,
+        networkIsolated: true,
+        healthReadyMs: 40,
+        suites: [{ stage: 1, passed: false, exitCode: 1, durationMs: 20, timedOut: false, stdout: 'FAILED test_stage_1.py::test_x' }],
+        containerLogs: '',
+        failurePhase: 'suites',
+        error: 'Suite stage-1 failed with exit code 1',
+      }),
+    });
+
+    assert.equal((await callJson('dfmcp_prepare', { stage: 1, spec_text: '# Stage 1\nGET /health -> 200\n' }, coord)).ok, true);
+
+    await callJson('dfmcp_write_file', { stage: 1, path: 'server.py', content: validServerPy('initial') }, builder);
+    await callJson('dfmcp_write_file', { stage: 1, path: 'Dockerfile', content: 'FROM python:3.12-alpine\nCMD ["python","server.py"]\n' }, builder);
+    await callJson('dfmcp_write_file', { stage: 1, path: 'RUN.md', content: '# Run\n' }, builder);
+    const cInit = await callJson('dfmcp_commit', { stage: 1, summary: 'initial commit' }, builder);
+    assert.equal(cInit.ok, true);
+    assert.match(cInit.next_action || '', /Coordinator/i);
+    assert.match(cInit.next_action || '', /do NOT tag the Verifier seat/i);
+
+    await callJson('dfmcp_write_file', { stage: 1, path: 'test_stage_1.py', content: validTestPy(1) }, auditor);
+    const tInit = await callJson('dfmcp_register_tests', { stage: 1, clauses_count: 2 }, auditor);
+    assert.equal(tInit.ok, true);
+    assert.match(tInit.next_action || '', /Coordinator/i);
+    assert.match(tInit.next_action || '', /do NOT tag the Verifier seat/i);
+
+    const v1 = await callJson('dfmcp_verify', {
+      stage: 1,
+      commit_sha: cInit.commit_sha,
+      spec_tests_sha256: tInit.spec_tests_sha256,
+    }, verifierFail);
+    assert.equal(v1.ok, false);
+
+    // Post-verification fix commit routes directly to Verifier.
+    await callJson('dfmcp_write_file', { stage: 1, path: 'server.py', content: validServerPy('fixed') }, builder);
+    const cFix = await callJson('dfmcp_commit', { stage: 1, summary: 'fix commit' }, builder);
+    assert.equal(cFix.ok, true);
+    assert.match(cFix.next_action || '', /directly to the Verifier/i);
+
+    // Post-verification test revision routes directly to Verifier.
+    await callJson('dfmcp_write_file', { stage: 1, path: 'test_stage_1.py', content: `${validTestPy(1)}\n# revised\n` }, auditor);
+    const tRev = await callJson('dfmcp_register_tests', { stage: 1, clauses_count: 2 }, auditor);
+    assert.equal(tRev.ok, true);
+    assert.match(tRev.next_action || '', /directly to the Verifier/i);
   } finally {
     makeWritable(tmpDir);
     fs.rmSync(tmpDir, { recursive: true, force: true });

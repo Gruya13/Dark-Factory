@@ -224,6 +224,25 @@ cat > "${RESULT_DIR}/FACTORY.md" <<EOF
 # Factory Architecture & Run Notes (${RUN_ID})
 
 ${FACTORY_DESC}
+
+## Seats & Models
+
+- \`${SEAT_PREFIX}-coordinator\`: Codex CLI seat driving sequential stage execution (\`dfmcp_prepare\`, \`dfmcp_read_spec\`, \`dfmcp_status\`) and bounded 3-strike / recovery escalation.
+- \`${SEAT_PREFIX}-builder\`: Implementation seat editing only inside \`stage-N/\` via \`dfmcp_write_file\` and creating clean forward commits via \`dfmcp_commit\`.
+- \`${SEAT_PREFIX}-spec-auditor\`: Physically isolated black-box test author deriving synchronous \`pytest\`/Playwright suites via \`dfmcp_read_spec\`, \`dfmcp_write_file\`, and \`dfmcp_register_tests\`.
+- \`${VERIFIER_SEAT_NAME}\`: Independent offline Docker verification & proof-gated Git release authority (\`dfmcp_verify\`, \`dfmcp_seal\`).
+
+## Non-Codex Seat Reporting
+
+- \`harness usage\` tracks Codex and Claude Code session logs automatically; fill in exact model ID, wall-clock duration, token/context counts, and estimated API cost for any Antigravity / external-harness seat here before submission.
+
+## Measured Time, Spend & Verification
+
+- Record per-stage elapsed time, \`metrics.json\` summary, \`usage.json\` totals, and clean-clone \`harness check\` / \`harness run\` verification results after completion.
+
+## Failure Catch & Recovery
+
+- Document concrete examples where blind Spec-Auditor tests or verification checks caught a bug and triggered a fix commit cleanly in the room log and Git history.
 EOF
 
 git -C "$RESULT_DIR" init -b main >/dev/null
@@ -577,13 +596,17 @@ if [[ -n "$SPEC_MANIFEST" || -n "$SPEC_DIR" ]]; then
   cat > "$PROMPT_FILE" <<EOF
 @[[${COORD_ID}]] Execute stages (${STAGE_LIST}) sequentially and autonomously with your team (@${OWNER_HANDLE}/${SEAT_PREFIX}-builder, @${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor, @${OWNER_HANDLE}/${VERIFIER_SEAT_NAME}).
 
-Locked stage specifications are preloaded in the factory manifest. Start with Stage 1 only: call \`dfmcp_prepare({ stage: 1 })\` WITHOUT \`spec_text\` (and inspect via \`dfmcp_read_spec({ stage: 1 })\`), then send TWO SHORT (< 1,200 chars) \`jam_send\` kickoffs (Builder and Spec-Auditor ONLY; never Verifier during kickoff) passing only stage, \`spec_sha256\`, exact workspace/spec paths, and instructing both seats to read the full spec via \`dfmcp_read_spec({ stage: N })\` or the on-disk spec file — NEVER paste full specification text into \`jam_send\`. Proceed to Stage N+1 only after Stage N is sealed. Do not ask the user questions.
+Locked stage specifications are preloaded in the factory manifest. Start with Stage 1 only:
+1. Call \`dfmcp_prepare({ stage: 1 })\` WITHOUT \`spec_text\`, then read the complete Stage N specification via \`dfmcp_read_spec({ stage: N, offset, limit: 3500 })\` ONE chunk per step until \`has_more=false\`.
+2. Send the COMPLETE verbatim Stage N specification to \`@${OWNER_HANDLE}/${SEAT_PREFIX}-builder\` and \`@${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor\` in numbered \`[Stage N Spec — Part k/M]\` \`jam_send\` messages (<= 4,000 chars each, at most 2 \`jam_send\` calls per turn: one part to Builder and that same part to Spec-Auditor), putting \`stage\`, \`spec_sha256\`, \`stageDir\`/\`builderSpecPath\` (Builder Part 1) and \`auditorDir\` (Auditor Part 1). NEVER write \`@${OWNER_HANDLE}/${VERIFIER_SEAT_NAME}\` inside any Builder or Spec-Auditor message, and instruct both to report initial Stage N \`commit_sha\` / \`spec_tests_sha256\` back to you.
+3. Once BOTH \`commit_sha\` and \`spec_tests_sha256\` arrive for Stage N, send \`@${OWNER_HANDLE}/${VERIFIER_SEAT_NAME}\` the COMPLETE verbatim Stage N requirements (chunked at \`<= 3,500\` chars via numbered \`[Stage N Requirements — Part k/M]\` parts if long) with BOTH \`commit_sha\`, \`spec_tests_sha256\`, \`spec_sha256\`, and \`stageDir\` so Verifier can run \`dfmcp_verify\`. Post-rejection fixes go directly Builder <-> Verifier.
+4. Proceed to Stage N+1 only after Stage N is sealed. Do not ask the user questions.
 EOF
 else
   cat > "$PROMPT_FILE" <<EOF
 @[[${COORD_ID}]] Execute stages (${STAGE_LIST}) sequentially and autonomously with your team (@${OWNER_HANDLE}/${SEAT_PREFIX}-builder, @${OWNER_HANDLE}/${SEAT_PREFIX}-spec-auditor, @${OWNER_HANDLE}/${VERIFIER_SEAT_NAME}).
 
-No preloaded spec files exist on disk. For each stage N, call \`dfmcp_prepare({ stage: N, spec_text: "..." })\` with the exact stage specification before assigning Builder and Spec-Auditor — do NOT tag Verifier during kickoff. Proceed to Stage N+1 only after Stage N is sealed. Do not ask the user questions.
+No preloaded spec files exist on disk. For each stage N, call \`dfmcp_prepare({ stage: N, spec_text: "..." })\` with the exact stage specification, transmit the complete verbatim specification to Builder and Spec-Auditor (chunked in numbered \`<= 3,500\`-char parts if long; NEVER write Verifier's \`@handle\` in Builder/Spec-Auditor messages), wait for BOTH \`commit_sha\` and \`spec_tests_sha256\`, and then send Verifier the complete Stage N requirements + both hashes before verification. Proceed to Stage N+1 only after Stage N is sealed. Do not ask the user questions.
 EOF
 fi
 

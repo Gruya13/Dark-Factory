@@ -1400,9 +1400,12 @@ async function handlePrepare(args, config) {
   }
 
   const trimmedSpecText = rawSpecExact.trim();
+  const specChars = Array.from(rawSpecExact).length;
+  const recommendedChunkLimit = 3500;
+  const totalChunks = Math.max(1, Math.ceil(specChars / recommendedChunkLimit));
   const isTruncatedSpecText = specBytes > 2000;
   const returnedSpecText = isTruncatedSpecText
-    ? `${trimmedSpecText.slice(0, 500).trim()}\n... [truncated in dfmcp_prepare; read full spec via dfmcp_read_spec({ stage: ${args.stage} }) or on-disk file]`
+    ? `${trimmedSpecText.slice(0, 500).trim()}\n... [truncated in dfmcp_prepare; read full spec via dfmcp_read_spec({ stage: ${args.stage}, offset, limit: ${recommendedChunkLimit} })]`
     : trimmedSpecText;
 
   return toolJsonResult({
@@ -1413,6 +1416,9 @@ async function handlePrepare(args, config) {
     current_state: lockResult.state.current_state,
     spec_sha256: specSha256,
     spec_bytes: specBytes,
+    spec_chars: specChars,
+    recommended_chunk_limit: recommendedChunkLimit,
+    total_chunks: totalChunks,
     ...(isTruncatedSpecText ? { spec_text_truncated: true } : {}),
     builderWorktreeDir: lockResult.prepared.builderWorktreeDir,
     stageDir: lockResult.prepared.stageDir,
@@ -1423,7 +1429,9 @@ async function handlePrepare(args, config) {
     baseCommitSha: lockResult.prepared.baseCommitSha,
     auditor_gate_contract: AUDITOR_GATE_CONTRACT,
     ...(!lockResult.alreadySealed ? {
-      next_action: `Stage ${args.stage} is ready. Send TWO SHORT jam_send messages (< 1,200 chars each): one to Builder and one to Spec-Auditor (NEVER Verifier during kickoff). NEVER paste full specification text into jam_send (BAND 5,000-char limit and tool-call output truncation); pass ONLY stage=${args.stage}, spec_sha256="${specSha256}", stageDir="${lockResult.prepared.stageDir}", builderSpecPath="${lockResult.worktreeSpecPath}" (to Builder), auditorDir="${lockResult.prepared.auditorDir}" (to Spec-Auditor), and instruct both seats to read the exact spec via dfmcp_read_spec({ stage: ${args.stage} }) or the on-disk spec file.`,
+      next_action: totalChunks === 1
+        ? `Stage ${args.stage} is ready (${specChars} chars, 1 chunk). Read the exact full spec via dfmcp_read_spec({ stage: ${args.stage}, offset: 0, limit: ${recommendedChunkLimit} }), then send the complete verbatim Stage ${args.stage} specification to Builder and Spec-Auditor ONLY (1 jam_send each). Include stage=${args.stage}, spec_sha256="${specSha256}", stageDir="${lockResult.prepared.stageDir}", builderSpecPath="${lockResult.worktreeSpecPath}" (to Builder), and auditorDir="${lockResult.prepared.auditorDir}" (to Spec-Auditor). NEVER write Verifier's @handle inside Builder or Spec-Auditor messages, and instruct both to report initial Stage ${args.stage} outputs back to you (Coordinator).`
+        : `Stage ${args.stage} is ready (${specChars} chars across ${totalChunks} chunks of <= ${recommendedChunkLimit} chars). Paginate dfmcp_read_spec({ stage: ${args.stage}, offset, limit: ${recommendedChunkLimit} }) ONE chunk at a time until has_more=false, and transmit the COMPLETE verbatim Stage ${args.stage} specification to Builder and Spec-Auditor as numbered "[Stage ${args.stage} Spec — Part k/${totalChunks}]" jam_send messages (<= 4,000 chars per message, at most 2 jam_send calls per turn: one part to Builder and that same part to Spec-Auditor). Put metadata (stage=${args.stage}, spec_sha256="${specSha256}", stageDir="${lockResult.prepared.stageDir}", builderSpecPath="${lockResult.worktreeSpecPath}" / auditorDir="${lockResult.prepared.auditorDir}") in Part 1/${totalChunks} ONLY, and NEVER write Verifier's @handle inside any Builder or Spec-Auditor kickoff message. Instruct both seats to report initial Stage ${args.stage} outputs back to you (Coordinator).`,
     } : {}),
   });
 }
@@ -1614,6 +1622,7 @@ async function handleCommit(args, config) {
     }
 
     let currentStateName = prevState?.current_state || null;
+    let resolvedState = prevState || null;
     if (!idempotent) {
       const stateToUpdate = prevState?.schema_version >= 2
         ? prevState
@@ -1634,6 +1643,7 @@ async function handleCommit(args, config) {
       });
       writeStageState(dirs.scratchDir, args.stage, nextState);
       currentStateName = nextState.current_state;
+      resolvedState = nextState;
 
       appendEvent(dirs.scratchDir, {
         run_id: nextState.run_id || runId,
@@ -1671,6 +1681,9 @@ async function handleCommit(args, config) {
       }
     }
 
+    const hasPriorVerification = Array.isArray(resolvedState?.verification_history)
+      && resolvedState.verification_history.length > 0;
+
     return toolJsonResult({
       ok: true,
       stage: args.stage,
@@ -1679,7 +1692,9 @@ async function handleCommit(args, config) {
       commit_sha: committed.commitSha,
       branch: committed.branch,
       changed_files: committed.changedFiles,
-      next_action: `Send commit_sha=${committed.commitSha} directly to the Verifier seat's exact @handle via jam_send (NOT to Coordinator) so Verifier runs dfmcp_verify immediately.`,
+      next_action: hasPriorVerification
+        ? `Send fix commit_sha=${committed.commitSha} directly to the Verifier seat's exact @handle via jam_send so Verifier re-runs dfmcp_verify for Stage ${args.stage}.`
+        : `Send initial Stage ${args.stage} commit_sha=${committed.commitSha} and your covered clauses checklist to Coordinator's exact @handle via jam_send (do NOT tag the Verifier seat on the initial commit) so Coordinator dispatches the complete Stage ${args.stage} verification handoff.`,
     });
   });
 }
@@ -2013,6 +2028,9 @@ async function handleRegisterTests(args, config) {
     }
   }
 
+  const hasPriorVerification = Array.isArray(lockOut.state?.verification_history)
+    && lockOut.state.verification_history.length > 0;
+
   return toolJsonResult({
     ok: true,
     stage: args.stage,
@@ -2021,10 +2039,10 @@ async function handleRegisterTests(args, config) {
     clauses_count: args.clauses_count,
     test_files: lockOut.registeredTestFiles,
     spec_tests_sha256: lockOut.specTestsSha256,
-    ...(builderCommitSha ? {
-      builder_commit_sha: builderCommitSha,
-      next_action: `Builder ALREADY committed ${builderCommitSha} for Stage ${args.stage}! Send BOTH commit_sha=${builderCommitSha} and spec_tests_sha256=${lockOut.specTestsSha256} directly to the Verifier seat via jam_send so Verifier runs dfmcp_verify immediately.`,
-    } : {}),
+    ...(builderCommitSha ? { builder_commit_sha: builderCommitSha } : {}),
+    next_action: hasPriorVerification
+      ? `Send updated Stage ${args.stage} spec_tests_sha256=${lockOut.specTestsSha256}${builderCommitSha ? ` commit_sha=${builderCommitSha}` : ''} directly to the Verifier seat's exact @handle via jam_send so Verifier re-runs dfmcp_verify.`
+      : `Send initial Stage ${args.stage} spec_tests_sha256=${lockOut.specTestsSha256} clauses_count=${args.clauses_count}${builderCommitSha ? ` builder_commit_sha=${builderCommitSha}` : ''} to Coordinator's exact @handle via jam_send (do NOT tag the Verifier seat on initial registration) so Coordinator dispatches the complete Stage ${args.stage} verification handoff.`,
   });
 }
 
