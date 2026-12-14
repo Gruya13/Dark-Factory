@@ -1502,7 +1502,7 @@ async function handlePrepare(args, config) {
     ...(!lockResult.alreadySealed ? {
       next_action: totalChunks === 1
         ? `Stage ${args.stage} is ready (${specChars} chars, 1 chunk). Read the exact full spec via dfmcp_read_spec({ stage: ${args.stage}, offset: 0, limit: ${recommendedChunkLimit} }), then send the complete verbatim Stage ${args.stage} specification to Builder and Spec-Auditor ONLY (1 jam_send each). Include stage=${args.stage}, spec_sha256="${specSha256}", stageDir="${lockResult.prepared.stageDir}", builderSpecPath="${lockResult.worktreeSpecPath}" (to Builder), and auditorDir="${lockResult.prepared.auditorDir}" (to Spec-Auditor). NEVER write Verifier's @handle inside Builder or Spec-Auditor messages, and instruct both to report initial Stage ${args.stage} outputs back to you (Coordinator).`
-        : `Stage ${args.stage} is ready (${specChars} chars across ${totalChunks} chunks of <= ${recommendedChunkLimit} chars). Paginate dfmcp_read_spec({ stage: ${args.stage}, offset, limit: ${recommendedChunkLimit} }) ONE chunk at a time until has_more=false, and transmit the COMPLETE verbatim Stage ${args.stage} specification to Builder and Spec-Auditor as numbered "[Stage ${args.stage} Spec — Part k/${totalChunks}]" jam_send messages (<= 4,000 chars per message, at most 2 jam_send calls per turn: one part to Builder and that same part to Spec-Auditor). Put metadata (stage=${args.stage}, spec_sha256="${specSha256}", stageDir="${lockResult.prepared.stageDir}", builderSpecPath="${lockResult.worktreeSpecPath}" / auditorDir="${lockResult.prepared.auditorDir}") in Part 1/${totalChunks} ONLY, and NEVER write Verifier's @handle inside any Builder or Spec-Auditor kickoff message. Instruct both seats to report initial Stage ${args.stage} outputs back to you (Coordinator).`,
+        : `Stage ${args.stage} is ready (${specChars} chars across ${totalChunks} chunks of <= ${recommendedChunkLimit} chars). Paginate dfmcp_read_spec({ stage: ${args.stage}, offset, limit: ${recommendedChunkLimit} }) ONE chunk at a time until has_more=false, and transmit the COMPLETE verbatim Stage ${args.stage} specification to Builder and Spec-Auditor as numbered "[Stage ${args.stage} Spec — Part k/${totalChunks}]" jam_send messages (<= 4,000 chars per message, at most 2 jam_send calls per tool-call step inside this SAME turn: one part to Builder and that same part to Spec-Auditor — NEVER end your turn or reply "Done." until Part ${totalChunks}/${totalChunks} is sent). Put metadata (stage=${args.stage}, spec_sha256="${specSha256}", stageDir="${lockResult.prepared.stageDir}", builderSpecPath="${lockResult.worktreeSpecPath}" / auditorDir="${lockResult.prepared.auditorDir}") in Part 1/${totalChunks} ONLY, and NEVER write Verifier's @handle inside any Builder or Spec-Auditor kickoff message. Instruct both seats to report initial Stage ${args.stage} outputs back to you (Coordinator).`,
     } : {}),
   });
 }
@@ -3593,6 +3593,9 @@ async function handleReadSpec(args, config) {
     returned_chars: slice.length,
     has_more: hasMore,
     next_offset: hasMore ? nextOffset : null,
+    ...(hasMore && isCoordOrAll ? {
+      next_action: `Send this chunk via jam_send and IMMEDIATELY call dfmcp_read_spec({ stage: ${args.stage}, offset: ${nextOffset}, limit: ${limit} }) in this SAME turn — do NOT reply 'Done.' until has_more=false and the final part is sent.`,
+    } : {}),
     ...(role === 'spec-auditor' || role === 'all' || !role ? { gate_contract: AUDITOR_GATE_CONTRACT } : {}),
     content: chunk,
   });
