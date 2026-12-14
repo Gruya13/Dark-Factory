@@ -183,6 +183,11 @@ export const TOOLS = [
           minLength: 1,
           description: 'Optional registered SHA-256 digest of the Stage N spec test suite (validated if provided).',
         },
+        spec_received_sha256: {
+          type: 'string',
+          minLength: 1,
+          description: 'Optional SHA-256 digest of the Stage N specification read via dfmcp_read_spec (validated if provided).',
+        },
       },
       required: ['stage', 'commit_sha'],
       additionalProperties: false,
@@ -325,6 +330,7 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     strictRoles: env.DF_STRICT_ROLES === '1' || env.NODE_ENV === 'production',
     specManifest: env.DF_SPEC_MANIFEST || '',
     allowInlineSpec: env.DF_ALLOW_INLINE_SPEC === '1',
+    requireVerifierSpecRead: env.DF_REQUIRE_VERIFIER_SPEC_READ === '1',
   };
 
   const flagMap = {
@@ -368,6 +374,10 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     }
     if (arg === '--allow-inline-spec') {
       cfg.allowInlineSpec = true;
+      continue;
+    }
+    if (arg === '--require-verifier-spec-read') {
+      cfg.requireVerifierSpecRead = true;
       continue;
     }
     const eqIdx = arg.indexOf('=');
@@ -767,6 +777,67 @@ function requireRunRoot(config, toolName) {
 
 function persistedSpecPath(scratchDir, stage) {
   return path.join(scratchDir, 'specs', `stage-${stage}.md`);
+}
+
+function verifierSpecReadPath(scratchDir, stage) {
+  return path.join(scratchDir, 'spec-reads', `stage-${stage}.json`);
+}
+
+function readVerifierSpecReadRecord(scratchDir, stage) {
+  const p = verifierSpecReadPath(scratchDir, stage);
+  if (!fs.existsSync(p)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isVerifierSpecReviewed(scratchDir, stage, expectedSpecSha256) {
+  if (!expectedSpecSha256) return false;
+  const record = readVerifierSpecReadRecord(scratchDir, stage);
+  return Boolean(
+    record
+    && record.verifier_read_complete === true
+    && record.spec_sha256 === expectedSpecSha256,
+  );
+}
+
+/**
+ * Record paginated dfmcp_read_spec progress for the Verifier role separately from
+ * stage-<N>-state.json so FSM state and event replay stay untouched.
+ */
+function recordVerifierSpecRead({
+  scratchDir,
+  stage,
+  specSha,
+  totalChars,
+  boundedOffset,
+  nextOffset,
+  hasMore,
+}) {
+  const existing = readVerifierSpecReadRecord(scratchDir, stage);
+  const prev = existing && existing.spec_sha256 === specSha ? existing : {};
+  const prevMaxOffset = Number.isInteger(prev.max_offset_read) ? prev.max_offset_read : 0;
+  const startedFromZero = Boolean(prev.started_from_zero) || boundedOffset === 0;
+  // Require contiguous progress from offset 0 so skipping chunks cannot fake a full read.
+  const canAdvance = boundedOffset === 0 || boundedOffset <= prevMaxOffset;
+  const maxOffsetRead = canAdvance ? Math.max(prevMaxOffset, nextOffset) : prevMaxOffset;
+  const verifierReadComplete = Boolean(prev.verifier_read_complete)
+    || (startedFromZero && !hasMore && maxOffsetRead >= totalChars);
+
+  const record = {
+    stage,
+    spec_sha256: specSha,
+    total_chars: totalChars,
+    started_from_zero: startedFromZero,
+    max_offset_read: maxOffsetRead,
+    verifier_read_complete: verifierReadComplete,
+    updated_at: new Date().toISOString(),
+  };
+  atomicWriteFileSync(verifierSpecReadPath(scratchDir, stage), JSON.stringify(record, null, 2) + '\n');
+  return record;
 }
 
 function resolveHarnessMetadata(config) {
@@ -1683,6 +1754,13 @@ async function handleCommit(args, config) {
 
     const hasPriorVerification = Array.isArray(resolvedState?.verification_history)
       && resolvedState.verification_history.length > 0;
+    const hygieneWarnings = Array.isArray(committed.warnings) ? committed.warnings : [];
+    const baseNextAction = hasPriorVerification
+      ? `Send fix commit_sha=${committed.commitSha} directly to the Verifier seat's exact @handle via jam_send so Verifier re-runs dfmcp_verify for Stage ${args.stage}.`
+      : `Send initial Stage ${args.stage} commit_sha=${committed.commitSha} and your covered clauses checklist to Coordinator's exact @handle via jam_send (do NOT tag the Verifier seat on the initial commit) so Coordinator dispatches the complete Stage ${args.stage} verification handoff.`;
+    const nextAction = hygieneWarnings.length > 0
+      ? `${baseNextAction} HYGIENE_WARNINGS: ${hygieneWarnings.join(' | ')}`
+      : baseNextAction;
 
     return toolJsonResult({
       ok: true,
@@ -1692,9 +1770,8 @@ async function handleCommit(args, config) {
       commit_sha: committed.commitSha,
       branch: committed.branch,
       changed_files: committed.changedFiles,
-      next_action: hasPriorVerification
-        ? `Send fix commit_sha=${committed.commitSha} directly to the Verifier seat's exact @handle via jam_send so Verifier re-runs dfmcp_verify for Stage ${args.stage}.`
-        : `Send initial Stage ${args.stage} commit_sha=${committed.commitSha} and your covered clauses checklist to Coordinator's exact @handle via jam_send (do NOT tag the Verifier seat on the initial commit) so Coordinator dispatches the complete Stage ${args.stage} verification handoff.`,
+      ...(hygieneWarnings.length > 0 ? { hygiene_warnings: hygieneWarnings } : {}),
+      next_action: nextAction,
     });
   });
 }
@@ -2047,11 +2124,14 @@ async function handleRegisterTests(args, config) {
 }
 
 async function handleVerify(args, config) {
-  assertAllowedKeys(args, ['stage', 'commit_sha', 'spec_tests_sha256'], 'dfmcp_verify');
+  assertAllowedKeys(args, ['stage', 'commit_sha', 'spec_tests_sha256', 'spec_received_sha256'], 'dfmcp_verify');
   assertStage(args.stage, 'dfmcp_verify');
   assertNonEmptyString(args.commit_sha, 'commit_sha', 'dfmcp_verify');
   if (args.spec_tests_sha256 !== undefined) {
     assertNonEmptyString(args.spec_tests_sha256, 'spec_tests_sha256', 'dfmcp_verify');
+  }
+  if (args.spec_received_sha256 !== undefined) {
+    assertNonEmptyString(args.spec_received_sha256, 'spec_received_sha256', 'dfmcp_verify');
   }
 
   const runRoot = requireRunRoot(config, 'dfmcp_verify');
@@ -2106,6 +2186,36 @@ async function handleVerify(args, config) {
       provided_spec_tests_sha256: args.spec_tests_sha256,
       current_spec_tests_sha256: preState.spec_tests_sha256,
       error: `Provided spec_tests_sha256=${args.spec_tests_sha256} does not match currently registered tests ${preState.spec_tests_sha256}. Re-verify using current spec_tests_sha256=${preState.spec_tests_sha256}.`,
+    });
+  }
+
+  if (args.spec_received_sha256 && preState.spec_sha256 && args.spec_received_sha256 !== preState.spec_sha256) {
+    return toolJsonResult({
+      ok: false,
+      code: 'SPEC_DIGEST_MISMATCH',
+      stage: args.stage,
+      commit_sha: args.commit_sha,
+      provided_spec_received_sha256: args.spec_received_sha256,
+      expected_spec_sha256: preState.spec_sha256,
+      error: `Provided spec_received_sha256=${args.spec_received_sha256} does not match Stage ${args.stage} specification SHA-256 ${preState.spec_sha256}. Re-read the Stage ${args.stage} specification via dfmcp_read_spec and pass spec_received_sha256="${preState.spec_sha256}".`,
+    });
+  }
+
+  const role = normalizeRole(config?.seatRole);
+  if (
+    config.requireVerifierSpecRead === true
+    && role === 'verifier'
+    && preState.spec_sha256
+    && !isVerifierSpecReviewed(dirs.scratchDir, args.stage, preState.spec_sha256)
+  ) {
+    return toolJsonResult({
+      ok: false,
+      code: 'SPEC_NOT_REVIEWED',
+      stage: args.stage,
+      commit_sha: args.commit_sha,
+      expected_spec_sha256: preState.spec_sha256,
+      error: `Verifier must read the complete Stage ${args.stage} specification before calling dfmcp_verify.`,
+      next_action: `Read the full Stage ${args.stage} specification via paginated dfmcp_read_spec({ stage: ${args.stage}, offset: 0, limit: 3500 }) until has_more=false, then re-call dfmcp_verify passing spec_received_sha256="${preState.spec_sha256}".`,
     });
   }
 
@@ -3288,7 +3398,7 @@ async function handleStatus(args, config) {
       spec_available: specExists,
       spec_locked: specLocked,
       ...auditorContractField,
-      readiness: { candidate_ready: false, tests_ready: false, ready_to_verify: false },
+      readiness: { candidate_ready: false, tests_ready: false, ready_to_verify: false, verifier_spec_reviewed: false },
       allowed_actions: getAllowedActions(null, role, { maxStages }),
       next_action: buildRoleScopedNextAction(null, role, { maxStages, specLocked }),
       stages_overview: stagesOverview,
@@ -3303,6 +3413,7 @@ async function handleStatus(args, config) {
     && testsReady
     && [STAGE_STATES.READY, STAGE_STATES.NEEDS_FIX, STAGE_STATES.RECOVERY].includes(currentState),
   );
+  const verifierSpecReviewed = isVerifierSpecReviewed(dirs.scratchDir, targetStage, st.spec_sha256 || null);
   const lastError = st.last_error
     ? {
       code: st.last_error.code || null,
@@ -3330,6 +3441,7 @@ async function handleStatus(args, config) {
       candidate_ready: candidateReady,
       tests_ready: testsReady,
       ready_to_verify: readyToVerify,
+      verifier_spec_reviewed: verifierSpecReviewed,
     },
     artifacts: {
       base_commit_sha: st.base_commit_sha || null,
@@ -3456,11 +3568,24 @@ async function handleReadSpec(args, config) {
   const chunk = slice.join('');
   const nextOffset = boundedOffset + slice.length;
   const hasMore = nextOffset < totalChars;
+  const specSha = sha256Hex(fullText);
+
+  if (role === 'verifier') {
+    recordVerifierSpecRead({
+      scratchDir: dirs.scratchDir,
+      stage: args.stage,
+      specSha,
+      totalChars,
+      boundedOffset,
+      nextOffset,
+      hasMore,
+    });
+  }
 
   return toolJsonResult({
     ok: true,
     stage: args.stage,
-    spec_sha256: sha256Hex(fullText),
+    spec_sha256: specSha,
     total_chars: totalChars,
     total_bytes: Buffer.byteLength(fullText, 'utf8'),
     offset: boundedOffset,

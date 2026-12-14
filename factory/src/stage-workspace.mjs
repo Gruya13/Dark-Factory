@@ -413,6 +413,58 @@ function parsePorcelainStatusZ(raw) {
   return paths;
 }
 
+function readSourceTextForWarning(fullPath, stat, ext) {
+  if (SOURCE_SUFFIXES.has(ext)) {
+    return fs.readFileSync(fullPath, 'utf8');
+  }
+  if (stat.size < 2) return null;
+  const fd = fs.openSync(fullPath, 'r');
+  try {
+    const head = Buffer.alloc(2);
+    const bytesRead = fs.readSync(fd, head, 0, 2, 0);
+    if (bytesRead < 2 || head[0] !== 0x23 || head[1] !== 0x21) return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+  const buf = fs.readFileSync(fullPath);
+  if (buf.includes(0)) return null;
+  return buf.toString('utf8');
+}
+
+function collectStageHygieneWarnings({ stageDir, stagePrefix, stage }) {
+  const warnings = [];
+  if (stage > 1) {
+    const runMdPath = path.join(stageDir, 'RUN.md');
+    if (fs.existsSync(runMdPath) && !fs.lstatSync(runMdPath).isSymbolicLink() && fs.statSync(runMdPath).isFile()) {
+      const runMdText = fs.readFileSync(runMdPath, 'utf8');
+      const currentStageRegex = new RegExp(`\\bstage[\\s_-]*${stage}\\b`, 'i');
+      if (/\bstage[\s_-]*1\b/i.test(runMdText) && !currentStageRegex.test(runMdText)) {
+        warnings.push(`${stagePrefix}/RUN.md references Stage 1 instead of Stage ${stage}; update RUN.md for Stage ${stage}.`);
+      }
+    }
+  }
+
+  if (stage >= 2) {
+    walkFilesAndLinks(stageDir, (fullPath, relPath, stat, baseName) => {
+      if (!stat.isFile() || stat.isSymbolicLink()) return;
+      const parts = relPath.split('/');
+      if (parts.some((p) => SKIP_SCAN_DIRS.has(p))) return;
+      const ext = path.extname(baseName).toLowerCase();
+      if (ext === '.md') return;
+
+      const content = readSourceTextForWarning(fullPath, stat, ext);
+      if (content === null) return;
+
+      const lineCount = content.split('\n').length;
+      if (lineCount > 1500) {
+        warnings.push(`${stagePrefix}/${relPath} has ${lineCount} lines (> 1500); consider splitting into cohesive modules for maintainability.`);
+      }
+    });
+  }
+
+  return warnings;
+}
+
 /**
  * Validate submission hygiene, path isolation, absence of nested .git/symlinks, and secret scan.
  */
@@ -420,6 +472,7 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
   validateStageNumber(stage);
   const absWorktree = path.resolve(worktreeDir);
   const problems = [];
+  const warnings = [];
   const stagePrefix = `stage-${stage}`;
   const stageDir = path.join(absWorktree, stagePrefix);
 
@@ -526,6 +579,7 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
         problems.push(`${stagePrefix}/ source files do not read the listening PORT environment variable (default 8080); bind 0.0.0.0 on PORT before calling dfmcp_commit.`);
       }
     }
+    warnings.push(...collectStageHygieneWarnings({ stageDir, stagePrefix, stage }));
   }
 
   // Check nested .git, symlinks inside stage-*, and forbidden internal factory artifacts.
@@ -600,7 +654,7 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
     });
   }
 
-  return { ok: problems.length === 0, problems };
+  return { ok: problems.length === 0, problems, warnings };
 }
 
 /**
@@ -674,7 +728,7 @@ export function commitStageCandidate({
     }
   }
 
-  return { commitSha, branch, changedFiles };
+  return { commitSha, branch, changedFiles, warnings: hygiene.warnings || [] };
 }
 
 /**

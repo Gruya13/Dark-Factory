@@ -258,6 +258,7 @@ COMMON_MCP_ARGS=(
   --mcp-arg "--harness-python" --mcp-arg "$HARNESS_PYTHON"
   --mcp-arg "--max-stages" --mcp-arg "$MAX_STAGES"
   --mcp-arg "--strict-roles"
+  --mcp-arg "--require-verifier-spec-read"
 )
 if [[ -n "$SPEC_DIR" ]]; then
   COMMON_MCP_ARGS+=(--mcp-arg "--spec-dir" --mcp-arg "$SPEC_DIR")

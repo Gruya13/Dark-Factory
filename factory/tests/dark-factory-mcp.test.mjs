@@ -197,7 +197,8 @@ test('dark-factory-mcp supports Content-Length framing and exposes 8 shallow-sch
       assert.equal(tool.inputSchema.type, 'object');
       assert.equal(tool.inputSchema.additionalProperties, false);
       const props = Object.values(tool.inputSchema.properties);
-      assert.ok(props.length >= 1 && props.length <= 3, `Expected 1..3 properties for ${tool.name}`);
+      const maxProps = tool.name === 'dfmcp_verify' ? 4 : 3;
+      assert.ok(props.length >= 1 && props.length <= maxProps, `Expected 1..${maxProps} properties for ${tool.name}`);
       for (const prop of props) {
         assert.ok(['integer', 'string', 'boolean', 'number'].includes(prop.type));
       }
