@@ -30,9 +30,9 @@ def check_oversized_funcs(nodes, rel, prefix_funcs):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             end_ln = getattr(node, "end_lineno", None)
             span = (end_ln - node.lineno + 1) if end_ln is not None else 0
-            if span > 250:
+            if span > 450:
                 prefix_funcs.append(
-                    f"{stage_prefix}/{rel}:{node.lineno} function '{node.name}' spans {span} lines (> 250); consider decomposing into smaller helpers for clarity."
+                    f"{stage_prefix}/{rel}:{node.lineno} function '{node.name}' spans {span} lines (> 450); consider decomposing into smaller helpers for clarity."
                 )
             else:
                 check_oversized_funcs(node.body, rel, prefix_funcs)

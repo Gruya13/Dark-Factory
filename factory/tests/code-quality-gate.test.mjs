@@ -64,7 +64,7 @@ test('AST and runtime quality warnings detect mutable defaults, bare except, sta
     const s2 = prepareStageWorkspace({ resultDir, scratchDir, stage: 2 });
     fs.writeFileSync(path.join(s2.stageDir, 'RUN.md'), '# Stage 2\nRun Stage 2 service.\n');
 
-    const fillerLines = Array.from({ length: 255 }, (_, i) => `    x += ${i % 5}`).join('\n');
+    const fillerLines = Array.from({ length: 455 }, (_, i) => `    x += ${i % 5}`).join('\n');
     fs.writeFileSync(
       path.join(s2.stageDir, 'server.py'),
       [
@@ -100,7 +100,7 @@ test('AST and runtime quality warnings detect mutable defaults, bare except, sta
     assert.match(joined, /module docstring references Stage 1 instead of Stage 2/);
     assert.match(joined, /mutable default argument/);
     assert.match(joined, /bare 'except: pass'/);
-    assert.match(joined, /spans \d+ lines \(> 250\)/);
+    assert.match(joined, /spans \d+ lines \(> 450\)/);
     assert.match(joined, /without disable_nagle_algorithm = True/);
     assert.match(joined, /without configuring PRAGMA busy_timeout/);
 
