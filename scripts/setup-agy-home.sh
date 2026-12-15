@@ -3,7 +3,7 @@ set -euo pipefail
 
 GEMINI_DIR="${HOME}/.gemini-df-builder"
 SOURCE_GEMINI_DIR="${HOME}/.gemini"
-MODEL_LABEL="Gemini 4 Hydrogen (High)"
+MODEL_LABEL="Gemini 4 Neon (High)"
 MCP_SCRIPT="/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs"
 RUN_ROOT=""
 SPEC_DIR=""
@@ -28,7 +28,7 @@ Idempotently configures an isolated Antigravity (--gemini-dir) home for Dark Fac
 Options:
   --gemini-dir <dir>         Target isolated Gemini home (default: $HOME/.gemini-df-builder)
   --source-gemini-dir <dir>  Source Gemini home for auth symlinks (default: $HOME/.gemini)
-  --model-label <label>      Default UI/settings model label (default: Gemini 4 Hydrogen (High))
+  --model-label <label>      Default UI/settings model label (default: Gemini 4 Neon (High))
   --mcp-script <path>        Path to dark-factory-mcp.mjs
   --run-root <path>          Active factory run root directory
   --spec-dir <path>          Optional specification directory

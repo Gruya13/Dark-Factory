@@ -4,8 +4,8 @@ set -euo pipefail
 # One-command autonomous run launcher for Proof-Gated Dark Factory.
 # Supports two presets:
 #   - 3-frontier (default): Coordinator & Verifier on Codex/DeepSeek proxy,
-#       Builder on Antigravity ACP (gemini-4-hydrogen-high),
-#       Spec-Auditor on Codex/OpenAI subscription (gpt-6.2-sol, effort high).
+#       Builder on Antigravity ACP (gemini-4-neon-high),
+#       Spec-Auditor on Codex/OpenAI subscription (gpt-6.3-astra, effort high).
 #   - proxy-only: All 4 seats on Codex proxy (--model-a / --model-b).
 
 ROOT_DIR="/home/gru/Projects/Dark-Factory"
@@ -25,9 +25,10 @@ PROXY_URL="http://127.0.0.1:8080/v1"
 PRESET="proxy-only"
 MODEL_A=""
 MODEL_B=""
-BUILDER_MODEL="gemini-4-hydrogen"
-BUILDER_MANDATE_MODEL="gemini-4-hydrogen-high"
-AUDITOR_MODEL="gpt-6.2-sol"
+BUILDER_MODEL="gemini-4-neon"
+BUILDER_MANDATE_MODEL="gemini-4-neon-high"
+BUILDER_MODEL_LABEL="Gemini 4 Neon (High)"
+AUDITOR_MODEL="gpt-6.3-astra"
 AUDITOR_EFFORT="high"
 ROOM_TITLE=""
 STAGE_LIST="1 2 3 4"
@@ -339,7 +340,7 @@ if [[ "$PRESET" == "3-frontier" ]]; then
   fi
   "${ROOT_DIR}/scripts/setup-agy-home.sh" \
     --gemini-dir "$AGY_GEMINI_DIR" \
-    --model-label "Gemini 4 Hydrogen (High)" \
+    --model-label "$BUILDER_MODEL_LABEL" \
     --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
     --run-root "$RUN_ROOT" \
     --harness-root "$HARNESS_ROOT" \

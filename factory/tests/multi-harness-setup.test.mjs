@@ -125,8 +125,8 @@ test('launch-factory-run.sh --preset 3-frontier --dry-run syncs multi-harness ma
     const auditorMandate = fs.readFileSync(path.join(runRoot, 'result', 'mandates', 'df14-spec-auditor.md'), 'utf8');
     const verifierMandate = fs.readFileSync(path.join(runRoot, 'result', 'mandates', 'spike-verifier.md'), 'utf8');
     assert.match(builderMandate, /^Harness: Antigravity$/m);
-    assert.match(builderMandate, /^Model: gemini-4-hydrogen-high$/m);
-    assert.match(auditorMandate, /^Model: gpt-6\.2-sol$/m);
+    assert.match(builderMandate, /^Model: gemini-4-neon-high$/m);
+    assert.match(auditorMandate, /^Model: gpt-6\.3-astra$/m);
     assert.match(verifierMandate, /^Model: deepseek-flash$/m);
 
     assert.ok(fs.existsSync(path.join(runRoot, 'scratch', 'worktrees', 'GEMINI.md')));

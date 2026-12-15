@@ -93,8 +93,8 @@ sync_mandate() {
 }
 
 sync_mandate "${ROOT_DIR}/factory/mandates/coordinator.md"  "${RESULT_DIR}/mandates/df14-coordinator.md"  "Codex"       "deepseek-flash"
-sync_mandate "${ROOT_DIR}/factory/mandates/builder.md"      "${RESULT_DIR}/mandates/df14-builder.md"      "Antigravity" "gemini-4-hydrogen-high"
-sync_mandate "${ROOT_DIR}/factory/mandates/spec-auditor.md" "${RESULT_DIR}/mandates/df14-spec-auditor.md" "Codex"       "gpt-6.2-sol"
+sync_mandate "${ROOT_DIR}/factory/mandates/builder.md"      "${RESULT_DIR}/mandates/df14-builder.md"      "Antigravity" "gemini-4-neon-high"
+sync_mandate "${ROOT_DIR}/factory/mandates/spec-auditor.md" "${RESULT_DIR}/mandates/df14-spec-auditor.md" "Codex"       "gpt-6.3-astra"
 sync_mandate "${ROOT_DIR}/factory/mandates/verifier.md"     "${RESULT_DIR}/mandates/spike-verifier.md"    "Codex"       "deepseek-flash"
 
 cat > "${RESULT_DIR}/README.md" <<'EOF'
@@ -106,7 +106,7 @@ EOF
 cat > "${RESULT_DIR}/FACTORY.md" <<'EOF'
 # Factory Architecture & Run Notes
 
-Four-seat local BAND Desktop 3-Frontier multi-harness factory (`df14-coordinator` on Codex/DeepSeek, `df14-builder` on Antigravity/Gemini 4 Hydrogen High, `df14-spec-auditor` on Codex/GPT-6.2 Sol High, and `spike-verifier` on Codex/DeepSeek) backed by deterministic proof-gated MCP tools (`dfmcp_*`).
+Four-seat local BAND Desktop 3-Frontier multi-harness factory (`df14-coordinator` on Codex/DeepSeek, `df14-builder` on Antigravity/Gemini 4 Neon High, `df14-spec-auditor` on Codex/GPT-6.3 Astra High, and `spike-verifier` on Codex/DeepSeek) backed by deterministic proof-gated MCP tools (`dfmcp_*`).
 EOF
 
 git -C "$RESULT_DIR" init -b main >/dev/null
@@ -140,7 +140,7 @@ EOF
 "${ROOT_DIR}/scripts/setup-codex-home.sh" \
   --auth-mode subscription \
   --codex-home "$CHATGPT_CODEX_HOME" \
-  --model "gpt-6.2-sol" \
+  --model "gpt-6.3-astra" \
   --reasoning-effort "high" \
   --disable-shell \
   --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
@@ -158,7 +158,7 @@ EOF
 # 4c. Configure ~/.gemini-df-builder (Antigravity ACP for Builder, --run-root ONLY).
 "${ROOT_DIR}/scripts/setup-agy-home.sh" \
   --gemini-dir "$AGY_GEMINI_DIR" \
-  --model-label "Gemini 4 Hydrogen (High)" \
+  --model-label "Gemini 4 Neon (High)" \
   --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
   --run-root "$RUN_ROOT" \
   --seat-role "builder" \
@@ -228,8 +228,8 @@ sync_acp_seat() {
 }
 
 sync_codex_seat "grujovic.igor89/df14-coordinator" "${SCRATCH_DIR}/seats/coordinator" "inherit"      "$PROXY_WRAPPER"   "read-only"       "deepseek-flash"          ""     "${RESULT_DIR}/mandates/df14-coordinator.md"
-sync_acp_seat   "grujovic.igor89/df14-builder"     "${SCRATCH_DIR}/worktrees"                      "$AGY_WRAPPER"                      "gemini-4-hydrogen"
-sync_codex_seat "grujovic.igor89/df14-spec-auditor" "${SCRATCH_DIR}/auditor"           "subscription" "$CHATGPT_WRAPPER" "workspace-write" "gpt-6.2-sol"             "high" "${RESULT_DIR}/mandates/df14-spec-auditor.md"
+sync_acp_seat   "grujovic.igor89/df14-builder"     "${SCRATCH_DIR}/worktrees"                      "$AGY_WRAPPER"                      "gemini-4-neon"
+sync_codex_seat "grujovic.igor89/df14-spec-auditor" "${SCRATCH_DIR}/auditor"           "subscription" "$CHATGPT_WRAPPER" "workspace-write" "gpt-6.3-astra"           "high" "${RESULT_DIR}/mandates/df14-spec-auditor.md"
 sync_codex_seat "grujovic.igor89/spike-verifier"   "${SCRATCH_DIR}/seats/verifier"     "inherit"      "$PROXY_WRAPPER"   "read-only"       "deepseek-flash-verifier" ""     "${RESULT_DIR}/mandates/spike-verifier.md"
 
 EXPECTED_SEATS=(
