@@ -122,7 +122,7 @@ echo "Tags: $(git -C "$SUBMISSION" tag --list 'stage-*-green' | tr '\n' ' ')"
 echo "=== [2/7] Forbidden-artifact & symlink hygiene scan ==="
 FORBIDDEN_HITS="$(
   find "$SUBMISSION" -path "${SUBMISSION}/.git" -prune -o \
-    \( -type l -o -name "manifest.md" -o -name "upstreams.json" -o -name ".env" -o -name "auth.json" -o -name "oauth_creds.json" -o -name "scratch" \) \
+    \( -type l -o -name "manifest.md" -o -name "upstreams.json" -o -name ".env" -o -name "auth.json" -o -name "oauth_creds.json" -o -name "scratch" -o -name "__pycache__" -o -name "*.pyc" -o -name "*.pyo" -o -name ".pytest_cache" \) \
     -print
 )"
 if [[ -n "$FORBIDDEN_HITS" ]]; then

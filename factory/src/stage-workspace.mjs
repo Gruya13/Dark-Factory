@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { collectCodeQualityWarnings } from './code-quality-gate.mjs';
+
 const FORBIDDEN_INTERNAL_NAMES = new Set([
   'MEMORY.md',
   'manifest.md',
@@ -43,6 +45,8 @@ const CONFIG_SUFFIXES = new Set(['.env', '.yml', '.yaml', '.toml', '.cfg', '.ini
 const SECRETS = [
   ['bearer-token', /\bbearer\s+(?=[A-Za-z0-9._\-]*\d)[A-Za-z0-9._\-]{20,}/i, false],
   ['api-key', /\bsk-[A-Za-z0-9._\-]{16,}/, false],
+  ['groq-api-key', /\bgsk_[A-Za-z0-9._\-]{16,}/, false],
+  ['nvidia-api-key', /\bnvapi-[A-Za-z0-9._\-]{16,}/, false],
   ['aws-access-key', /\bAKIA[0-9A-Z]{16}\b/, false],
   ['github-token', /\bgh[pousr]_[A-Za-z0-9]{20,}\b/, false],
   ['env-assignment', /\b[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)\s*=\s*\S+/i, true],
@@ -474,6 +478,8 @@ function collectStageHygieneWarnings({ stageDir, stagePrefix, stage }) {
       }
     });
   }
+
+  warnings.push(...collectCodeQualityWarnings({ stageDir, stagePrefix, stage, skipDirs: SKIP_SCAN_DIRS }));
 
   return warnings;
 }

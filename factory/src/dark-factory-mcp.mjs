@@ -46,6 +46,7 @@ import {
   specTextMatchesCanonical,
   validateStageAgainstManifest,
 } from './spec-manifest.mjs';
+import { validateAuditorTestSuite } from './code-quality-gate.mjs';
 
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const SERVER_INFO = { name: 'dark-factory-mcp', version: '0.2.0' };
@@ -573,14 +574,6 @@ function listPythonFilesRelative(rootDir) {
 
 function filterTestPyFiles(relFiles) {
   return relFiles.filter((rel) => /^test_.*\.py$/.test(path.posix.basename(rel)));
-}
-
-function hasDefTest(rootDir, testRelFiles) {
-  for (const rel of testRelFiles) {
-    const content = fs.readFileSync(path.join(rootDir, rel), 'utf8');
-    if (content.includes('def test_')) return true;
-  }
-  return false;
 }
 
 function computeFilesSha256(rootDir, sortedRelFiles) {
@@ -1860,114 +1853,15 @@ async function handleRegisterTests(args, config) {
       };
     }
 
-    if (!hasDefTest(sourceDir, sourceTestFiles)) {
-      return {
-        earlyPayload: {
-          ok: false,
-          code: 'PRECONDITION_FAILED',
-          stage: args.stage,
-          error: `Test files in ${sourceDir} must contain at least one synchronous "def test_" definition`,
-        },
-      };
-    }
-
-    let totalTestDefs = 0;
-    let totalAsserts = 0;
-    let usesBaseUrl = false;
-
-    for (const rel of sourceTestFiles) {
-      const content = fs.readFileSync(path.join(sourceDir, rel), 'utf8');
-      if (/\basync\s+def\s+test_|pytest\.mark\.asyncio/.test(content)) {
-        return {
-          earlyPayload: {
-            ok: false,
-            code: 'PRECONDITION_FAILED',
-            stage: args.stage,
-            error: `ACTION_REQUIRED: ${rel} uses async def / pytest.mark.asyncio, which is NOT supported (pytest-asyncio is not installed in the runner). Rewrite ${path.join(sourceDir, rel)} using SYNCHRONOUS def test_*() functions with httpx.Client and concurrent.futures.ThreadPoolExecutor, then call dfmcp_register_tests again.`,
-          },
-        };
-      }
-      if (!/\bplaywright\b/.test(content) && /\b(?:resp|response|res|r)\.status\b(?!_code)/.test(content)) {
-        return {
-          earlyPayload: {
-            ok: false,
-            code: 'PRECONDITION_FAILED',
-            stage: args.stage,
-            error: `ACTION_REQUIRED: ${rel} uses .status on an httpx response, which raises AttributeError. httpx uses .status_code (NOT .status)! Replace .status with .status_code in ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
-          },
-        };
-      }
-      if (/\bpage\.status\b/.test(content)) {
-        return {
-          earlyPayload: {
-            ok: false,
-            code: 'PRECONDITION_FAILED',
-            stage: args.stage,
-            error: `ACTION_REQUIRED: ${rel} uses page.status, which raises AttributeError in Playwright (use resp = page.goto(...); resp.status, or remove Playwright if the stage is API-only). Fix ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
-          },
-        };
-      }
-      if (/\bpytest\.skip\s*\(/.test(content)) {
-        return {
-          earlyPayload: {
-            ok: false,
-            code: 'PRECONDITION_FAILED',
-            stage: args.stage,
-            error: `ACTION_REQUIRED: ${rel} uses pytest.skip(...), which can turn failing or broken UI checks into false passes. Remove pytest.skip(...) and try/except swallowers in ${path.join(sourceDir, rel)} so assertions actually run and fail loudly, then call dfmcp_register_tests again.`,
-          },
-        };
-      }
-      if (/\bexpect\s*\(/.test(content) && !/(?:from\s+playwright\.sync_api\s+import\b[^\n]*\bexpect\b|import\s+[^\n]*\bexpect\b)/.test(content)) {
-        return {
-          earlyPayload: {
-            ok: false,
-            code: 'PRECONDITION_FAILED',
-            stage: args.stage,
-            error: `ACTION_REQUIRED: ${rel} calls expect(...) without importing expect from playwright.sync_api. Import "from playwright.sync_api import sync_playwright, expect" in ${path.join(sourceDir, rel)} and call dfmcp_register_tests again.`,
-          },
-        };
-      }
-      totalTestDefs += (content.match(/^\s*def\s+test_\w+\s*\(/gm) || []).length;
-      totalAsserts += (content.match(/\bassert\b/g) || []).length;
-      if (/\b(?:BASE_URL|base_url)\b/.test(content)) {
-        usesBaseUrl = true;
-      }
-    }
-
-    if (totalTestDefs < 2 || totalAsserts < 3 || !usesBaseUrl) {
-      return {
-        earlyPayload: {
-          ok: false,
-          code: 'PRECONDITION_FAILED',
-          stage: args.stage,
-          error: `ACTION_REQUIRED: Test suite in ${sourceDir} is too thin (found ${totalTestDefs} def test_ functions, ${totalAsserts} assert statements, usesBaseUrl=${usesBaseUrl}). Write at least 2 synchronous def test_*() functions with at least 3 assert statements exercising real HTTP endpoints via os.environ["BASE_URL"], then call dfmcp_register_tests again.`,
-        },
-      };
-    }
-
-    const pyCompileEnv = { ...process.env };
-    delete pyCompileEnv.PYTHONHOME;
-    delete pyCompileEnv.PYTHONPATH;
-    try {
-      execFileSync(
-        'python3',
-        ['-B', '-m', 'py_compile', ...sourcePyFiles.map((rel) => path.join(sourceDir, rel))],
-        {
-          encoding: 'utf8',
-          env: pyCompileEnv,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        },
-      );
-    } catch (err) {
-      const syntaxDetail = sanitizeSecrets(String(err.stderr || err.stdout || err.message).trim());
-      return {
-        earlyPayload: {
-          ok: false,
-          code: 'PRECONDITION_FAILED',
-          stage: args.stage,
-          error: `ACTION_REQUIRED: Python syntax error in ${sourceDir} (${syntaxDetail}). Rewrite the failing test file cleanly using Python '#' comments only via dfmcp_write_file, then call dfmcp_register_tests again.`,
-        },
-      };
+    const testSuiteValidation = validateAuditorTestSuite({
+      sourceDir,
+      sourcePyFiles,
+      sourceTestFiles,
+      stage: args.stage,
+      sanitizeFn: sanitizeSecrets,
+    });
+    if (!testSuiteValidation.ok) {
+      return { earlyPayload: testSuiteValidation.earlyPayload };
     }
 
     const supersededCheck = loadAndValidateSupersededTests(sourceDir, args.stage, dirs);
