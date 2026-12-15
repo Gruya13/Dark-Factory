@@ -792,3 +792,93 @@ test('proxy retries once on truncated length tool_calls JSON and recovers valid 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('proxy retries once when thinking model exhausts max_tokens with empty content and no tool calls', async () => {
+  const seenRequests = [];
+  const mockUpstream = await startMockServer(async (req, res) => {
+    const body = await readReqJson(req);
+    seenRequests.push(body);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (seenRequests.length === 1) {
+      res.end(JSON.stringify({
+        id: 'chatcmpl_reason_cut',
+        model: 'deepseek-flash',
+        choices: [{
+          index: 0,
+          finish_reason: 'length',
+          message: {
+            role: 'assistant',
+            content: '',
+            reasoning_content: 'Long reasoning that hit max_tokens...',
+          },
+        }],
+        usage: {
+          prompt_tokens: 100,
+          completion_tokens: 8192,
+          completion_tokens_details: { reasoning_tokens: 8192 },
+          total_tokens: 8292,
+        },
+      }));
+      return;
+    }
+    res.end(JSON.stringify({
+      id: 'chatcmpl_reason_ok',
+      model: 'deepseek-flash',
+      choices: [{
+        index: 0,
+        finish_reason: 'stop',
+        message: {
+          role: 'assistant',
+          content: 'Concise arbitration ruling.',
+          reasoning_content: 'Short check.',
+        },
+      }],
+      usage: {
+        prompt_tokens: 120,
+        completion_tokens: 40,
+        completion_tokens_details: { reasoning_tokens: 25 },
+        total_tokens: 160,
+      },
+    }));
+  });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-proxy-reason-cut-'));
+  const upstreamsPath = path.join(tmpDir, 'upstreams.json');
+  fs.writeFileSync(upstreamsPath, JSON.stringify({
+    models: {
+      'deepseek-flash': {
+        primary: { baseUrl: mockUpstream.url, model: 'deepseek-flash', maxTokens: 32768 },
+      },
+    },
+  }));
+  const proxy = createLlmProxyServer({
+    configPath: upstreamsPath,
+    usageLogPath: path.join(tmpDir, 'usage.jsonl'),
+    host: '127.0.0.1',
+    port: 0,
+  });
+  const proxyPort = await proxy.start();
+
+  try {
+    const resp = await fetch(`http://127.0.0.1:${proxyPort}/v1/responses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-flash',
+        stream: false,
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Arbitrate Stage 1' }] }],
+      }),
+    });
+    assert.equal(resp.status, 200);
+    const json = await resp.json();
+    assert.equal(seenRequests.length, 2);
+    assert.match(seenRequests[1].messages.at(-1).content, /exhausted max_tokens during reasoning/i);
+    assert.equal(json.status, 'completed');
+    assert.equal(json.output[0].content[0].text, 'Concise arbitration ruling.');
+    assert.equal(json.usage.output_tokens_details.reasoning_tokens, 25);
+  } finally {
+    await proxy.stop();
+    await mockUpstream.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

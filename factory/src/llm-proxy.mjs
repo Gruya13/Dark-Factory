@@ -503,6 +503,15 @@ export function hasTruncatedToolCall(chatJson) {
   return toolCalls.some((tc) => !isValidJsonArgs(tc?.function?.arguments));
 }
 
+export function hasEmptyLengthTruncation(chatJson) {
+  const choice = chatJson?.choices?.[0];
+  if (choice?.finish_reason !== 'length') return false;
+  const toolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
+  if (toolCalls.length > 0) return false;
+  const content = typeof choice?.message?.content === 'string' ? choice.message.content.trim() : '';
+  return content.length === 0;
+}
+
 /**
  * Convert an OpenAI Chat Completions JSON response into an OpenAI Responses object,
  * always preserving `requestedModel` so `harness/usage.py` records the declared mandate model.
@@ -592,7 +601,7 @@ export function translateChatCompletionToResponsesObject(
       input_tokens: inputTokens,
       input_tokens_details: { cached_tokens: cachedTokens },
       output_tokens: outputTokens,
-      output_tokens_details: { reasoning_tokens: 0 },
+      output_tokens_details: { reasoning_tokens: Number(u.completion_tokens_details?.reasoning_tokens ?? 0) },
       total_tokens: totalTokens,
     },
   };
@@ -1035,6 +1044,18 @@ export function createLlmProxyServer({
                 {
                   role: 'user',
                   content: 'Your previous tool call was truncated at max_tokens with invalid JSON arguments. Emit a short, valid tool call (under 1,500 characters) and reference files on disk or dfmcp_read_spec instead of pasting large text.',
+                },
+              ],
+            };
+            chatJson = await fetchJsonWithRetries(`${baseUrl}/chat/completions`, retryChatReq, endpoint);
+          } else if (hasEmptyLengthTruncation(chatJson)) {
+            const retryChatReq = {
+              ...chatReq,
+              messages: [
+                ...(chatReq.messages || []),
+                {
+                  role: 'user',
+                  content: 'Your previous response exhausted max_tokens during reasoning before emitting a reply or tool call. Keep your reasoning brief and immediately emit a concise tool call or final answer.',
                 },
               ],
             };
