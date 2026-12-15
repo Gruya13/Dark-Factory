@@ -218,3 +218,47 @@ test('launch-factory-run.sh --dry-run configures --require-verifier-spec-read in
     fs.rmSync(runRoot, { recursive: true, force: true });
   }
 });
+
+test('commitStageCandidate and prepareStageWorkspace strip __pycache__, .pytest_cache, and .pyc/.pyo bytecode artifacts while preserving symlink rejection', () => {
+  const { tmpDir, resultDir, scratchDir } = makeTempRun();
+  try {
+    const s1 = prepareStageWorkspace({ resultDir, scratchDir, stage: 1 });
+    writeBasicStage1(s1.stageDir, '# Stage 1\nBuild and run Stage 1 service.\n');
+
+    fs.mkdirSync(path.join(s1.stageDir, '__pycache__'), { recursive: true });
+    fs.writeFileSync(path.join(s1.stageDir, '__pycache__', 'app.cpython-314.pyc'), 'bytecode');
+    fs.mkdirSync(path.join(s1.stageDir, '.pytest_cache', 'v', 'cache'), { recursive: true });
+    fs.writeFileSync(path.join(s1.stageDir, '.pytest_cache', 'v', 'cache', 'nodeids'), '[]');
+    fs.writeFileSync(path.join(s1.stageDir, 'helper.pyc'), 'bytecode');
+
+    const c1 = commitStageCandidate({ resultDir, scratchDir, stage: 1, message: 'Stage 1 strips transient bytecode' });
+    assert.match(c1.commitSha, /^[0-9a-f]{40}$/);
+
+    const treeEntries = execFileSync('git', ['-C', resultDir, 'ls-tree', '-r', '--name-only', c1.commitSha, '--', 'stage-1'], {
+      encoding: 'utf8',
+    });
+    assert.doesNotMatch(treeEntries, /__pycache__|\.pytest_cache|\.pyc|\.pyo/);
+    assert.equal(fs.existsSync(path.join(s1.stageDir, '__pycache__')), false);
+    assert.equal(fs.existsSync(path.join(s1.stageDir, '.pytest_cache')), false);
+    assert.equal(fs.existsSync(path.join(s1.stageDir, 'helper.pyc')), false);
+
+    const sealed1 = sealStageToMain({ resultDir, scratchDir, stage: 1, commitSha: c1.commitSha });
+    assert.equal(sealed1.tag, 'stage-1-green');
+
+    const s2 = prepareStageWorkspace({ resultDir, scratchDir, stage: 2 });
+    fs.symlinkSync('app.py', path.join(s2.stageDir, 'evil.pyc'));
+    const h2 = validateSubmissionHygiene({
+      worktreeDir: s2.builderWorktreeDir,
+      stage: 2,
+      baseCommitSha: s2.baseCommitSha,
+    });
+    assert.equal(h2.ok, false);
+    assert.match(h2.problems.join('\n'), /Symlink is forbidden inside stage-2\/: stage-2\/evil\.pyc/);
+    assert.throws(
+      () => commitStageCandidate({ resultDir, scratchDir, stage: 2, message: 'Should reject symlink evil.pyc' }),
+      /SUBMISSION_HYGIENE_FAILED/,
+    );
+  } finally {
+    cleanupTemp(tmpDir);
+  }
+});

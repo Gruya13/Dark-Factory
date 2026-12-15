@@ -133,6 +133,8 @@ function copyDirectoryWithLstatCheck(srcDir, destDir) {
     if (stat.isSymbolicLink()) {
       throw new Error(`Symlink not permitted in submission stage folder: ${srcPath}`);
     }
+    if (entry === '__pycache__' || entry === '.pytest_cache') continue;
+    if (stat.isFile() && /\.(?:pyc|pyo)$/i.test(entry)) continue;
     if (stat.isDirectory()) {
       copyDirectoryWithLstatCheck(srcPath, destPath);
     } else if (stat.isFile()) {
@@ -170,6 +172,17 @@ export function sanitizeStageFolder(stageDir) {
       }
       if (stat.isSymbolicLink()) {
         throw new Error(`Symlink not permitted in submission stage folder: ${path.relative(stageDir, fullPath)}`);
+      }
+      if (entry === '__pycache__' || entry === '.pytest_cache') {
+        if (stat.isDirectory()) {
+          chmodRecursiveWritablePreserveExec(fullPath);
+        }
+        fs.rmSync(fullPath, { recursive: true, force: true });
+        continue;
+      }
+      if (stat.isFile() && /\.(?:pyc|pyo)$/i.test(entry)) {
+        fs.rmSync(fullPath, { force: true });
+        continue;
       }
       if (stat.isDirectory()) {
         stack.push(fullPath);
@@ -658,6 +671,40 @@ export function validateSubmissionHygiene({ worktreeDir, stage, baseCommitSha })
 }
 
 /**
+ * Remove transient Python bytecode/cache artifacts (__pycache__, .pytest_cache, *.pyc, *.pyo)
+ * while ignoring symlinks (so symlink rejection continues to work as designed).
+ */
+function stripTransientBytecodeArtifacts(stageDir) {
+  if (!fs.existsSync(stageDir)) return;
+  const stack = [stageDir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    const curStat = fs.lstatSync(current);
+    if (curStat.isSymbolicLink() || !curStat.isDirectory()) continue;
+
+    for (const entry of fs.readdirSync(current)) {
+      const fullPath = path.join(current, entry);
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isSymbolicLink()) continue;
+      if (entry === '__pycache__' || entry === '.pytest_cache') {
+        if (stat.isDirectory()) {
+          chmodRecursiveWritablePreserveExec(fullPath);
+        }
+        fs.rmSync(fullPath, { recursive: true, force: true });
+        continue;
+      }
+      if (stat.isFile() && /\.(?:pyc|pyo)$/i.test(entry)) {
+        fs.rmSync(fullPath, { force: true });
+        continue;
+      }
+      if (stat.isDirectory()) {
+        stack.push(fullPath);
+      }
+    }
+  }
+}
+
+/**
  * Commit a clean Stage N candidate exclusively inside stage-<N>/ (no amend/rebase/squash).
  */
 export function commitStageCandidate({
@@ -698,6 +745,8 @@ export function commitStageCandidate({
   if (!hygiene.ok) {
     throw new Error(`SUBMISSION_HYGIENE_FAILED: ${hygiene.problems.join(' | ')}`);
   }
+
+  stripTransientBytecodeArtifacts(path.join(builderWorktreeDir, stagePrefix));
 
   git(builderWorktreeDir, ['add', '--all', '--', stagePrefix]);
 
