@@ -7,6 +7,13 @@ set -euo pipefail
 #       Builder on Antigravity ACP (gemini-4-neon-high),
 #       Spec-Auditor on Codex/OpenAI subscription (gpt-6.3-astra, effort high).
 #   - proxy-only: All 4 seats on Codex proxy (--model-a / --model-b).
+#
+# Fresh-seat-home option:
+#   --fresh-seat-homes writes per-run isolated seat homes
+#   ($HOME/.codex-df-<run-id>, $HOME/.codex-df-chatgpt-<run-id>,
+#    $HOME/.gemini-df-builder-<run-id>) instead of reusing practice-run homes.
+#   --seat-home-root <dir> changes the parent directory (default: $HOME).
+#   Explicit --codex-home/--chatgpt-codex-home/--agy-gemini-dir always win.
 
 ROOT_DIR="/home/gru/Projects/Dark-Factory"
 RUN_ID=""
@@ -21,6 +28,11 @@ UPSTREAMS_FILE="${ROOT_DIR}/factory/upstreams.json"
 CODEX_HOME_DIR="${HOME}/.codex-dark-factory"
 CHATGPT_CODEX_HOME="${HOME}/.codex-df-chatgpt"
 AGY_GEMINI_DIR="${HOME}/.gemini-df-builder"
+CODEX_HOME_SET="0"
+CHATGPT_CODEX_HOME_SET="0"
+AGY_GEMINI_DIR_SET="0"
+FRESH_SEAT_HOMES="0"
+SEAT_HOME_ROOT="${HOME}"
 PROXY_URL="http://127.0.0.1:8080/v1"
 PRESET="proxy-only"
 MODEL_A=""
@@ -37,6 +49,7 @@ OWNER_HANDLE="grujovic.igor89"
 DRY_RUN="0"
 PREPARE_ONLY="0"
 ALLOW_INLINE_SPEC="0"
+QUOTA_PREFLIGHT="0"
 SPEC_MANIFEST=""
 
 while [[ $# -gt 0 ]]; do
@@ -48,9 +61,11 @@ while [[ $# -gt 0 ]]; do
     --harness-root) HARNESS_ROOT="$2"; shift 2 ;;
     --harness-python) HARNESS_PYTHON="$2"; HARNESS_PYTHON_SET="1"; shift 2 ;;
     --upstreams) UPSTREAMS_FILE="$2"; shift 2 ;;
-    --codex-home) CODEX_HOME_DIR="$2"; shift 2 ;;
-    --chatgpt-codex-home) CHATGPT_CODEX_HOME="$2"; shift 2 ;;
-    --agy-gemini-dir) AGY_GEMINI_DIR="$2"; shift 2 ;;
+    --codex-home) CODEX_HOME_DIR="$2"; CODEX_HOME_SET="1"; shift 2 ;;
+    --chatgpt-codex-home) CHATGPT_CODEX_HOME="$2"; CHATGPT_CODEX_HOME_SET="1"; shift 2 ;;
+    --agy-gemini-dir) AGY_GEMINI_DIR="$2"; AGY_GEMINI_DIR_SET="1"; shift 2 ;;
+    --seat-home-root) SEAT_HOME_ROOT="$2"; shift 2 ;;
+    --fresh-seat-homes) FRESH_SEAT_HOMES="1"; shift 1 ;;
     --proxy-url) PROXY_URL="$2"; shift 2 ;;
     --preset) PRESET="$2"; shift 2 ;;
     --model-a) MODEL_A="$2"; shift 2 ;;
@@ -65,6 +80,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN="1"; shift 1 ;;
     --prepare-only) PREPARE_ONLY="1"; shift 1 ;;
     --allow-inline-spec) ALLOW_INLINE_SPEC="1"; shift 1 ;;
+    --quota-preflight) QUOTA_PREFLIGHT="1"; shift 1 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -147,6 +163,21 @@ fi
 if [[ -z "$RUN_ID" ]]; then
   RUN_ID="${TRACK:-run}-$(date +%Y%m%d-%H%M%S)"
 fi
+if [[ "$FRESH_SEAT_HOMES" == "1" ]]; then
+  SEAT_HOME_ROOT="$(realpath -m "$SEAT_HOME_ROOT")"
+  if [[ "$CODEX_HOME_SET" != "1" ]]; then
+    CODEX_HOME_DIR="${SEAT_HOME_ROOT}/.codex-df-${RUN_ID}"
+  fi
+  if [[ "$CHATGPT_CODEX_HOME_SET" != "1" ]]; then
+    CHATGPT_CODEX_HOME="${SEAT_HOME_ROOT}/.codex-df-chatgpt-${RUN_ID}"
+  fi
+  if [[ "$AGY_GEMINI_DIR_SET" != "1" ]]; then
+    AGY_GEMINI_DIR="${SEAT_HOME_ROOT}/.gemini-df-builder-${RUN_ID}"
+  fi
+fi
+CODEX_HOME_DIR="$(realpath -m "$CODEX_HOME_DIR")"
+CHATGPT_CODEX_HOME="$(realpath -m "$CHATGPT_CODEX_HOME")"
+AGY_GEMINI_DIR="$(realpath -m "$AGY_GEMINI_DIR")"
 if [[ -z "$ROOM_TITLE" ]]; then
   ROOM_TITLE="Dark Factory — ${RUN_ID}"
 fi
@@ -160,6 +191,26 @@ if [[ -e "$RUN_ROOT" ]]; then
   exit 1
 fi
 
+if [[ "$QUOTA_PREFLIGHT" == "1" && "$DRY_RUN" != "1" ]]; then
+  PREFLIGHT_ARGS=(
+    --agy-gemini-dir "$AGY_GEMINI_DIR"
+    --codex-home "$CODEX_HOME_DIR"
+    --chatgpt-codex-home "$CHATGPT_CODEX_HOME"
+    --upstreams "$UPSTREAMS_FILE"
+    --proxy-url "$PROXY_URL"
+    --model-a "$MODEL_A"
+    --model-b "$MODEL_B"
+    --out "${ROOT_DIR}/logs/quota-preflight-${RUN_ID}.json"
+  )
+  if [[ "$FRESH_SEAT_HOMES" == "1" ]]; then
+    PREFLIGHT_ARGS+=(--require-fresh-homes)
+  fi
+  if ! node "${ROOT_DIR}/scripts/quota-preflight.mjs" "${PREFLIGHT_ARGS[@]}"; then
+    echo "QUOTA_PREFLIGHT_FAILED: refusing to start run ${RUN_ID}; see logs/quota-preflight-${RUN_ID}.json" >&2
+    exit 1
+  fi
+fi
+
 mkdir -p \
   "${RESULT_DIR}/mandates" \
   "${SCRATCH_DIR}/seats/coordinator" \
@@ -169,6 +220,14 @@ mkdir -p \
   "${SCRATCH_DIR}/checks" \
   "${SCRATCH_DIR}/specs" \
   "${SCRATCH_DIR}/logs"
+
+# Seat wrappers resolve their runtime home from this run-scoped file, so a plain
+# `--codex-home`/`--fresh-seat-homes` actually reaches the spawned BAND seats.
+{
+  printf 'DF_CODEX_HOME=%q\n' "$CODEX_HOME_DIR"
+  printf 'DF_CHATGPT_CODEX_HOME=%q\n' "$CHATGPT_CODEX_HOME"
+  printf 'DF_AGY_GEMINI_DIR=%q\n' "$AGY_GEMINI_DIR"
+} > "${SCRATCH_DIR}/seat-homes.env"
 
 if [[ -n "$SPEC_DIR" && -d "$SPEC_DIR" ]]; then
   VERIFICATION_MODE="internal"
@@ -219,6 +278,18 @@ cat > "${RESULT_DIR}/README.md" <<EOF
 # Proof-Gated Dark Factory — ${TRACK_LABEL}
 
 Automated submission repository for track \`${TRACK_LABEL}\` (\`${RUN_ID}\`).
+
+- **Team / builder:** fill in
+- **Track:** \`${TRACK_LABEL}\`
+- **Submitted run:** \`${RUN_ID}\` (fresh room, fresh result repository)
+
+## How to read this repository
+
+- \`FACTORY.md\` — factory design, seats, costs, failure handling, Exposure results
+- \`mandates/\` — one file per seat, named after the seat; starts with \`Harness:\` and \`Model:\`
+- \`room.json\` — the full Band room export (downloaded unchanged)
+- \`usage.json\` — Codex/Claude Code token usage from \`python -m harness usage\`
+- \`stage-1/\` … \`stage-4/\` — complete buildable service per stage (Dockerfile, RUN.md, source)
 EOF
 
 cat > "${RESULT_DIR}/FACTORY.md" <<EOF
@@ -233,17 +304,30 @@ ${FACTORY_DESC}
 - \`${SEAT_PREFIX}-spec-auditor\`: Physically isolated black-box test author deriving synchronous \`pytest\`/Playwright suites via \`dfmcp_read_spec\`, \`dfmcp_write_file\`, and \`dfmcp_register_tests\`.
 - \`${VERIFIER_SEAT_NAME}\`: Independent offline Docker verification & proof-gated Git release authority (\`dfmcp_verify\`, \`dfmcp_seal\`).
 
+## How the band works
+
+- **Generic mandates:** the four \`mandates/*.md\` files describe roles, handoff and rejection rules only; the Exposure specification and task live in the room dispatch, not in the mandates.
+- **Handoff:** Coordinator sends the complete stage specification to Builder and Spec-Auditor in numbered parts; both report the committed SHA and test digest back; Coordinator forwards the complete requirements to Verifier.
+- **Proof gate:** Verifier runs the offline Docker gate, cumulative public tests and the Spec-Auditor suite; a stage is sealed only for the exact \`(commit_sha, spec_tests_sha256)\` pair.
+- **Human input:** fill in — one dispatch per stage (or one for all four), no steering, approvals or reruns after launch.
+
 ## Non-Codex Seat Reporting
 
-- \`harness usage\` tracks Codex and Claude Code session logs automatically; fill in exact model ID, wall-clock duration, token/context counts, and estimated API cost for any Antigravity / external-harness seat here before submission.
+- \`harness usage\` tracks Codex and Claude Code sessions automatically; fill in exact model ID, wall-clock duration, token/context counts, and estimated API cost for any Antigravity / external-harness seat here before submission.
 
 ## Measured Time, Spend & Verification
 
 - Record per-stage elapsed time, \`metrics.json\` summary, \`usage.json\` totals, and clean-clone \`harness check\` / \`harness run\` verification results after completion.
+- **Exposure score:** record the three held-quarter proxy measurements per stage (the judges' held quarters are not local), the stage weights 1/10 … 4/10, and any 1-second-limit quarter that scored 0.
 
 ## Failure Catch & Recovery
 
 - Document concrete examples where blind Spec-Auditor tests or verification checks caught a bug and triggered a fix commit cleanly in the room log and Git history.
+- Record what failed in earlier runs and which change was made because of it (one hypothesis per run); include what you tried that did not help.
+
+## App quality
+
+- Stage-2 UI: states identified by the specification, narrow and wide layout, safe DOM writes, in-flight request handling, browser checks, and maintainable module boundaries.
 EOF
 
 git -C "$RESULT_DIR" init -b main >/dev/null

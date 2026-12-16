@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 unset PYTHONHOME PYTHONPATH LD_LIBRARY_PATH
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/seat-homes.sh
+source "${SCRIPT_DIR}/lib/seat-homes.sh"
+df_load_seat_homes
 
 export DF_SEAT_ROLE="${DF_SEAT_ROLE:-builder}"
 export DF_STRICT_ROLES="${DF_STRICT_ROLES:-1}"
