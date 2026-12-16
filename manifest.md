@@ -1,5 +1,14 @@
 # Proof-Gated Dark Factory v2.6.0 — Operativni Manifest
 
+> **Ažurirano 16. 12. 2026 (pre run 11).** Zvanični rubrik je sada **četiri kriterijuma**:
+> **Factory 25% · Exposure score 30% · Agent Teamwork 25% · App 20%**; faze 3–4 nose 70%
+> Exposure komponente, a vidljivi testovi su samo **3% / 9% / 8% / 6%** po fazi. Vidi
+> [`docs/RUN11-PREP.md`](docs/RUN11-PREP.md) i [`docs/EXPOSURE-SCORING.md`](docs/EXPOSURE-SCORING.md).
+> Run 11: **v2.4.1 mandati zamrznuti**, sveži seat home-ovi (`--fresh-seat-homes`), nova soba,
+> nov result repo; runovi 1–10 su laboratorija (deljeni seat home-ovi = prenos memorije).
+> Predaja je preko Starfield Labs **event hub-a**: javni repo (uključujući `usage.json` i
+> `room.json`), PDF i **YouTube** link. Detalji u `docs/RUN11-PREP.md`.
+>
 > Glavni referentni dokument za učešće na **Starfield Labs × BAND Dark Factory Hackathon** (14.–21. decembar 2026; rok za predaju: **ponedeljak, 21. decembar u 18:00 CET / 17:00 UTC**). Zvanični paket [`arena/starfield-buildathon-2026`](file:///home/gru/Projects/Dark-Factory/arena/starfield-buildathon-2026) (`4c87496`, track `exposure`, `54/54` SHA-256 potvrđeno) preuzet i verifikovan (**`107/107` testova zeleno**, `0` `vocabulary.py` prekršaja, `official-run-2` potvrđen **`9/9` punih 90-dnevnih simulacija** u [`submission-candidates/official-run-2/`](file:///home/gru/Projects/Dark-Factory/submission-candidates/official-run-2), `v2.6.0` spreman za naredni run).
 
 ---
@@ -47,7 +56,7 @@ Umesto neproverenih tvrdnji o jedinstvenosti arhitekture, svaki run automatski p
 
 | Pravilo / Referenca | Izvor | Status | Datum / Napomena |
 | --- | --- | --- | --- |
-| Datumi, nagrade ($3,500), 3 kriterijuma bodovanja, opšti diskvalifikatori | `starfieldlabs.ai/ai-hackathons/dark-factory-hackathon` | **[V]** Verifikovano i ažurirano | 11. dec 2026 |
+| Datumi, nagrade ($3,500), **4 kriterijuma bodovanja (Factory 25 / Exposure 30 / Agent Teamwork 25 / App 20)**, opšti diskvalifikatori | `starfieldlabs.ai/ai-hackathons/dark-factory-hackathon` | **[V]** Verifikovano i ažurirano | 14. dec 2026 (korekcija 16. dec) |
 | Opšta pravila predaje (YouTube link ili MP4/WebM upload ≤ 5 min, editovan OK, mora pokazati BAND Desktop sobu, PDF ≤ 50 MB) | `starfieldlabs.ai/ai-hackathons/dark-factory-hackathon` + `/hackathon-rules` | **[V]** Verifikovano | 11. dec 2026 |
 | Small Models prag `<= 32B` ukupnih parametara | `wbz`, Discord (7. dec) | **[ZASTARELO — 10. dec]** | Ukinuto odlukom organizatora 10. dec! |
 | **Ukinuta Small Models kategorija; svi modeli dozvoljeni (API open-weight fokus, lokalno opciono; open vs closed jednako bodovani); Starfield $2,000 = General prizes; Main Stage kick-off (14. dec 18:00 CET)** | `wbz` & `Steve` (Discord) + `starfieldlabs.ai` | **[V]** Verifikovano | **10.–11. dec 2026** |

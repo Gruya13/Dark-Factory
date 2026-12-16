@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "description": "Starting-policy losses for the 12 local Exposure quarters from the 2026-12-13 product audit. World generators and defaults are unchanged in the kickoff package (4c87496), so the same quarters can be replayed against any stage build.",
+  "source": "/home/gru/Downloads/Exposure-audit-2026-12-13.md",
+  "world_commit": "4c87496",
+  "days": 90,
+  "quarter_score": "held.quarter_score(loss, start_loss) = round(100 * clamp((start_loss - loss) / start_loss), 1)",
+  "quarters": [
+    { "stage": 1, "seed": 7,  "profile": "standard",    "start_loss": 80301721 },
+    { "stage": 1, "seed": 19, "profile": "standard",    "start_loss": 61738687 },
+    { "stage": 1, "seed": 51, "profile": "standard",    "start_loss": 84110920 },
+    { "stage": 2, "seed": 7,  "profile": "standard",    "start_loss": 57393453 },
+    { "stage": 2, "seed": 19, "profile": "standard",    "start_loss": 65471886 },
+    { "stage": 2, "seed": 51, "profile": "standard",    "start_loss": 74570078 },
+    { "stage": 3, "seed": 7,  "profile": "standard",    "start_loss": 234418135 },
+    { "stage": 3, "seed": 19, "profile": "shared",      "start_loss": 772756117 },
+    { "stage": 3, "seed": 51, "profile": "staggered",   "start_loss": 394526120 },
+    { "stage": 4, "seed": 7,  "profile": "standard",    "start_loss": 251271324 },
+    { "stage": 4, "seed": 19, "profile": "shared",      "start_loss": 779236838 },
+    { "stage": 4, "seed": 51, "profile": "interrupted", "start_loss": 540980119 }
+  ]
+}
