@@ -173,6 +173,21 @@ test('launch --fresh-seat-homes writes run-scoped homes into seat-homes.env', ()
     assert.match(env, new RegExp(`DF_CODEX_HOME=${root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/\\.codex-df-${runId}`));
     assert.match(env, new RegExp(`DF_CHATGPT_CODEX_HOME=${root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/\\.codex-df-chatgpt-${runId}`));
     assert.match(env, new RegExp(`DF_AGY_GEMINI_DIR=${root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/\\.gemini-df-builder-${runId}`));
+    const agyWrapper = fs.readFileSync(
+      path.join(runRoot, 'scratch', 'seat-wrappers', 'agy-builder.sh'), 'utf8');
+    assert.match(agyWrapper, new RegExp(`export DF_AGY_GEMINI_DIR=.*\\.gemini-df-builder-${runId}`));
+    assert.match(agyWrapper, /exec .*scripts\/agy-df-builder\.sh/);
+    const codexWrapper = fs.readFileSync(
+      path.join(runRoot, 'scratch', 'seat-wrappers', 'codex-proxy.sh'), 'utf8');
+    assert.match(codexWrapper, new RegExp(`export DF_CODEX_HOME=.*\\.codex-df-${runId}`));
+    // Simulate BAND's ACP spawn: cwd outside the run, explicit env still fresh.
+    const fakeAgy = path.join(root, 'fake-agy');
+    fs.writeFileSync(fakeAgy, '#!/usr/bin/env bash\nprintf "%s\\n" "$DF_AGY_GEMINI_DIR"\n');
+    fs.chmodSync(fakeAgy, 0o755);
+    const got = execFileSync(
+      path.join(runRoot, 'scratch', 'seat-wrappers', 'agy-builder.sh'), [],
+      { encoding: 'utf8', cwd: os.tmpdir(), env: { ...process.env, DF_AGY_BIN: fakeAgy } });
+    assert.equal(got.trim(), path.join(root, `.gemini-df-builder-${runId}`));
   } finally {
     fs.rmSync(runRoot, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });

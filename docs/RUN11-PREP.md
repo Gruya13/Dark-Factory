@@ -9,6 +9,16 @@ the [event page](https://starfieldlabs.ai/ai-hackathons/dark-factory-hackathon),
 path free, no official run yet. Submission repo (public GitHub), room export, FACTORY/README
 completion, PDF and YouTube are post-run tasks.
 
+**Incident 18 Dec ~21:00 CET (aborted attempt):** the first run-11 launch was stopped
+after the Builder (Antigravity ACP) was observed using the old `~/.gemini-df-builder`
+home. BAND's ACP transport did not preserve `--spawn-cwd` for `agy`, so the cwd-based
+`seat-homes.env` lookup missed and the wrapper fell back to the old home (and old run-10
+MCP config). The aborted run is preserved as
+`runs/official-run-11-aborted-old-builder-home` (room deleted; fresh homes removed).
+`launch-factory-run.sh` now writes per-seat wrappers under `scratch/seat-wrappers/`
+that export the three run-scoped homes explicitly before exec'ing the role wrapper;
+the Builder no longer depends on cwd. This also covers the other seats.
+
 ## Current rules that changed the plan
 
 - **Four criteria:** Factory 25%, **Exposure score 30%**, Agent Teamwork 25%, App 20%.
@@ -48,10 +58,13 @@ a hybrid: v2.4.1 Builder + stronger Auditor), not another round of rules on all 
 - `~/.codex-df-chatgpt-<run-id>` (Spec-Auditor, ChatGPT subscription)
 - `~/.gemini-df-builder-<run-id>` (Builder, Antigravity ACP)
 
-The wrappers find the run-scoped `scratch/seat-homes.env` and therefore actually use these
-homes. Without the flag the old shared homes (`~/.codex-dark-factory`, `~/.codex-df-chatgpt`,
-`~/.gemini-df-builder`) are reused, including their `sessions/`, `memories_*.sqlite`,
-`thread_history` and `skills`.
+Seat spawn commands point at `scratch/seat-wrappers/*.sh`; each tiny wrapper exports all
+three run-scoped homes explicitly and execs the normal role wrapper. The role wrappers also
+look for `scratch/seat-homes.env` from their cwd, but the explicit export is what makes the
+Antigravity Builder obey the fresh home even though BAND's ACP transport starts `agy` in its
+own mount directory. Without `--fresh-seat-homes` the old shared homes
+(`~/.codex-dark-factory`, `~/.codex-df-chatgpt`, `~/.gemini-df-builder`) are reused,
+including their `sessions/`, `memories_*.sqlite`, `thread_history` and `skills`.
 
 **Treat runs 1–10 as laboratory runs.** Do not submit them unless you can prove their seat
 homes were empty at the start.

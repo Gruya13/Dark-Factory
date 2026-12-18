@@ -219,7 +219,8 @@ mkdir -p \
   "${SCRATCH_DIR}/auditor" \
   "${SCRATCH_DIR}/checks" \
   "${SCRATCH_DIR}/specs" \
-  "${SCRATCH_DIR}/logs"
+  "${SCRATCH_DIR}/logs" \
+  "${SCRATCH_DIR}/seat-wrappers"
 
 # Seat wrappers resolve their runtime home from this run-scoped file, so a plain
 # `--codex-home`/`--fresh-seat-homes` actually reaches the spawned BAND seats.
@@ -228,6 +229,28 @@ mkdir -p \
   printf 'DF_CHATGPT_CODEX_HOME=%q\n' "$CHATGPT_CODEX_HOME"
   printf 'DF_AGY_GEMINI_DIR=%q\n' "$AGY_GEMINI_DIR"
 } > "${SCRATCH_DIR}/seat-homes.env"
+
+# BAND's ACP transport does not reliably preserve --spawn-cwd for the Builder
+# (Antigravity starts in its own mount directory), so the cwd-based lookup above
+# is not enough there. Every seat therefore gets a tiny run-specific wrapper
+# that exports the three homes explicitly and execs the normal role wrapper.
+make_seat_wrapper() {
+  local name="$1"
+  local base="$2"
+  local out="${SCRATCH_DIR}/seat-wrappers/${name}.sh"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'export DF_CODEX_HOME=%q\n' "$CODEX_HOME_DIR"
+    printf 'export DF_CHATGPT_CODEX_HOME=%q\n' "$CHATGPT_CODEX_HOME"
+    printf 'export DF_AGY_GEMINI_DIR=%q\n' "$AGY_GEMINI_DIR"
+    printf 'exec %q "$@"\n' "$base"
+  } > "$out"
+  chmod 0755 "$out"
+}
+make_seat_wrapper "codex-proxy" "${ROOT_DIR}/scripts/codex-df-seat.sh"
+make_seat_wrapper "codex-chatgpt" "${ROOT_DIR}/scripts/codex-df-chatgpt-seat.sh"
+make_seat_wrapper "agy-builder" "${ROOT_DIR}/scripts/agy-df-builder.sh"
 
 if [[ -n "$SPEC_DIR" && -d "$SPEC_DIR" ]]; then
   VERIFICATION_MODE="internal"
@@ -471,9 +494,9 @@ fi
 BAND_BIN="${BAND_BIN:-${HOME}/.local/bin/band}"
 DF_SEAT_READY_ATTEMPTS="${DF_SEAT_READY_ATTEMPTS:-15}"
 DF_SEAT_READY_SLEEP="${DF_SEAT_READY_SLEEP:-2}"
-PROXY_WRAPPER="${ROOT_DIR}/scripts/codex-df-seat.sh"
-CHATGPT_WRAPPER="${ROOT_DIR}/scripts/codex-df-chatgpt-seat.sh"
-AGY_WRAPPER="${ROOT_DIR}/scripts/agy-df-builder.sh"
+PROXY_WRAPPER="${SCRATCH_DIR}/seat-wrappers/codex-proxy.sh"
+CHATGPT_WRAPPER="${SCRATCH_DIR}/seat-wrappers/codex-chatgpt.sh"
+AGY_WRAPPER="${SCRATCH_DIR}/seat-wrappers/agy-builder.sh"
 
 band_has_handle() {
   local handle="$1"
