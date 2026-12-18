@@ -4,6 +4,11 @@ Status: internal checklist. Sources: the official [participant guide](../arena/s
 the [event page](https://starfieldlabs.ai/ai-hackathons/dark-factory-hackathon), and the StarfieldLabs Discord
 (`#darkfactory-announcements`, `#darkfactory-participants-chat`, 14–16 December 2026).
 
+**Readiness snapshot — 18 Dec 2026, 20:50 CET:** services up, Gemini quota reset passed
+(18 Dec 19:25 UTC), standalone quota preflight OK, fresh run-11 homes and run-11 result
+path free, no official run yet. Submission repo (public GitHub), room export, FACTORY/README
+completion, PDF and YouTube are post-run tasks.
+
 ## Current rules that changed the plan
 
 - **Four criteria:** Factory 25%, **Exposure score 30%**, Agent Teamwork 25%, App 20%.
@@ -76,7 +81,7 @@ node scripts/quota-preflight.mjs \
 #    Move the files into runs/official-run-11/scratch/ after the run.
 scripts/record-run.sh --output /tmp/official-run-11-raw.mp4 \
   --metrics-log /tmp/official-run-11-record-metrics.jsonl \
-  --duration 7200 --interval 30
+  --duration 10800 --interval 30
 
 # 4. Launch (fresh room + fresh result repo + fresh seat homes + preflight).
 #    The same command creates the run root, the room and the single dispatch.
