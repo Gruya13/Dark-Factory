@@ -19,6 +19,16 @@ MCP config). The aborted run is preserved as
 that export the three run-scoped homes explicitly before exec'ing the role wrapper;
 the Builder no longer depends on cwd. This also covers the other seats.
 
+**Run 11 completed — 18 Dec 2026, 23:09 CET** (clean attempt, room
+`3a81cb2b-d928-4135-8159-a8bb1782acab`): **4/4 stages sealed**, 2 h 05 min, 9 verification
+attempts, 5 failed verifies, 3 auditor catches, 0 timeouts, 0 escalations. Local Exposure
+proxy (stages 3–4, audit seeds): **71.6 / 62.8 / weighted 66.6**, all six quarters under the
+1-second limit (run 9 was 44.8 / 40.1 / 42.1 with two broken quarters). Fresh homes were
+verified in use for all four seats. Raw recording: `scratch/recording/raw.mp4`; 4:10 BAND-only
+edit: `scratch/recording/run11-exposure-5min.mp4`. `usage.json` is committed. Still open:
+`room.json` export, FACTORY/README content, public GitHub repo, YouTube upload, PDF, event-hub
+submission.
+
 ## Current rules that changed the plan
 
 - **Four criteria:** Factory 25%, **Exposure score 30%**, Agent Teamwork 25%, App 20%.

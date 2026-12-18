@@ -42,7 +42,8 @@ run_inner() {
       wait "$rec_pid" 2>/dev/null || true
     fi
   }
-  trap cleanup EXIT INT TERM
+  trap cleanup EXIT
+  trap 'exit 0' INT TERM
 
   if [[ "$NO_VIDEO" != "1" && -n "$OUTPUT_MP4" ]]; then
     gpu-screen-recorder \

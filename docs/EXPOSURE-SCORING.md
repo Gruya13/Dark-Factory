@@ -47,6 +47,37 @@ quarters scored 0 because of the 1-second deadline. This is the same failure mod
 13 December audit found on the shared profile (S3 1.264 s, S4 2.673 s), and it is still
 present in run 9.
 
+## Measured: official-run-11 (v2.4.1, clean fresh homes)
+
+Command:
+
+```bash
+arena/starfield-buildathon-2026/.venv/bin/python scripts/exposure-score.py \
+  --result-dir runs/official-run-11/result --stages 3,4 \
+  --out runs/official-run-11/scratch/archive/run11-exposure-score.json
+```
+
+| Stage | Quarter | Loss | Proxy score | Slowest |
+|---|---|---:|---:|---:|
+| 3 | 7 standard | 74,725,337 | 68.1 | 0.355 s |
+| 3 | 19 shared | 202,886,944 | 73.7 | 0.763 s |
+| 3 | 51 staggered | 106,163,845 | 73.1 | 0.495 s |
+| 4 | 7 standard | 91,616,189 | 63.5 | 0.235 s |
+| 4 | 19 shared | 265,593,554 | 65.9 | 0.447 s |
+| 4 | 51 interrupted | 221,066,439 | 59.1 | 0.516 s |
+
+Stage 3 mean **71.6**; stage 4 mean **62.8**; weighted stages 3+4 **66.6**. **All six
+quarters completed without a 1-second timeout** (slowest request 0.763 s), compared with
+run 9's two broken quarters. This is the strongest clean local result so far and supports
+the v2.4.1 decision.
+
+Run 11's Stage 4 losses are still higher than run 2's archived raw losses (e.g. shared
+265.6M vs 93.9M), and run 2's estimated proxy (77.6) is higher. Run 2's estimate is not a
+clean measurement (shared homes, slow `synchronous=FULL` replay) and uses raw losses from
+the old sweep; the run-11 result is the first one measured end-to-end on a clean, fresh-home
+run. The remaining gap is a real lead for a future run, not a reason to change anything
+before submitting run 11.
+
 ## Estimated: official-run-2 (v2.4.1) from its archived raw losses
 
 Run 2's 90-day losses are in `manifest.md` / the submission candidate archive. Pairing
@@ -69,10 +100,13 @@ for six quarters; a run-2 replay was stopped after several minutes on its first 
   failure.
 - Run 9's Stage 3/4 losses are also worse on the staggered/shared profiles, so the two
   timeouts are not the only reason its proxy score is lower.
-- The local proxy supports keeping v2.4.1 for run 11, but it does **not** measure the held
-  tests. The stage-check pass fraction can still pull Exposure down; a stronger Auditor /
-  broader spec coverage remains a separate lever. The clean A/B is run 11 (v2.4.1) against
-  run 9 (v2.7.0) with the same models and config.
+- Run 11 (v2.4.1, fresh homes, clean) measured **71.6 / 62.8 / 66.6** with zero broken
+  quarters, versus run 9 (v2.7.0) **44.8 / 40.1 / 42.1** with two broken quarters. Both the
+  timeout and the loss picture improved on the clean run.
+- The local proxy still does **not** measure the held tests. The stage-check pass fraction
+  can pull Exposure down; a stronger Auditor / broader spec coverage remains a separate
+  lever. The clean A/B was run 11 (v2.4.1) against run 9 (v2.7.0) with the same models and
+  config; run 11 is the submission candidate.
 - The judges use different seeds/profiles and their own full-mark planner; do not report
   these proxy numbers as the official Exposure score. Report them as local evidence and
   keep the raw per-quarter outputs.
