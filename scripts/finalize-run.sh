@@ -9,7 +9,8 @@ set -euo pipefail
 # It deliberately does NOT invent room.json: that must be downloaded unchanged
 # from the Band console. Run `judge-verify.sh` after exporting it.
 
-ROOT_DIR="/home/gru/Projects/Dark-Factory"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RUN_ROOT=""
 TRACK="exposure"
 HARNESS_ROOT="${ROOT_DIR}/arena/starfield-buildathon-2026"

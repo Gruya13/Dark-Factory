@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CODEX_HOME_DIR="${HOME}/.codex-dark-factory"
 PROXY_URL="http://127.0.0.1:8080/v1"
 MODEL_NAME="qwen2.5-14b"
@@ -9,7 +11,7 @@ REASONING_EFFORT=""
 DISABLE_SHELL="0"
 TOOL_TIMEOUT_SEC="600"
 SOURCE_AUTH="${HOME}/.codex/auth.json"
-MCP_SCRIPT="/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs"
+MCP_SCRIPT="${ROOT_DIR}/factory/src/dark-factory-mcp.mjs"
 MCP_ARGS=()
 TRUST_DIRS=()
 
@@ -28,7 +30,7 @@ Options:
   --disable-shell           Disable built-in shell_tool in Codex [features]
   --tool-timeout-sec <sec>  Codex MCP tool_timeout_sec (default: 600)
   --source-auth <path>      Source auth.json for subscription mode (default: $HOME/.codex/auth.json)
-  --mcp-script <path>       Path to dark-factory-mcp.mjs (default: /home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs)
+  --mcp-script <path>       Path to dark-factory-mcp.mjs (default: <repo>/factory/src/dark-factory-mcp.mjs)
   --mcp-arg <arg>           Extra CLI argument appended to dark-factory-mcp.mjs (repeatable)
   --trust-dir <path>        Project directory to mark trusted (repeatable)
   -h, --help                Show this help message

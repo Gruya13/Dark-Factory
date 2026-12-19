@@ -18,7 +18,8 @@ set -euo pipefail
 #   --seat-home-root <dir> changes the parent directory (default: $HOME).
 #   Explicit --codex-home/--chatgpt-codex-home/--agy-gemini-dir always win.
 
-ROOT_DIR="/home/gru/Projects/Dark-Factory"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RUN_ID=""
 TRACK="toy"
 SPEC_DIR=""

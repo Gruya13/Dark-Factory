@@ -31,7 +31,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-ROOT_DIR="/home/gru/Projects/Dark-Factory"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RUN_ROOT="${ROOT_DIR}/runs/ad-hoc-live"
 RESULT_DIR="${RUN_ROOT}/result"
 SCRATCH_DIR="${RUN_ROOT}/scratch"

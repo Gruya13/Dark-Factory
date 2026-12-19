@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 GEMINI_DIR="${HOME}/.gemini-df-builder"
 SOURCE_GEMINI_DIR="${HOME}/.gemini"
 MODEL_LABEL="Gemini 4 Neon (High)"
-MCP_SCRIPT="/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs"
+MCP_SCRIPT="${ROOT_DIR}/factory/src/dark-factory-mcp.mjs"
 RUN_ROOT=""
 SPEC_DIR=""
 SPEC_MANIFEST=""

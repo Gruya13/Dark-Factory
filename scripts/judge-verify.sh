@@ -11,7 +11,8 @@ set -euo pipefail
 #   6. Strictly offline `docker build --network=none --no-cache` per stage-*
 #   7. Optional official `python -m harness run --track <track> --repo <clone> --all --mode isolated`
 
-ROOT_DIR="/home/gru/Projects/Dark-Factory"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 HARNESS_ROOT="${ROOT_DIR}/arena/tlv-buildathon-2026"
 HARNESS_PYTHON=""
 HARNESS_PYTHON_SET="0"

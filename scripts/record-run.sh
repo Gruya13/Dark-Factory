@@ -6,8 +6,10 @@ set -euo pipefail
 # - Logs RAM, swap, free disk, and active Docker container counts every INTERVAL_SEC to JSONL.
 # - Optionally records the screen via gpu-screen-recorder (NVENC on RTX 3050) into an MP4.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUTPUT_MP4=""
-METRICS_LOG="/home/gru/Projects/Dark-Factory/logs/soak-metrics.jsonl"
+METRICS_LOG="${ROOT_DIR}/logs/soak-metrics.jsonl"
 DURATION_SEC="3600"
 INTERVAL_SEC="30"
 CAPTURE_TARGET="screen"
@@ -67,7 +69,7 @@ run_inner() {
     mem_avail_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
     swap_total_kb=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
     swap_free_kb=$(awk '/^SwapFree:/ {print $2}' /proc/meminfo)
-    disk_free_mb=$(df -Pm /home/gru/Projects/Dark-Factory | awk 'NR==2 {print $4}')
+    disk_free_mb=$(df -Pm "$ROOT_DIR" | awk 'NR==2 {print $4}')
     docker_cnt=$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')
 
     local mem_used_mb=$(( (mem_total_kb - mem_avail_kb) / 1024 ))

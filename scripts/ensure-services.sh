@@ -4,7 +4,8 @@ set -euo pipefail
 # Ensures local Dark Factory runtime prerequisites (llm-proxy + BAND Desktop + Docker)
 # are healthy, re-spawning transient systemd --user units cleanly after a reboot.
 
-ROOT_DIR="/home/gru/Projects/Dark-Factory"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PROXY_URL="http://127.0.0.1:8080/health"
 PROXY_UNIT="df-llm-proxy"
 BAND_UNIT="band-desktop-df"
