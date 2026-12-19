@@ -17,8 +17,9 @@ import {
 } from '../src/llm-proxy.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '../..');
 const SPIKE_MCP_PATH = path.resolve(__dirname, '../spike/spike-mcp.mjs');
-const HARNESS_ROOT = '/home/gru/Projects/Dark-Factory/arena/tlv-buildathon-2026';
+const HARNESS_ROOT = path.join(REPO_ROOT, 'arena/tlv-buildathon-2026');
 const HARNESS_PYTHON = path.join(HARNESS_ROOT, '.venv', 'bin', 'python');
 
 function startMockServer(handler) {

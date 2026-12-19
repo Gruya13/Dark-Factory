@@ -5,9 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const SETUP_CODEX_SCRIPT = '/home/gru/Projects/Dark-Factory/scripts/setup-codex-home.sh';
-const SETUP_AGY_SCRIPT = '/home/gru/Projects/Dark-Factory/scripts/setup-agy-home.sh';
-const LAUNCH_SCRIPT = '/home/gru/Projects/Dark-Factory/scripts/launch-factory-run.sh';
+const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
+const SETUP_CODEX_SCRIPT = path.join(REPO_ROOT, 'scripts/setup-codex-home.sh');
+const SETUP_AGY_SCRIPT = path.join(REPO_ROOT, 'scripts/setup-agy-home.sh');
+const LAUNCH_SCRIPT = path.join(REPO_ROOT, 'scripts/launch-factory-run.sh');
 
 test('setup-codex-home.sh --auth-mode subscription writes OpenAI config without factory proxy', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-codex-sub-'));
@@ -27,7 +28,7 @@ test('setup-codex-home.sh --auth-mode subscription writes OpenAI config without 
         '--model', 'gpt-6.2-sol',
         '--reasoning-effort', 'high',
         '--disable-shell',
-        '--mcp-script', '/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs',
+        '--mcp-script', path.join(REPO_ROOT, 'factory/src/dark-factory-mcp.mjs'),
         '--mcp-arg', '--run-root',
         '--mcp-arg', tmpDir,
         '--trust-dir', trustDir,
@@ -69,7 +70,7 @@ test('setup-agy-home.sh creates isolated factory-only MCP config, GEMINI.md mand
         '--gemini-dir', dstGemini,
         '--source-gemini-dir', srcGemini,
         '--model-label', 'Gemini 4 Hydrogen (High)',
-        '--mcp-script', '/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs',
+        '--mcp-script', path.join(REPO_ROOT, 'factory/src/dark-factory-mcp.mjs'),
         '--run-root', path.join(tmpDir, 'run'),
         '--seat-role', 'builder',
         '--instructions-file', mandateSrc,
@@ -100,7 +101,7 @@ test('setup-agy-home.sh creates isolated factory-only MCP config, GEMINI.md mand
 test('launch-factory-run.sh --preset 3-frontier --dry-run syncs multi-harness mandates cleanly', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-3frontier-dry-'));
   const runId = `test-3frontier-${Date.now()}`;
-  const runRoot = `/home/gru/Projects/Dark-Factory/runs/${runId}`;
+  const runRoot = path.join(REPO_ROOT, 'runs', runId);
   const proxyHome = path.join(tmpDir, 'codex-proxy');
   const chatgptHome = path.join(tmpDir, 'codex-chatgpt');
   const agyDir = path.join(tmpDir, 'gemini-builder');
@@ -142,7 +143,7 @@ test('launch-factory-run.sh --preset 3-frontier --dry-run syncs multi-harness ma
 test('launch-factory-run.sh --spec-dir "" --track "" omits spec-dir and track from MCP args', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-empty-spec-dry-'));
   const runId = `test-emptyspec-${Date.now()}`;
-  const runRoot = `/home/gru/Projects/Dark-Factory/runs/${runId}`;
+  const runRoot = path.join(REPO_ROOT, 'runs', runId);
   const proxyHome = path.join(tmpDir, 'codex-proxy');
   const chatgptHome = path.join(tmpDir, 'codex-chatgpt');
   const agyDir = path.join(tmpDir, 'gemini-builder');
@@ -182,7 +183,7 @@ test('launch-factory-run.sh --spec-dir "" --track "" omits spec-dir and track fr
 test('launch-factory-run.sh --preset 3-frontier-swapped --fresh-seat-homes isolates Builder on Codex and Spec-Auditor on Antigravity', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-3frontier-swap-'));
   const runId = `test-swapped-${Date.now()}`;
-  const runRoot = `/home/gru/Projects/Dark-Factory/runs/${runId}`;
+  const runRoot = path.join(REPO_ROOT, 'runs', runId);
 
   try {
     const out = execFileSync(

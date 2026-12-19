@@ -90,7 +90,7 @@ test('scripts/setup-codex-home.sh is executable, idempotent, and generates valid
     '--codex-home', codexHome,
     '--proxy-url', 'http://127.0.0.1:8080/v1',
     '--model', 'qwen2.5-14b',
-    '--mcp-script', '/home/gru/Projects/Dark-Factory/factory/src/dark-factory-mcp.mjs',
+    '--mcp-script', path.join(REPO_ROOT, 'factory/src/dark-factory-mcp.mjs'),
     '--trust-dir', trustDirA,
     '--trust-dir', trustDirB,
     '--trust-dir', trustDirA, // duplicate should be deduplicated

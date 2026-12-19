@@ -5,13 +5,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const LAUNCH_SCRIPT = '/home/gru/Projects/Dark-Factory/scripts/launch-factory-run.sh';
-const RECORD_SCRIPT = '/home/gru/Projects/Dark-Factory/scripts/record-run.sh';
+const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
+const LAUNCH_SCRIPT = path.join(REPO_ROOT, 'scripts/launch-factory-run.sh');
+const RECORD_SCRIPT = path.join(REPO_ROOT, 'scripts/record-run.sh');
 
 test('launch-factory-run.sh --dry-run creates clean result repo, synced mandates, and isolated codex config', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-launch-test-'));
   const runId = `test-dry-${Date.now()}`;
-  const runRoot = `/home/gru/Projects/Dark-Factory/runs/${runId}`;
+  const runRoot = path.join(REPO_ROOT, 'runs', runId);
   const codexHome = path.join(tmpDir, 'codex-home');
 
   try {

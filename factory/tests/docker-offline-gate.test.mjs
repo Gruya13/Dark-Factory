@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
+
 import {
   buildStageImage,
   checkStageDockerPrerequisites,
@@ -179,10 +181,10 @@ test('runOfficialHarnessGate wraps official harness run --track toy --stage 1 --
   const outDir = path.join(outRoot, 'run-out');
   try {
     const res = await runOfficialHarnessGate({
-      harnessRoot: '/home/gru/Projects/Dark-Factory/arena/tlv-buildathon-2026',
-      pythonBin: '/home/gru/Projects/Dark-Factory/arena/tlv-buildathon-2026/.venv/bin/python',
+      harnessRoot: path.join(REPO_ROOT, 'arena/tlv-buildathon-2026'),
+      pythonBin: path.join(REPO_ROOT, 'arena/tlv-buildathon-2026/.venv/bin/python'),
       track: 'toy',
-      resultDir: '/home/gru/Projects/Dark-Factory/runs/toy-spike/result',
+      resultDir: path.join(REPO_ROOT, 'runs/toy-spike/result'),
       stage: 1,
       outDir,
       healthTimeoutSec: 60,

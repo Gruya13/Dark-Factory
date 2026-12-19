@@ -13,7 +13,8 @@ import {
   sealStageToMain,
 } from '../src/stage-workspace.mjs';
 
-const LAUNCH_SCRIPT = '/home/gru/Projects/Dark-Factory/scripts/launch-factory-run.sh';
+const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
+const LAUNCH_SCRIPT = path.join(REPO_ROOT, 'scripts/launch-factory-run.sh');
 
 function makeWritable(targetPath) {
   if (!fs.existsSync(targetPath)) return;
@@ -194,7 +195,7 @@ test('commitStageCandidate returns warnings on Stage 2 when RUN.md still referen
 test('launch-factory-run.sh --dry-run configures --require-verifier-spec-read in codex-home/config.toml', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-launch-spec-read-'));
   const runId = `test-spec-read-${Date.now()}`;
-  const runRoot = `/home/gru/Projects/Dark-Factory/runs/${runId}`;
+  const runRoot = path.join(REPO_ROOT, 'runs', runId);
   const codexHome = path.join(tmpDir, 'codex-home');
 
   try {
