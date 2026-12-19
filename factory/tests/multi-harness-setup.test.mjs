@@ -139,6 +139,67 @@ test('launch-factory-run.sh --preset 3-frontier --dry-run syncs multi-harness ma
   }
 });
 
+test('launch-factory-run.sh --preset 3-frontier-swapped --fresh-seat-homes isolates Builder on Codex and Spec-Auditor on Antigravity', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-3frontier-swap-'));
+  const runId = `test-swapped-${Date.now()}`;
+  const runRoot = `/home/gru/Projects/Dark-Factory/runs/${runId}`;
+
+  try {
+    const out = execFileSync(
+      LAUNCH_SCRIPT,
+      [
+        '--preset', '3-frontier-swapped',
+        '--run-id', runId,
+        '--track', 'toy',
+        '--fresh-seat-homes',
+        '--seat-home-root', tmpDir,
+        '--dry-run',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.match(out, /DRY_RUN_OK preset=3-frontier-swapped/);
+
+    const builderMandate = fs.readFileSync(path.join(runRoot, 'result', 'mandates', 'df14-builder.md'), 'utf8');
+    const auditorMandate = fs.readFileSync(path.join(runRoot, 'result', 'mandates', 'df14-spec-auditor.md'), 'utf8');
+    assert.match(builderMandate, /^Harness: Codex$/m);
+    assert.match(builderMandate, /^Model: gpt-6\.3-astra$/m);
+    assert.match(auditorMandate, /^Harness: Antigravity$/m);
+    assert.match(auditorMandate, /^Model: gemini-4-neon-high$/m);
+
+    // GEMINI.md goes to auditor workspace ONLY, never worktrees.
+    assert.ok(fs.existsSync(path.join(runRoot, 'scratch', 'auditor', 'GEMINI.md')));
+    assert.ok(!fs.existsSync(path.join(runRoot, 'scratch', 'worktrees', 'GEMINI.md')));
+
+    const agyDir = path.join(tmpDir, `.gemini-df-auditor-${runId}`);
+    const agyMcp = JSON.parse(fs.readFileSync(path.join(agyDir, 'config', 'mcp_config.json'), 'utf8'));
+    assert.equal(agyMcp.mcpServers.factory.env.DF_SEAT_ROLE, 'spec-auditor');
+    const agySettings = JSON.parse(fs.readFileSync(path.join(agyDir, 'antigravity-cli', 'settings.json'), 'utf8'));
+    assert.equal(agySettings.model, 'Gemini 4 Neon (High)');
+    assert.equal(agySettings.allowNonWorkspaceAccess, false);
+    assert.ok(agySettings.trustedWorkspaces.every((w) => w.includes('/scratch/auditor')));
+    assert.ok(!agySettings.trustedWorkspaces.some((w) => w.includes('worktrees') || w.includes('/result')));
+
+    const chatgptHome = path.join(tmpDir, `.codex-df-chatgpt-${runId}`);
+    if (fs.existsSync(path.join(chatgptHome, 'config.toml'))) {
+      const codexCfg = fs.readFileSync(path.join(chatgptHome, 'config.toml'), 'utf8');
+      assert.match(codexCfg, /^model = "gpt-6\.3-astra"$/m);
+      assert.match(codexCfg, /^model_reasoning_effort = "high"$/m);
+      assert.doesNotMatch(codexCfg, /shell_tool = false/);
+      assert.match(codexCfg, /scratch\/worktrees/);
+      assert.doesNotMatch(codexCfg, /scratch\/auditor/);
+    }
+
+    const builderWrapper = fs.readFileSync(path.join(runRoot, 'scratch', 'seat-wrappers', 'codex-chatgpt-builder.sh'), 'utf8');
+    assert.match(builderWrapper, /export DF_SEAT_ROLE=builder/);
+    const auditorWrapper = fs.readFileSync(path.join(runRoot, 'scratch', 'seat-wrappers', 'agy-auditor.sh'), 'utf8');
+    assert.match(auditorWrapper, /export DF_SEAT_ROLE=spec-auditor/);
+    assert.match(auditorWrapper, new RegExp(`\\.gemini-df-auditor-${runId}`));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(runRoot, { recursive: true, force: true });
+  }
+});
+
 test('launch-factory-run.sh --spec-dir "" --track "" omits spec-dir and track from MCP args', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-empty-spec-dry-'));
   const runId = `test-emptyspec-${Date.now()}`;
@@ -173,6 +234,67 @@ test('launch-factory-run.sh --spec-dir "" --track "" omits spec-dir and track fr
     assert.ok(agyCfg.mcpServers.factory.args.includes('--run-root'));
     assert.ok(!agyCfg.mcpServers.factory.args.includes('--spec-dir'));
     assert.ok(!agyCfg.mcpServers.factory.args.includes('--track'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(runRoot, { recursive: true, force: true });
+  }
+});
+
+test('launch-factory-run.sh --preset 3-frontier-swapped --fresh-seat-homes isolates Builder on Codex and Spec-Auditor on Antigravity', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-3frontier-swap-'));
+  const runId = `test-swapped-${Date.now()}`;
+  const runRoot = `/home/gru/Projects/Dark-Factory/runs/${runId}`;
+
+  try {
+    const out = execFileSync(
+      LAUNCH_SCRIPT,
+      [
+        '--preset', '3-frontier-swapped',
+        '--run-id', runId,
+        '--track', 'toy',
+        '--fresh-seat-homes',
+        '--seat-home-root', tmpDir,
+        '--dry-run',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.match(out, /DRY_RUN_OK preset=3-frontier-swapped/);
+
+    const builderMandate = fs.readFileSync(path.join(runRoot, 'result', 'mandates', 'df14-builder.md'), 'utf8');
+    const auditorMandate = fs.readFileSync(path.join(runRoot, 'result', 'mandates', 'df14-spec-auditor.md'), 'utf8');
+    assert.match(builderMandate, /^Harness: Codex$/m);
+    assert.match(builderMandate, /^Model: gpt-6\.3-astra$/m);
+    assert.match(auditorMandate, /^Harness: Antigravity$/m);
+    assert.match(auditorMandate, /^Model: gemini-4-neon-high$/m);
+
+    // GEMINI.md goes to auditor workspace ONLY, never worktrees.
+    assert.ok(fs.existsSync(path.join(runRoot, 'scratch', 'auditor', 'GEMINI.md')));
+    assert.ok(!fs.existsSync(path.join(runRoot, 'scratch', 'worktrees', 'GEMINI.md')));
+
+    const agyDir = path.join(tmpDir, `.gemini-df-auditor-${runId}`);
+    const agyMcp = JSON.parse(fs.readFileSync(path.join(agyDir, 'config', 'mcp_config.json'), 'utf8'));
+    assert.equal(agyMcp.mcpServers.factory.env.DF_SEAT_ROLE, 'spec-auditor');
+    const agySettings = JSON.parse(fs.readFileSync(path.join(agyDir, 'antigravity-cli', 'settings.json'), 'utf8'));
+    assert.equal(agySettings.model, 'Gemini 4 Neon (High)');
+    assert.equal(agySettings.allowNonWorkspaceAccess, false);
+    assert.ok(agySettings.trustedWorkspaces.every((w) => w.includes('/scratch/auditor')));
+    assert.ok(!agySettings.trustedWorkspaces.some((w) => w.includes('worktrees') || w.includes('/result')));
+
+    const chatgptHome = path.join(tmpDir, `.codex-df-chatgpt-${runId}`);
+    if (fs.existsSync(path.join(chatgptHome, 'config.toml'))) {
+      const codexCfg = fs.readFileSync(path.join(chatgptHome, 'config.toml'), 'utf8');
+      assert.match(codexCfg, /^model = "gpt-6\.3-astra"$/m);
+      assert.match(codexCfg, /^model_reasoning_effort = "high"$/m);
+      assert.doesNotMatch(codexCfg, /shell_tool = false/);
+      assert.match(codexCfg, /scratch\/worktrees/);
+      assert.doesNotMatch(codexCfg, /scratch\/auditor/);
+    }
+
+    const builderWrapper = fs.readFileSync(path.join(runRoot, 'scratch', 'seat-wrappers', 'codex-chatgpt-builder.sh'), 'utf8');
+    assert.match(builderWrapper, /export DF_SEAT_ROLE=builder/);
+    const auditorWrapper = fs.readFileSync(path.join(runRoot, 'scratch', 'seat-wrappers', 'agy-auditor.sh'), 'utf8');
+    assert.match(auditorWrapper, /export DF_SEAT_ROLE=spec-auditor/);
+    assert.match(auditorWrapper, new RegExp(`\\.gemini-df-auditor-${runId}`));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     fs.rmSync(runRoot, { recursive: true, force: true });

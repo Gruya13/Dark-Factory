@@ -2,10 +2,13 @@
 set -euo pipefail
 
 # One-command autonomous run launcher for Proof-Gated Dark Factory.
-# Supports two presets:
-#   - 3-frontier (default): Coordinator & Verifier on Codex/DeepSeek proxy,
+# Supports three presets:
+#   - 3-frontier: Coordinator & Verifier on Codex/DeepSeek proxy,
 #       Builder on Antigravity ACP (gemini-4-neon-high),
 #       Spec-Auditor on Codex/OpenAI subscription (gpt-6.3-astra, effort high).
+#   - 3-frontier-swapped: Coordinator & Verifier on Codex/DeepSeek proxy,
+#       Builder on Codex/OpenAI subscription (gpt-6.3-astra, effort high),
+#       Spec-Auditor on Antigravity ACP (gemini-4-neon-high).
 #   - proxy-only: All 4 seats on Codex proxy (--model-a / --model-b).
 #
 # Fresh-seat-home option:
@@ -38,10 +41,17 @@ PRESET="proxy-only"
 MODEL_A=""
 MODEL_B=""
 BUILDER_MODEL="gemini-4-neon"
+BUILDER_MODEL_SET="0"
+BUILDER_EFFORT=""
+BUILDER_EFFORT_SET="0"
 BUILDER_MANDATE_MODEL="gemini-4-neon-high"
 BUILDER_MODEL_LABEL="Gemini 4 Neon (High)"
 AUDITOR_MODEL="gpt-6.3-astra"
+AUDITOR_MODEL_SET="0"
+AUDITOR_MANDATE_MODEL="gpt-6.3-astra"
+AUDITOR_MODEL_LABEL="Gemini 4 Neon (High)"
 AUDITOR_EFFORT="high"
+AUDITOR_EFFORT_SET="0"
 ROOM_TITLE=""
 STAGE_LIST="1 2 3 4"
 SEAT_PREFIX=""
@@ -70,9 +80,10 @@ while [[ $# -gt 0 ]]; do
     --preset) PRESET="$2"; shift 2 ;;
     --model-a) MODEL_A="$2"; shift 2 ;;
     --model-b) MODEL_B="$2"; shift 2 ;;
-    --builder-model) BUILDER_MODEL="$2"; shift 2 ;;
-    --auditor-model) AUDITOR_MODEL="$2"; shift 2 ;;
-    --auditor-effort) AUDITOR_EFFORT="$2"; shift 2 ;;
+    --builder-model) BUILDER_MODEL="$2"; BUILDER_MODEL_SET="1"; shift 2 ;;
+    --builder-effort) BUILDER_EFFORT="$2"; BUILDER_EFFORT_SET="1"; shift 2 ;;
+    --auditor-model) AUDITOR_MODEL="$2"; AUDITOR_MODEL_SET="1"; shift 2 ;;
+    --auditor-effort) AUDITOR_EFFORT="$2"; AUDITOR_EFFORT_SET="1"; shift 2 ;;
     --room-title) ROOM_TITLE="$2"; shift 2 ;;
     --stages) STAGE_LIST="$2"; shift 2 ;;
     --seat-prefix) SEAT_PREFIX="$2"; shift 2 ;;
@@ -86,8 +97,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PRESET" in
-  3-frontier|proxy-only) ;;
-  *) echo "Error: --preset must be '3-frontier' or 'proxy-only' (got: $PRESET)" >&2; exit 2 ;;
+  3-frontier|3-frontier-swapped|proxy-only) ;;
+  *) echo "Error: --preset must be '3-frontier', '3-frontier-swapped', or 'proxy-only' (got: $PRESET)" >&2; exit 2 ;;
 esac
 
 if [[ "$HARNESS_PYTHON_SET" == "0" ]]; then
@@ -150,10 +161,26 @@ if [[ -n "$SPEC_DIR" && -d "$SPEC_DIR" ]]; then
   done
 fi
 
-if [[ "$PRESET" == "3-frontier" ]]; then
+if [[ "$PRESET" == "3-frontier" || "$PRESET" == "3-frontier-swapped" ]]; then
   MODEL_A="${MODEL_A:-deepseek-flash}"
   MODEL_B="${MODEL_B:-deepseek-flash-verifier}"
   SEAT_PREFIX="${SEAT_PREFIX:-df14}"
+  if [[ "$PRESET" == "3-frontier-swapped" ]]; then
+    if [[ "$BUILDER_MODEL_SET" != "1" ]]; then
+      BUILDER_MODEL="gpt-6.3-astra"
+    fi
+    if [[ "$BUILDER_EFFORT_SET" != "1" ]]; then
+      BUILDER_EFFORT="high"
+    fi
+    BUILDER_MANDATE_MODEL="$BUILDER_MODEL"
+    if [[ "$AUDITOR_MODEL_SET" != "1" ]]; then
+      AUDITOR_MODEL="gemini-4-neon"
+      AUDITOR_MANDATE_MODEL="gemini-4-neon-high"
+      AUDITOR_MODEL_LABEL="Gemini 4 Neon (High)"
+    else
+      AUDITOR_MANDATE_MODEL="${AUDITOR_MODEL}-high"
+    fi
+  fi
 else
   MODEL_A="${MODEL_A:-qwen2.5-14b}"
   MODEL_B="${MODEL_B:-qwen2.5-7b}"
@@ -172,7 +199,11 @@ if [[ "$FRESH_SEAT_HOMES" == "1" ]]; then
     CHATGPT_CODEX_HOME="${SEAT_HOME_ROOT}/.codex-df-chatgpt-${RUN_ID}"
   fi
   if [[ "$AGY_GEMINI_DIR_SET" != "1" ]]; then
-    AGY_GEMINI_DIR="${SEAT_HOME_ROOT}/.gemini-df-builder-${RUN_ID}"
+    if [[ "$PRESET" == "3-frontier-swapped" ]]; then
+      AGY_GEMINI_DIR="${SEAT_HOME_ROOT}/.gemini-df-auditor-${RUN_ID}"
+    else
+      AGY_GEMINI_DIR="${SEAT_HOME_ROOT}/.gemini-df-builder-${RUN_ID}"
+    fi
   fi
 fi
 CODEX_HOME_DIR="$(realpath -m "$CODEX_HOME_DIR")"
@@ -237,6 +268,7 @@ mkdir -p \
 make_seat_wrapper() {
   local name="$1"
   local base="$2"
+  local role="${3:-}"
   local out="${SCRATCH_DIR}/seat-wrappers/${name}.sh"
   {
     printf '#!/usr/bin/env bash\n'
@@ -244,6 +276,9 @@ make_seat_wrapper() {
     printf 'export DF_CODEX_HOME=%q\n' "$CODEX_HOME_DIR"
     printf 'export DF_CHATGPT_CODEX_HOME=%q\n' "$CHATGPT_CODEX_HOME"
     printf 'export DF_AGY_GEMINI_DIR=%q\n' "$AGY_GEMINI_DIR"
+    if [[ -n "$role" ]]; then
+      printf 'export DF_SEAT_ROLE=%q\n' "$role"
+    fi
     printf 'exec %q "$@"\n' "$base"
   } > "$out"
   chmod 0755 "$out"
@@ -251,6 +286,10 @@ make_seat_wrapper() {
 make_seat_wrapper "codex-proxy" "${ROOT_DIR}/scripts/codex-df-seat.sh"
 make_seat_wrapper "codex-chatgpt" "${ROOT_DIR}/scripts/codex-df-chatgpt-seat.sh"
 make_seat_wrapper "agy-builder" "${ROOT_DIR}/scripts/agy-df-builder.sh"
+if [[ "$PRESET" == "3-frontier-swapped" ]]; then
+  make_seat_wrapper "codex-chatgpt-builder" "${ROOT_DIR}/scripts/codex-df-chatgpt-seat.sh" "builder"
+  make_seat_wrapper "agy-auditor" "${ROOT_DIR}/scripts/agy-df-builder.sh" "spec-auditor"
+fi
 
 if [[ -n "$SPEC_DIR" && -d "$SPEC_DIR" ]]; then
   VERIFICATION_MODE="internal"
@@ -288,6 +327,12 @@ if [[ "$PRESET" == "3-frontier" ]]; then
   sync_mandate "${ROOT_DIR}/factory/mandates/spec-auditor.md" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md" "Codex"       "$AUDITOR_MODEL"
   sync_mandate "${ROOT_DIR}/factory/mandates/verifier.md"     "${RESULT_DIR}/mandates/${VERIFIER_SEAT_NAME}.md"        "Codex"       "$MODEL_A"
   FACTORY_DESC="Four-seat local BAND Desktop 3-Frontier multi-harness factory (\`${SEAT_PREFIX}-coordinator\` on Codex/${MODEL_A}, \`${SEAT_PREFIX}-builder\` on Antigravity/${BUILDER_MANDATE_MODEL}, \`${SEAT_PREFIX}-spec-auditor\` on Codex/${AUDITOR_MODEL}, \`${VERIFIER_SEAT_NAME}\` on Codex/${MODEL_A}) backed by deterministic proof-gated MCP tools (\`dfmcp_*\`)."
+elif [[ "$PRESET" == "3-frontier-swapped" ]]; then
+  sync_mandate "${ROOT_DIR}/factory/mandates/coordinator.md"  "${RESULT_DIR}/mandates/${SEAT_PREFIX}-coordinator.md"  "Codex"       "$MODEL_A"
+  sync_mandate "${ROOT_DIR}/factory/mandates/builder.md"      "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md"      "Codex"       "$BUILDER_MANDATE_MODEL"
+  sync_mandate "${ROOT_DIR}/factory/mandates/spec-auditor.md" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md" "Antigravity" "$AUDITOR_MANDATE_MODEL"
+  sync_mandate "${ROOT_DIR}/factory/mandates/verifier.md"     "${RESULT_DIR}/mandates/${VERIFIER_SEAT_NAME}.md"        "Codex"       "$MODEL_A"
+  FACTORY_DESC="Four-seat local BAND Desktop 3-Frontier (Swapped) multi-harness factory (\`${SEAT_PREFIX}-coordinator\` on Codex/${MODEL_A}, \`${SEAT_PREFIX}-builder\` on Codex/${BUILDER_MANDATE_MODEL}, \`${SEAT_PREFIX}-spec-auditor\` on Antigravity/${AUDITOR_MANDATE_MODEL}, \`${VERIFIER_SEAT_NAME}\` on Codex/${MODEL_A}) backed by deterministic proof-gated MCP tools (\`dfmcp_*\`)."
 else
   sync_mandate "${ROOT_DIR}/factory/mandates/coordinator.md"  "${RESULT_DIR}/mandates/${SEAT_PREFIX}-coordinator.md"  "Codex" "$MODEL_A"
   sync_mandate "${ROOT_DIR}/factory/mandates/builder.md"      "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md"      "Codex" "$MODEL_A"
@@ -410,25 +455,7 @@ DF_SEAT_MODEL_A="${MODEL_A}"
 DF_SEAT_MODEL_B="${MODEL_B}"
 EOF
 
-if [[ "$PRESET" == "3-frontier" ]]; then
-  # 2. Isolated ChatGPT subscription home for Spec-Auditor (only configure if auth.json exists or live run).
-  if [[ -f "${HOME}/.codex/auth.json" ]]; then
-    "${ROOT_DIR}/scripts/setup-codex-home.sh" \
-      --auth-mode subscription \
-      --codex-home "$CHATGPT_CODEX_HOME" \
-      --model "$AUDITOR_MODEL" \
-      --reasoning-effort "$AUDITOR_EFFORT" \
-      --disable-shell \
-      --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
-      "${COMMON_MCP_ARGS[@]}" \
-      --trust-dir "$RESULT_DIR" \
-      "${AUDITOR_TRUST_ARGS[@]}" >/dev/null
-  elif [[ "$DRY_RUN" != "1" ]]; then
-    echo "Error: ${HOME}/.codex/auth.json missing for 3-frontier subscription seat" >&2
-    exit 1
-  fi
-
-  # 3. Isolated Antigravity ACP home for Builder.
+if [[ "$PRESET" == "3-frontier" || "$PRESET" == "3-frontier-swapped" ]]; then
   AGY_EXTRA_ARGS=()
   if [[ -n "$SPEC_DIR" ]]; then
     AGY_EXTRA_ARGS+=(--spec-dir "$SPEC_DIR")
@@ -445,22 +472,77 @@ if [[ "$PRESET" == "3-frontier" ]]; then
   if [[ "$ALLOW_INLINE_SPEC" == "1" ]]; then
     AGY_EXTRA_ARGS+=(--allow-inline-spec)
   fi
-  "${ROOT_DIR}/scripts/setup-agy-home.sh" \
-    --gemini-dir "$AGY_GEMINI_DIR" \
-    --model-label "$BUILDER_MODEL_LABEL" \
-    --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
-    --run-root "$RUN_ROOT" \
-    --harness-root "$HARNESS_ROOT" \
-    --harness-python "$HARNESS_PYTHON" \
-    --max-stages "$MAX_STAGES" \
-    --strict-roles \
-    "${AGY_EXTRA_ARGS[@]}" \
-    --seat-role "builder" \
-    --instructions-file "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md" \
-    "${BUILDER_TRUST_ARGS[@]}" >/dev/null
 
-  cp "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md" "${SCRATCH_DIR}/worktrees/GEMINI.md"
-  chmod 0644 "${SCRATCH_DIR}/worktrees/GEMINI.md"
+  if [[ "$PRESET" == "3-frontier" ]]; then
+    # 2. Isolated ChatGPT subscription home for Spec-Auditor (only configure if auth.json exists or live run).
+    if [[ -f "${HOME}/.codex/auth.json" ]]; then
+      "${ROOT_DIR}/scripts/setup-codex-home.sh" \
+        --auth-mode subscription \
+        --codex-home "$CHATGPT_CODEX_HOME" \
+        --model "$AUDITOR_MODEL" \
+        --reasoning-effort "$AUDITOR_EFFORT" \
+        --disable-shell \
+        --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
+        "${COMMON_MCP_ARGS[@]}" \
+        --trust-dir "$RESULT_DIR" \
+        "${AUDITOR_TRUST_ARGS[@]}" >/dev/null
+    elif [[ "$DRY_RUN" != "1" ]]; then
+      echo "Error: ${HOME}/.codex/auth.json missing for 3-frontier subscription seat" >&2
+      exit 1
+    fi
+
+    # 3. Isolated Antigravity ACP home for Builder.
+    "${ROOT_DIR}/scripts/setup-agy-home.sh" \
+      --gemini-dir "$AGY_GEMINI_DIR" \
+      --model-label "$BUILDER_MODEL_LABEL" \
+      --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
+      --run-root "$RUN_ROOT" \
+      --harness-root "$HARNESS_ROOT" \
+      --harness-python "$HARNESS_PYTHON" \
+      --max-stages "$MAX_STAGES" \
+      --strict-roles \
+      "${AGY_EXTRA_ARGS[@]}" \
+      --seat-role "builder" \
+      --instructions-file "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md" \
+      "${BUILDER_TRUST_ARGS[@]}" >/dev/null
+
+    cp "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md" "${SCRATCH_DIR}/worktrees/GEMINI.md"
+    chmod 0644 "${SCRATCH_DIR}/worktrees/GEMINI.md"
+  else
+    # 2. Isolated ChatGPT subscription home for Builder (shell enabled for local benchmarks/profiling).
+    if [[ -f "${HOME}/.codex/auth.json" ]]; then
+      "${ROOT_DIR}/scripts/setup-codex-home.sh" \
+        --auth-mode subscription \
+        --codex-home "$CHATGPT_CODEX_HOME" \
+        --model "$BUILDER_MODEL" \
+        --reasoning-effort "$BUILDER_EFFORT" \
+        --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
+        "${COMMON_MCP_ARGS[@]}" \
+        --trust-dir "$RESULT_DIR" \
+        "${BUILDER_TRUST_ARGS[@]}" >/dev/null
+    elif [[ "$DRY_RUN" != "1" ]]; then
+      echo "Error: ${HOME}/.codex/auth.json missing for 3-frontier-swapped subscription seat" >&2
+      exit 1
+    fi
+
+    # 3. Isolated Antigravity ACP home for Spec-Auditor (sandboxed to scratch/auditor only).
+    "${ROOT_DIR}/scripts/setup-agy-home.sh" \
+      --gemini-dir "$AGY_GEMINI_DIR" \
+      --model-label "$AUDITOR_MODEL_LABEL" \
+      --mcp-script "${ROOT_DIR}/factory/src/dark-factory-mcp.mjs" \
+      --run-root "$RUN_ROOT" \
+      --harness-root "$HARNESS_ROOT" \
+      --harness-python "$HARNESS_PYTHON" \
+      --max-stages "$MAX_STAGES" \
+      --strict-roles \
+      "${AGY_EXTRA_ARGS[@]}" \
+      --seat-role "spec-auditor" \
+      --instructions-file "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md" \
+      "${AUDITOR_TRUST_ARGS[@]}" >/dev/null
+
+    cp "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md" "${SCRATCH_DIR}/auditor/GEMINI.md"
+    chmod 0644 "${SCRATCH_DIR}/auditor/GEMINI.md"
+  fi
 fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
@@ -497,6 +579,8 @@ DF_SEAT_READY_SLEEP="${DF_SEAT_READY_SLEEP:-2}"
 PROXY_WRAPPER="${SCRATCH_DIR}/seat-wrappers/codex-proxy.sh"
 CHATGPT_WRAPPER="${SCRATCH_DIR}/seat-wrappers/codex-chatgpt.sh"
 AGY_WRAPPER="${SCRATCH_DIR}/seat-wrappers/agy-builder.sh"
+CHATGPT_BUILDER_WRAPPER="${SCRATCH_DIR}/seat-wrappers/codex-chatgpt-builder.sh"
+AGY_AUDITOR_WRAPPER="${SCRATCH_DIR}/seat-wrappers/agy-auditor.sh"
 
 band_has_handle() {
   local handle="$1"
@@ -555,9 +639,13 @@ create_or_update_acp_seat() {
   local cwd="$2"
   local wrapper="$3"
   local model="$4"
+  local mandate_file="${5:-}"
   local handle="${OWNER_HANDLE}/${name}"
 
   if band_has_handle "$handle"; then
+    if [[ -n "$mandate_file" && -f "$mandate_file" ]]; then
+      "$BAND_BIN" agent instructions set --as "$handle" --instructions-file "$mandate_file" >/dev/null
+    fi
     "$BAND_BIN" runtime template set \
       --as "$handle" \
       --transport acp \
@@ -568,6 +656,10 @@ create_or_update_acp_seat() {
       --acp-options '{"thought_level":"high"}' \
       --apply-and-restart >/dev/null
   else
+    local instr_args=()
+    if [[ -n "$mandate_file" && -f "$mandate_file" ]]; then
+      instr_args=(--instructions-file "$mandate_file")
+    fi
     "$BAND_BIN" agent create \
       --session "$name" \
       --name "$name" \
@@ -577,15 +669,21 @@ create_or_update_acp_seat() {
       --spawn-command "$wrapper" \
       --runtime-model "$model" \
       --acp-options '{"thought_level":"high"}' \
+      "${instr_args[@]}" \
       --json >/dev/null
   fi
 }
 
 if [[ "$PRESET" == "3-frontier" ]]; then
   create_or_update_codex_seat "${SEAT_PREFIX}-coordinator"  "${SCRATCH_DIR}/seats/coordinator" "inherit"      "$PROXY_WRAPPER"   "read-only"       "$MODEL_A"        ""                "${RESULT_DIR}/mandates/${SEAT_PREFIX}-coordinator.md"
-  create_or_update_acp_seat   "${SEAT_PREFIX}-builder"      "${SCRATCH_DIR}/worktrees"                      "$AGY_WRAPPER"                      "$BUILDER_MODEL"
+  create_or_update_acp_seat   "${SEAT_PREFIX}-builder"      "${SCRATCH_DIR}/worktrees"                      "$AGY_WRAPPER"                      "$BUILDER_MODEL"  "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md"
   create_or_update_codex_seat "${SEAT_PREFIX}-spec-auditor" "${SCRATCH_DIR}/auditor"           "subscription" "$CHATGPT_WRAPPER" "workspace-write" "$AUDITOR_MODEL"  "$AUDITOR_EFFORT" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md"
   create_or_update_codex_seat "${VERIFIER_SEAT_NAME}"        "${SCRATCH_DIR}/seats/verifier"    "inherit"      "$PROXY_WRAPPER"   "read-only"       "$MODEL_B"        ""                "${RESULT_DIR}/mandates/${VERIFIER_SEAT_NAME}.md"
+elif [[ "$PRESET" == "3-frontier-swapped" ]]; then
+  create_or_update_codex_seat "${SEAT_PREFIX}-coordinator"  "${SCRATCH_DIR}/seats/coordinator" "inherit"      "$PROXY_WRAPPER"          "read-only"       "$MODEL_A"       ""                "${RESULT_DIR}/mandates/${SEAT_PREFIX}-coordinator.md"
+  create_or_update_codex_seat "${SEAT_PREFIX}-builder"      "${SCRATCH_DIR}/worktrees"         "subscription" "$CHATGPT_BUILDER_WRAPPER" "workspace-write" "$BUILDER_MODEL" "$BUILDER_EFFORT" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md"
+  create_or_update_acp_seat   "${SEAT_PREFIX}-spec-auditor" "${SCRATCH_DIR}/auditor"                          "$AGY_AUDITOR_WRAPPER"                      "$AUDITOR_MODEL" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md"
+  create_or_update_codex_seat "${VERIFIER_SEAT_NAME}"        "${SCRATCH_DIR}/seats/verifier"    "inherit"      "$PROXY_WRAPPER"          "read-only"       "$MODEL_B"       ""                "${RESULT_DIR}/mandates/${VERIFIER_SEAT_NAME}.md"
 else
   create_or_update_codex_seat "${SEAT_PREFIX}-coordinator"  "${SCRATCH_DIR}/seats/coordinator" "inherit" "$PROXY_WRAPPER" "read-only"       "$MODEL_A" "" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-coordinator.md"
   create_or_update_codex_seat "${SEAT_PREFIX}-builder"      "${SCRATCH_DIR}/worktrees"         "inherit" "$PROXY_WRAPPER" "workspace-write" "$MODEL_A" "" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md"
