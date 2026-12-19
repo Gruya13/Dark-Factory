@@ -603,7 +603,6 @@ create_or_update_codex_seat() {
   fi
 
   if band_has_handle "$handle"; then
-    "$BAND_BIN" agent instructions set --as "$handle" --instructions-file "$mandate_file" >/dev/null
     "$BAND_BIN" runtime template set \
       --as "$handle" \
       --transport codex-app-server \
@@ -616,6 +615,7 @@ create_or_update_codex_seat() {
       --runtime-sandbox "$sandbox" \
       --runtime-web-search false \
       --apply-and-restart >/dev/null
+    "$BAND_BIN" agent instructions set --as "$handle" --instructions-file "$mandate_file" >/dev/null
   else
     "$BAND_BIN" agent create \
       --session "$name" \
@@ -643,9 +643,7 @@ create_or_update_acp_seat() {
   local handle="${OWNER_HANDLE}/${name}"
 
   if band_has_handle "$handle"; then
-    if [[ -n "$mandate_file" && -f "$mandate_file" ]]; then
-      "$BAND_BIN" agent instructions set --as "$handle" --instructions-file "$mandate_file" >/dev/null
-    fi
+    "$BAND_BIN" agent instructions clear --as "$handle" >/dev/null 2>&1 || true
     "$BAND_BIN" runtime template set \
       --as "$handle" \
       --transport acp \
@@ -656,10 +654,6 @@ create_or_update_acp_seat() {
       --acp-options '{"thought_level":"high"}' \
       --apply-and-restart >/dev/null
   else
-    local instr_args=()
-    if [[ -n "$mandate_file" && -f "$mandate_file" ]]; then
-      instr_args=(--instructions-file "$mandate_file")
-    fi
     "$BAND_BIN" agent create \
       --session "$name" \
       --name "$name" \
@@ -669,7 +663,6 @@ create_or_update_acp_seat() {
       --spawn-command "$wrapper" \
       --runtime-model "$model" \
       --acp-options '{"thought_level":"high"}' \
-      "${instr_args[@]}" \
       --json >/dev/null
   fi
 }
