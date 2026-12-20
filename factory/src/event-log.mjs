@@ -443,6 +443,28 @@ export function replayEventLog({ eventsPath, strict = false } = {}) {
           break;
         }
 
+        case 'OPTIMIZATION_REQUESTED':
+        case 'OPTIMIZATION_VERIFIED':
+        case 'OPTIMIZATION_NEEDS_FIX': {
+          stages[key] = {
+            ...cur,
+            timestamps: { ...(cur.timestamps || {}), updated_at: ev.timestamp },
+          };
+          break;
+        }
+
+        case 'OPTIMIZATION_SKIPPED':
+        case 'OPTIMIZATION_ROLLED_BACK': {
+          const restoredCommit = a.baseline_commit_sha || cur.candidate_commit_sha;
+          stages[key] = {
+            ...cur,
+            current_state: ev.new_state || 'VERIFIED',
+            candidate_commit_sha: restoredCommit,
+            timestamps: { ...(cur.timestamps || {}), updated_at: ev.timestamp },
+          };
+          break;
+        }
+
         default:
           errors.push(`Unknown event_type ${ev.event_type} at seq ${ev.seq}`);
       }
