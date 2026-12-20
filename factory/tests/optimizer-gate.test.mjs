@@ -338,10 +338,11 @@ test('launch-factory-run.sh --preset 3-frontier-5seat --fresh-seat-homes --dry-r
     );
     assert.match(out, /DRY_RUN_OK preset=3-frontier-5seat/);
 
-    // All 5 mandates synced (5-seat lean builder mandate)
+    // All 5 mandates synced (5-seat uses full strategy-competition builder mandate)
     const mandatesDir = path.join(runRoot, 'result', 'mandates');
     const builderMandate = fs.readFileSync(path.join(mandatesDir, 'df14-builder.md'), 'utf8');
-    assert.match(builderMandate, /post-verification Optimizer seat/);
+    assert.match(builderMandate, /run a disciplined strategy competition/);
+    assert.match(builderMandate, /do NOT tag Verifier or Optimizer on the initial commit/);
     const optMandate = fs.readFileSync(path.join(mandatesDir, 'df14-optimizer.md'), 'utf8');
     assert.match(optMandate, /^Harness: Codex/m);
     assert.match(optMandate, /^Model: gpt-6\.3-astra/m);
