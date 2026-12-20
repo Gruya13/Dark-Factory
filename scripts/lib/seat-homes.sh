@@ -26,6 +26,7 @@ df_load_seat_homes() {
   local file
   local old_codex="${DF_CODEX_HOME:-}"
   local old_chatgpt="${DF_CHATGPT_CODEX_HOME:-}"
+  local old_optimizer="${DF_OPTIMIZER_CODEX_HOME:-}"
   local old_agy="${DF_AGY_GEMINI_DIR:-}"
   file="$(df_find_seat_homes)" || return 0
   # shellcheck disable=SC1090
@@ -33,9 +34,11 @@ df_load_seat_homes() {
   # An explicitly supplied environment variable is an operator override.
   [[ -n "$old_codex" ]] && DF_CODEX_HOME="$old_codex"
   [[ -n "$old_chatgpt" ]] && DF_CHATGPT_CODEX_HOME="$old_chatgpt"
+  [[ -n "$old_optimizer" ]] && DF_OPTIMIZER_CODEX_HOME="$old_optimizer"
   [[ -n "$old_agy" ]] && DF_AGY_GEMINI_DIR="$old_agy"
   export DF_CODEX_HOME="${DF_CODEX_HOME:-}"
   export DF_CHATGPT_CODEX_HOME="${DF_CHATGPT_CODEX_HOME:-}"
+  export DF_OPTIMIZER_CODEX_HOME="${DF_OPTIMIZER_CODEX_HOME:-}"
   export DF_AGY_GEMINI_DIR="${DF_AGY_GEMINI_DIR:-}"
   return 0
 }

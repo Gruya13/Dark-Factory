@@ -785,11 +785,21 @@ export function getAllowedActions(state, seatRole, { maxStages = 4 } = {}) {
       actions.add('dfmcp_register_tests');
     }
   }
+  if (role === 'optimizer' || role === 'all') {
+    const optStatus = state.optimization?.status || null;
+    if (['PENDING', 'CANDIDATE_COMMITTED', 'NEEDS_FIX'].includes(optStatus)) {
+      actions.add('dfmcp_write_file');
+      actions.add('dfmcp_commit');
+      actions.add('dfmcp_complete_optimization');
+    }
+  }
   if (role === 'verifier' || role === 'all') {
     if (s === STAGE_STATES.READY || s === STAGE_STATES.NEEDS_FIX || s === STAGE_STATES.RECOVERY) {
       actions.add('dfmcp_verify');
     } else if (s === STAGE_STATES.VERIFIED || s === STAGE_STATES.SEALING) {
-      actions.add('dfmcp_seal');
+      if (state.optimization?.status !== 'PENDING') {
+        actions.add('dfmcp_seal');
+      }
     }
   }
   return [...actions];

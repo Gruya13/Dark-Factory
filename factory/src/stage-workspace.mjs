@@ -787,6 +787,51 @@ export function commitStageCandidate({
 }
 
 /**
+ * Restore the isolated stage worktree (branch builder/stage-N) back to a previously
+ * verified baseline commit and discard any uncommitted scratch changes inside stage-N/.
+ * Re-locks earlier stage folders read-only so stage boundaries remain intact.
+ */
+export function restoreStageWorktreeToCommit({ scratchDir, stage, commitSha }) {
+  validateStageNumber(stage);
+  if (!commitSha || !String(commitSha).trim()) {
+    throw new Error('restoreStageWorktreeToCommit requires commitSha');
+  }
+  const absScratch = path.resolve(scratchDir);
+  const metaPath = path.join(absScratch, `stage-${stage}-workspace.json`);
+  const meta = fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, 'utf8')) : {};
+  const builderWorktreeDir = meta.builderWorktreeDir || path.join(absScratch, 'worktrees', `stage-${stage}-builder`);
+  if (!fs.existsSync(builderWorktreeDir) || !fs.existsSync(path.join(builderWorktreeDir, '.git'))) {
+    return { restored: false, worktreeMissing: true, commitSha };
+  }
+
+  const stagePrefix = `stage-${stage}`;
+  for (let prev = 1; prev < stage; prev += 1) {
+    const olderDir = path.join(builderWorktreeDir, `stage-${prev}`);
+    if (fs.existsSync(olderDir)) {
+      chmodRecursiveWritablePreserveExec(olderDir);
+    }
+  }
+  const stageDir = path.join(builderWorktreeDir, stagePrefix);
+  if (fs.existsSync(stageDir)) {
+    chmodRecursiveWritablePreserveExec(stageDir);
+  }
+
+  git(builderWorktreeDir, ['reset', '--hard', commitSha]);
+  git(builderWorktreeDir, ['clean', '-fd', '--', stagePrefix]);
+  stripTransientBytecodeArtifacts(stageDir);
+
+  for (let prev = 1; prev < stage; prev += 1) {
+    const olderDir = path.join(builderWorktreeDir, `stage-${prev}`);
+    if (fs.existsSync(olderDir)) {
+      chmodRecursiveReadOnlyPreserveExec(olderDir);
+    }
+  }
+
+  const headSha = git(builderWorktreeDir, ['rev-parse', 'HEAD']);
+  return { restored: true, commitSha: headSha };
+}
+
+/**
  * Seal a verified candidate commit onto main via merge --no-ff and immutable tag stage-N-green.
  * Crash-recoverable: recovers if merge or tag already completed for exact candidate, and NEVER force-overwrites an existing tag.
  */

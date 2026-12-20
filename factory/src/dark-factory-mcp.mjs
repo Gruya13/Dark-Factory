@@ -9,6 +9,7 @@ import {
   commitStageCandidate,
   initRunDirectories,
   prepareStageWorkspace,
+  restoreStageWorktreeToCommit,
   sealStageToMain,
 } from './stage-workspace.mjs';
 import {
@@ -265,11 +266,38 @@ export const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'dfmcp_complete_optimization',
+    description: 'Close the post-verification optimization pass for Stage N without a new commit (no measurable objective, baseline already won on unseen inputs, or rolling back a failed optimization candidate to the verified baseline). Restores the stage worktree cleanly to the verified baseline commit so Verifier can seal immediately.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        stage: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 8,
+          description: 'Stage number (1..4).',
+        },
+        improved: {
+          type: 'boolean',
+          description: 'Must be false to retain/restore the verified baseline commit; to submit an improved version, call dfmcp_commit instead.',
+        },
+        summary: {
+          type: 'string',
+          minLength: 1,
+          description: 'Concise summary of paired benchmark measurements, unseen-input result, or reason baseline was retained.',
+        },
+      },
+      required: ['stage', 'improved', 'summary'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export const ROLE_ALLOWED_TOOLS = {
   coordinator: ['dfmcp_prepare', 'dfmcp_status', 'dfmcp_read_spec'],
   builder: ['dfmcp_write_file', 'dfmcp_commit', 'dfmcp_status', 'dfmcp_read_spec'],
+  optimizer: ['dfmcp_write_file', 'dfmcp_commit', 'dfmcp_complete_optimization', 'dfmcp_status', 'dfmcp_read_spec'],
   'spec-auditor': ['dfmcp_write_file', 'dfmcp_register_tests', 'dfmcp_status', 'dfmcp_read_spec'],
   verifier: ['dfmcp_verify', 'dfmcp_seal', 'dfmcp_status', 'dfmcp_read_spec'],
 };
@@ -332,6 +360,8 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     specManifest: env.DF_SPEC_MANIFEST || '',
     allowInlineSpec: env.DF_ALLOW_INLINE_SPEC === '1',
     requireVerifierSpecRead: env.DF_REQUIRE_VERIFIER_SPEC_READ === '1',
+    enableOptimizer: env.DF_ENABLE_OPTIMIZER === '1',
+    optimizerMaxAttempts: parsePositiveInt(env.DF_OPTIMIZER_MAX_ATTEMPTS, 2),
   };
 
   const flagMap = {
@@ -353,6 +383,7 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     '--heartbeat-ms': 'heartbeatIntervalMs',
     '--max-recoveries': 'maxRecoveries',
     '--max-stages': 'maxStages',
+    '--optimizer-max-attempts': 'optimizerMaxAttempts',
   };
 
   const intKeys = new Set([
@@ -365,6 +396,7 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     'heartbeatIntervalMs',
     'maxRecoveries',
     'maxStages',
+    'optimizerMaxAttempts',
   ]);
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -379,6 +411,10 @@ export function parseConfig(argv = process.argv.slice(2), env = process.env) {
     }
     if (arg === '--require-verifier-spec-read') {
       cfg.requireVerifierSpecRead = true;
+      continue;
+    }
+    if (arg === '--enable-optimizer') {
+      cfg.enableOptimizer = true;
       continue;
     }
     const eqIdx = arg.indexOf('=');
@@ -1528,6 +1564,17 @@ async function handleWriteFile(args, config) {
         error: `SEALING_IN_PROGRESS: Stage ${args.stage} is currently being sealed; writes are temporarily locked.`,
       });
     }
+    if (role === 'optimizer') {
+      const optStatus = curState?.optimization?.status || null;
+      if (!['PENDING', 'CANDIDATE_COMMITTED', 'NEEDS_FIX'].includes(optStatus)) {
+        return toolJsonResult({
+          ok: false,
+          code: 'PRECONDITION_FAILED',
+          stage: args.stage,
+          error: `Stage ${args.stage} is not open for optimization (optimization status=${optStatus || 'NONE'}). Wait for Verifier to pass the initial baseline commit first.`,
+        });
+      }
+    }
 
     let baseDir;
     if (role === 'spec-auditor') {
@@ -1647,6 +1694,19 @@ async function handleCommit(args, config) {
       });
     }
 
+    const role = normalizeRole(config?.seatRole);
+    if (role === 'optimizer') {
+      const optStatus = prevState?.optimization?.status || null;
+      if (!['PENDING', 'CANDIDATE_COMMITTED', 'NEEDS_FIX'].includes(optStatus)) {
+        return toolJsonResult({
+          ok: false,
+          code: 'PRECONDITION_FAILED',
+          stage: args.stage,
+          error: `Stage ${args.stage} is not open for optimization commits (optimization status=${optStatus || 'NONE'}). Wait for Verifier to verify the initial baseline commit first.`,
+        });
+      }
+    }
+
     const wsMeta = readStageMetadataFallback(dirs.scratchDir, args.stage);
     if (!wsMeta.builderWorktreeDir) {
       return toolJsonResult({
@@ -1665,6 +1725,8 @@ async function handleCommit(args, config) {
         scratchDir: dirs.scratchDir,
         stage: args.stage,
         message: args.summary,
+        authorName: role === 'optimizer' ? 'dark-factory-optimizer' : 'dark-factory-builder',
+        authorEmail: role === 'optimizer' ? 'optimizer@dark-factory.local' : 'builder@dark-factory.local',
       });
     } catch (err) {
       const msg = err?.message || String(err);
@@ -1705,6 +1767,17 @@ async function handleCommit(args, config) {
         base_commit_sha: wsMeta.baseCommitSha || stateToUpdate.base_commit_sha,
         timestamp: ts,
       });
+      if (role === 'optimizer' && nextState.optimization) {
+        nextState.optimization = {
+          ...nextState.optimization,
+          status: 'CANDIDATE_COMMITTED',
+          candidate_commit_sha: committed.commitSha,
+          summary: args.summary,
+          updated_at: ts,
+        };
+      } else if (role === 'builder' && nextState.optimization) {
+        nextState.optimization = null;
+      }
       writeStageState(dirs.scratchDir, args.stage, nextState);
       currentStateName = nextState.current_state;
       resolvedState = nextState;
@@ -1726,6 +1799,7 @@ async function handleCommit(args, config) {
         details: {
           changed_files_count: committed.changedFiles.length,
           invalidated_proof: invalidatedProof,
+          ...(role === 'optimizer' ? { optimization_candidate: true } : {}),
         },
       });
       if (invalidatedProof) {
@@ -1740,7 +1814,7 @@ async function handleCommit(args, config) {
           new_state: nextState.current_state,
           timestamp: ts,
           artifact_ids: { commit_sha: committed.commitSha },
-          details: { reason: 'NEW_CANDIDATE_COMMIT' },
+          details: { reason: role === 'optimizer' ? 'OPTIMIZATION_CANDIDATE_COMMIT' : 'NEW_CANDIDATE_COMMIT' },
         });
       }
     }
@@ -1748,9 +1822,11 @@ async function handleCommit(args, config) {
     const hasPriorVerification = Array.isArray(resolvedState?.verification_history)
       && resolvedState.verification_history.length > 0;
     const hygieneWarnings = Array.isArray(committed.warnings) ? committed.warnings : [];
-    const baseNextAction = hasPriorVerification
-      ? `Send fix commit_sha=${committed.commitSha} directly to the Verifier seat's exact @handle via jam_send so Verifier re-runs dfmcp_verify for Stage ${args.stage}.`
-      : `Send initial Stage ${args.stage} commit_sha=${committed.commitSha} and your covered clauses checklist to Coordinator's exact @handle via jam_send (do NOT tag the Verifier seat on the initial commit) so Coordinator dispatches the complete Stage ${args.stage} verification handoff.`;
+    const baseNextAction = role === 'optimizer'
+      ? `Send optimized Stage ${args.stage} commit_sha=${committed.commitSha} (with paired baseline vs candidate measurements and unseen-input validation) directly to the Verifier seat's exact @handle via jam_send so Verifier re-runs dfmcp_verify for Stage ${args.stage}, then reply 'Done.'.`
+      : hasPriorVerification
+        ? `Send fix commit_sha=${committed.commitSha} directly to the Verifier seat's exact @handle via jam_send so Verifier re-runs dfmcp_verify for Stage ${args.stage}.`
+        : `Send initial Stage ${args.stage} commit_sha=${committed.commitSha} and your covered clauses checklist to Coordinator's exact @handle via jam_send (do NOT tag the Verifier seat on the initial commit) so Coordinator dispatches the complete Stage ${args.stage} verification handoff.`;
     const nextAction = hygieneWarnings.length > 0
       ? `${baseNextAction} HYGIENE_WARNINGS: ${hygieneWarnings.join(' | ')}`
       : baseNextAction;
@@ -1765,6 +1841,118 @@ async function handleCommit(args, config) {
       changed_files: committed.changedFiles,
       ...(hygieneWarnings.length > 0 ? { hygiene_warnings: hygieneWarnings } : {}),
       next_action: nextAction,
+    });
+  });
+}
+
+async function handleCompleteOptimization(args, config) {
+  assertAllowedKeys(args, ['stage', 'improved', 'summary'], 'dfmcp_complete_optimization');
+  assertStage(args.stage, 'dfmcp_complete_optimization');
+  if (typeof args.improved !== 'boolean') {
+    throw new Error('dfmcp_complete_optimization: improved must be a boolean');
+  }
+  assertNonEmptyString(args.summary, 'summary', 'dfmcp_complete_optimization');
+
+  if (args.improved) {
+    return toolJsonResult({
+      ok: false,
+      code: 'INVALID_ARGUMENT',
+      stage: args.stage,
+      error: 'To submit an improved candidate, call dfmcp_commit({ stage, summary }) so Verifier re-verifies your commit. Call dfmcp_complete_optimization with improved=false only to retain or roll back to the verified baseline.',
+    });
+  }
+
+  const runRoot = requireRunRoot(config, 'dfmcp_complete_optimization');
+  const dirs = initRunDirectories({ runRoot });
+  const runId = path.basename(dirs.runRoot);
+
+  return withStageStateLock(dirs.scratchDir, args.stage, () => {
+    const curState = readRawStageState(dirs.scratchDir, args.stage);
+    if (!curState) {
+      return toolJsonResult({
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        stage: args.stage,
+        error: `No stage state found for Stage ${args.stage}.`,
+      });
+    }
+    if (curState.current_state === STAGE_STATES.SEALED || curState.sealed?.tag) {
+      return toolJsonResult({
+        ok: true,
+        already_sealed: true,
+        stage: args.stage,
+        error: `Stage ${args.stage} is already SEALED.`,
+      });
+    }
+    const opt = curState.optimization;
+    if (!opt || !opt.baseline_commit_sha || !opt.baseline_valid_proof) {
+      return toolJsonResult({
+        ok: false,
+        code: 'PRECONDITION_FAILED',
+        stage: args.stage,
+        error: `Stage ${args.stage} does not have a verified baseline commit awaiting optimization.`,
+      });
+    }
+
+    const baselineSha = opt.baseline_commit_sha;
+    const hadCandidate = Boolean(opt.candidate_commit_sha && opt.candidate_commit_sha !== baselineSha);
+    restoreStageWorktreeToCommit({
+      scratchDir: dirs.scratchDir,
+      stage: args.stage,
+      commitSha: baselineSha,
+    });
+
+    const ts = new Date().toISOString();
+    const prevStateName = curState.current_state;
+    const finalOptStatus = hadCandidate ? 'ROLLED_BACK' : 'SKIPPED';
+    const nextState = structuredClone(curState);
+    nextState.candidate_commit_sha = baselineSha;
+    nextState.valid_proof = structuredClone(opt.baseline_valid_proof);
+    nextState.current_state = STAGE_STATES.VERIFIED;
+    nextState.last_error = null;
+    nextState.consecutive_failure_count = 0;
+    nextState.same_diagnosis_count = 0;
+    nextState.last_failure_signature = null;
+    nextState.escalation_recommended = false;
+    nextState.revision = (nextState.revision || 1) + 1;
+    nextState.timestamps = { ...(nextState.timestamps || {}), updated_at: ts };
+    nextState.optimization = {
+      ...opt,
+      status: finalOptStatus,
+      summary: args.summary,
+      updated_at: ts,
+    };
+    writeStageState(dirs.scratchDir, args.stage, nextState);
+
+    appendEvent(dirs.scratchDir, {
+      run_id: nextState.run_id || runId,
+      stage: args.stage,
+      generation: nextState.generation,
+      revision: nextState.revision,
+      acting_role: config.seatRole || 'optimizer',
+      event_type: hadCandidate ? 'OPTIMIZATION_ROLLED_BACK' : 'OPTIMIZATION_SKIPPED',
+      previous_state: prevStateName,
+      new_state: nextState.current_state,
+      result_code: RESULT_CODES.PASS,
+      timestamp: ts,
+      artifact_ids: {
+        baseline_commit_sha: baselineSha,
+        spec_tests_sha256: nextState.spec_tests_sha256,
+      },
+      details: {
+        optimization_status: finalOptStatus,
+        summary: args.summary,
+      },
+    });
+
+    return toolJsonResult({
+      ok: true,
+      stage: args.stage,
+      optimization_status: finalOptStatus,
+      baseline_commit_sha: baselineSha,
+      spec_tests_sha256: nextState.spec_tests_sha256,
+      current_state: nextState.current_state,
+      next_action: `Optimization closed (${finalOptStatus}) for Stage ${args.stage}; verified baseline commit_sha=${baselineSha} is restored and ready to seal. Send ONE concise jam_send to the Verifier seat's exact @handle reporting optimization_status=${finalOptStatus}, baseline_commit_sha="${baselineSha}", spec_tests_sha256="${nextState.spec_tests_sha256}", and your brief summary so Verifier immediately calls dfmcp_seal, then reply 'Done.'.`,
     });
   });
 }
@@ -1939,6 +2127,9 @@ async function handleRegisterTests(args, config) {
       cumulative_test_digests: cumulativeDigests,
       timestamp: ts,
     });
+    if (invalidatedProof && nextState.optimization) {
+      nextState.optimization = null;
+    }
     writeStageState(dirs.scratchDir, args.stage, nextState);
 
     appendEvent(dirs.scratchDir, {
@@ -2361,6 +2552,8 @@ async function handleVerify(args, config) {
 
       if (isProofValidForBinding(state, bDigest) && isOfficialProofSatisfied(state, harnessMeta)) {
         const cachedVerdict = state.verifications?.[verdictKey(resolvedSha, specTestsSha256)] || {};
+        const optPending = Boolean(config.enableOptimizer && state.optimization?.status === 'PENDING');
+        const stageDir = path.join(wsMeta.builderWorktreeDir || path.join(dirs.worktreesDir, `stage-${args.stage}-builder`), `stage-${args.stage}`);
         return {
           immediatePayload: {
             ...cachedVerdict,
@@ -2370,7 +2563,10 @@ async function handleVerify(args, config) {
             spec_tests_sha256: specTestsSha256,
             binding_digest: bDigest,
             cached: true,
-            next_action: `Verification PASSED for Stage ${args.stage}! Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${resolvedSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`,
+            ...(optPending ? { optimization_required: true, baseline_commit_sha: resolvedSha, stageDir } : {}),
+            next_action: optPending
+              ? `Verification PASSED for Stage ${args.stage} baseline (commit_sha=${resolvedSha}), and Optimization Gate is PENDING! Do NOT call dfmcp_seal yet. Send ONE concise jam_send to the Optimizer seat's exact @handle with stage=${args.stage}, baseline_commit_sha="${resolvedSha}", spec_sha256="${state.spec_sha256 || ''}", stageDir="${stageDir}", instructing Optimizer to read Stage ${args.stage} via dfmcp_read_spec and either commit a verified improvement or call dfmcp_complete_optimization(improved=false), then reply 'Done.'.`
+              : `Verification PASSED for Stage ${args.stage}! Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${resolvedSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`,
           },
         };
       }
@@ -2685,7 +2881,7 @@ async function handleVerify(args, config) {
       })
       : diagnosis;
 
-    const { state: nextState } = transition(latestState, {
+    const { state: transitionedState } = transition(latestState, {
       type: 'VERIFICATION_COMPLETED',
       attempt_id: attemptId,
       result_code: rawResultCode,
@@ -2701,9 +2897,78 @@ async function handleVerify(args, config) {
       diagnosis: finalDiagnosis,
       timestamp: ts,
     });
+    const nextState = transitionedState;
+    const lastHist = nextState.verification_history[nextState.verification_history.length - 1];
+    let optOutcome = null;
+
+    if (config.enableOptimizer && !lastHist.stale) {
+      const opt = nextState.optimization;
+      if (lastHist.ok && (!opt || opt.status === 'NONE')) {
+        nextState.optimization = {
+          status: 'PENDING',
+          baseline_commit_sha: resolvedSha,
+          baseline_spec_tests_sha256: specTestsSha256,
+          baseline_valid_proof: structuredClone(nextState.valid_proof),
+          candidate_commit_sha: null,
+          verify_attempts: 0,
+          max_attempts: config.optimizerMaxAttempts || 2,
+          summary: null,
+          updated_at: ts,
+        };
+        optOutcome = 'REQUESTED';
+      } else if (lastHist.ok && opt?.status === 'CANDIDATE_COMMITTED') {
+        nextState.optimization = {
+          ...opt,
+          status: 'VERIFIED_IMPROVED',
+          candidate_commit_sha: resolvedSha,
+          verify_attempts: (opt.verify_attempts || 0) + 1,
+          updated_at: ts,
+        };
+        optOutcome = 'VERIFIED_IMPROVED';
+      } else if (
+        !lastHist.ok
+        && opt?.status === 'CANDIDATE_COMMITTED'
+        && ['TEST_FAILURE', 'BUILD_FAILURE', 'HEALTH_FAILURE'].includes(lastHist.result_code || '')
+      ) {
+        const attempts = (opt.verify_attempts || 0) + 1;
+        const maxAttempts = opt.max_attempts || config.optimizerMaxAttempts || 2;
+        if (attempts < maxAttempts) {
+          nextState.optimization = {
+            ...opt,
+            status: 'NEEDS_FIX',
+            verify_attempts: attempts,
+            updated_at: ts,
+          };
+          optOutcome = 'NEEDS_FIX';
+        } else {
+          const baseSha = opt.baseline_commit_sha;
+          restoreStageWorktreeToCommit({
+            scratchDir: dirs.scratchDir,
+            stage: args.stage,
+            commitSha: baseSha,
+          });
+          nextState.candidate_commit_sha = baseSha;
+          nextState.valid_proof = structuredClone(opt.baseline_valid_proof);
+          nextState.current_state = STAGE_STATES.VERIFIED;
+          nextState.last_error = null;
+          nextState.consecutive_failure_count = 0;
+          nextState.same_diagnosis_count = 0;
+          nextState.last_failure_signature = null;
+          nextState.escalation_recommended = false;
+          nextState.optimization = {
+            ...opt,
+            status: 'ROLLED_BACK',
+            verify_attempts: attempts,
+            summary: `Automatically rolled back to verified baseline ${baseSha} after ${attempts}/${maxAttempts} failed optimization verification attempts.`,
+            updated_at: ts,
+          };
+          optOutcome = 'AUTO_ROLLED_BACK';
+        }
+      }
+    }
+
     writeStageState(dirs.scratchDir, args.stage, nextState);
 
-    const lastHist = nextState.verification_history[nextState.verification_history.length - 1];
     appendEvent(dirs.scratchDir, {
       run_id: nextState.run_id || runId,
       stage: args.stage,
@@ -2731,8 +2996,41 @@ async function handleVerify(args, config) {
         network_isolated: lastHist.network_isolated,
         diagnosis_category: finalDiagnosis?.category || null,
         diagnosis_failing_tests: finalDiagnosis?.failing_tests?.slice(0, 5) || [],
+        ...(optOutcome ? { optimization_outcome: optOutcome } : {}),
       },
     });
+
+    if (optOutcome) {
+      const optEventType = optOutcome === 'REQUESTED'
+        ? 'OPTIMIZATION_REQUESTED'
+        : optOutcome === 'VERIFIED_IMPROVED'
+          ? 'OPTIMIZATION_VERIFIED'
+          : optOutcome === 'AUTO_ROLLED_BACK'
+            ? 'OPTIMIZATION_ROLLED_BACK'
+            : 'OPTIMIZATION_NEEDS_FIX';
+      appendEvent(dirs.scratchDir, {
+        run_id: nextState.run_id || runId,
+        stage: args.stage,
+        generation: nextState.generation,
+        revision: nextState.revision,
+        acting_role: config.seatRole || 'verifier',
+        event_type: optEventType,
+        previous_state: nextState.current_state,
+        new_state: nextState.current_state,
+        result_code: lastHist.result_code,
+        verification_attempt_id: attemptId,
+        timestamp: ts,
+        artifact_ids: {
+          baseline_commit_sha: nextState.optimization?.baseline_commit_sha || null,
+          candidate_commit_sha: nextState.optimization?.candidate_commit_sha || null,
+          spec_tests_sha256: specTestsSha256,
+        },
+        details: {
+          optimization_status: nextState.optimization?.status || null,
+          verify_attempts: nextState.optimization?.verify_attempts || 0,
+        },
+      });
+    }
 
     return {
       stale: lastHist.stale,
@@ -2741,6 +3039,7 @@ async function handleVerify(args, config) {
       state: nextState,
       diagnosis: finalDiagnosis,
       record: lastHist,
+      optOutcome,
     };
   });
 
@@ -2763,6 +3062,11 @@ async function handleVerify(args, config) {
   }
 
   const ok = Boolean(completed.ok);
+  const optOutcome = completed.optOutcome || null;
+  const stageDirForOpt = path.join(
+    wsMeta.builderWorktreeDir || path.join(dirs.worktreesDir, `stage-${args.stage}-builder`),
+    `stage-${args.stage}`,
+  );
   const currentStagePassed = suitesSummary.find((s) => s.stage === args.stage)?.passed === true;
   const failedEarlierStages = suitesSummary.filter((s) => s.stage < args.stage && s.passed === false).map((s) => s.stage);
   const hasSupersededCandidate = Boolean(
@@ -2775,6 +3079,29 @@ async function handleVerify(args, config) {
   const supersededGuidance = hasSupersededCandidate
     ? ` NOTE FOR COORDINATOR & SPEC-AUDITOR: Stage ${args.stage} suite passed while ONLY frozen earlier suite(s) [${failedEarlierStages.join(', ')}] failed. If Stage ${args.stage}'s spec explicitly relaxes or supersedes a rule tested by Stage ${failedEarlierStages.join(', ')}, Coordinator should direct Spec-Auditor to declare ONLY those superseded node IDs with reason in Stage ${args.stage} superseded_tests.json (e.g. {"superseded":[{"stage":${failedEarlierStages[0]},"nodeid":"test_stage_${failedEarlierStages[0]}.py::test_...","reason":"..."}]}) via dfmcp_write_file, ensure test_stage_${args.stage}.py covers the new contract, and call dfmcp_register_tests.`
     : '';
+
+  let nextAction;
+  if (optOutcome === 'REQUESTED') {
+    nextAction = `Verification PASSED for Stage ${args.stage} baseline (commit_sha=${resolvedSha})! Optimization Gate is enabled and PENDING — do NOT call dfmcp_seal yet. Immediately send ONE concise jam_send to the Optimizer seat's exact @handle with stage=${args.stage}, baseline_commit_sha="${resolvedSha}", spec_sha256="${completed.state.spec_sha256 || ''}", stageDir="${stageDirForOpt}", instructing Optimizer to read Stage ${args.stage} via dfmcp_read_spec and either commit a verified improvement or call dfmcp_complete_optimization(improved=false), then reply 'Done.'.`;
+  } else if (optOutcome === 'VERIFIED_IMPROVED') {
+    nextAction = `Optimized Stage ${args.stage} candidate PASSED verification! Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${resolvedSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`;
+  } else if (optOutcome === 'NEEDS_FIX') {
+    nextAction = `Optimization candidate FAILED (${completed.resultCode} / ${completed.record.failure_phase}) for Stage ${args.stage}! Send ONE concise jam_send to the Optimizer seat's exact @handle (NOT Builder) with failure_phase="${completed.record.failure_phase}" and the verbatim distilled_logs so Optimizer fixes it (1 retry remaining) or calls dfmcp_complete_optimization(improved=false) to restore verified baseline ${completed.state.optimization?.baseline_commit_sha}, then reply 'Done.'.`;
+  } else if (optOutcome === 'AUTO_ROLLED_BACK') {
+    const baseSha = completed.state.optimization?.baseline_commit_sha;
+    nextAction = `Optimization candidate FAILED attempt ${completed.state.optimization?.verify_attempts}/${completed.state.optimization?.max_attempts} for Stage ${args.stage}; automatically rolled back worktree and proof to verified baseline commit_sha=${baseSha}. Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${baseSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`;
+  } else if (ok) {
+    nextAction = `Verification PASSED for Stage ${args.stage}! Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${resolvedSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`;
+  } else if (completed.state.current_state === STAGE_STATES.RECOVERY) {
+    nextAction = `Verification hit ${completed.resultCode} (${completed.record.failure_phase}) for Stage ${args.stage} (not an application test failure; Docker resources cleaned up; recovery_count=${completed.state.recovery_count || 0}). Send ONE concise jam_send to Coordinator's exact @handle reporting this infrastructure/recovery status and wait: a bounded retry (up to 2 recovery retries per pair) on this same (commit_sha, spec_tests_sha256) pair is permitted if Coordinator instructs retry, then reply 'Done.'.`;
+  } else if (completed.state.escalation_recommended) {
+    nextAction = `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}, consecutive=${completed.state.consecutive_failure_count}, same_diagnosis=${completed.state.same_diagnosis_count}) for Stage ${args.stage}. Escalate to Coordinator's exact @handle via jam_send with the repeated error pattern and attempted commit hashes (or wait for new Builder/Spec-Auditor inputs), then reply 'Done.'.${supersededGuidance}`;
+  } else if (hasSupersededCandidate) {
+    nextAction = `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}) in Stage ${failedEarlierStages.join(', ')} while Stage ${args.stage} passed. Report to Coordinator's exact @handle (and if regression, also Builder's @handle) with failure_phase="${completed.record.failure_phase}" and distilled_logs.${supersededGuidance} Then reply 'Done.'.`;
+  } else {
+    nextAction = `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}) for Stage ${args.stage}! Immediately call jam_send to Builder's exact @handle with failure_phase="${completed.record.failure_phase}" and the verbatim distilled_logs, then reply 'Done.'.`;
+  }
+
   return toolJsonResult({
     ok,
     ...(ok ? {} : { code: completed.resultCode }),
@@ -2793,19 +3120,22 @@ async function handleVerify(args, config) {
     consecutive_failure_count: completed.state.consecutive_failure_count || 0,
     same_diagnosis_count: completed.state.same_diagnosis_count || 0,
     escalation_recommended: Boolean(completed.state.escalation_recommended),
+    ...(optOutcome === 'REQUESTED' ? { optimization_required: true, baseline_commit_sha: resolvedSha, stageDir: stageDirForOpt } : {}),
+    ...(optOutcome === 'AUTO_ROLLED_BACK' ? { auto_rolled_back: true, baseline_commit_sha: completed.state.optimization?.baseline_commit_sha || null } : {}),
+    ...(completed.state.optimization ? {
+      optimization: {
+        status: completed.state.optimization.status,
+        baseline_commit_sha: completed.state.optimization.baseline_commit_sha,
+        candidate_commit_sha: completed.state.optimization.candidate_commit_sha,
+        verify_attempts: completed.state.optimization.verify_attempts,
+        max_attempts: completed.state.optimization.max_attempts,
+      },
+    } : {}),
     suites: suitesSummary,
     official_harness: officialSummary,
     diagnosis: completed.diagnosis,
     distilled_logs: completed.diagnosis?.distilled_logs || '',
-    next_action: ok
-      ? `Verification PASSED for Stage ${args.stage}! Immediately call dfmcp_seal(stage=${args.stage}, commit_sha="${resolvedSha}", spec_tests_sha256="${specTestsSha256}") now, then notify Coordinator.`
-      : completed.state.current_state === STAGE_STATES.RECOVERY
-        ? `Verification hit ${completed.resultCode} (${completed.record.failure_phase}) for Stage ${args.stage} (not an application test failure; Docker resources cleaned up; recovery_count=${completed.state.recovery_count || 0}). Send ONE concise jam_send to Coordinator's exact @handle reporting this infrastructure/recovery status and wait: a bounded retry (up to 2 recovery retries per pair) on this same (commit_sha, spec_tests_sha256) pair is permitted if Coordinator instructs retry, then reply 'Done.'.`
-        : completed.state.escalation_recommended
-          ? `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}, consecutive=${completed.state.consecutive_failure_count}, same_diagnosis=${completed.state.same_diagnosis_count}) for Stage ${args.stage}. Escalate to Coordinator's exact @handle via jam_send with the repeated error pattern and attempted commit hashes (or wait for new Builder/Spec-Auditor inputs), then reply 'Done.'.${supersededGuidance}`
-          : hasSupersededCandidate
-            ? `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}) in Stage ${failedEarlierStages.join(', ')} while Stage ${args.stage} passed. Report to Coordinator's exact @handle (and if regression, also Builder's @handle) with failure_phase="${completed.record.failure_phase}" and distilled_logs.${supersededGuidance} Then reply 'Done.'.`
-            : `Verification FAILED (${completed.resultCode} / ${completed.record.failure_phase}) for Stage ${args.stage}! Immediately call jam_send to Builder's exact @handle with failure_phase="${completed.record.failure_phase}" and the verbatim distilled_logs, then reply 'Done.'.`,
+    next_action: nextAction,
   });
 }
 
@@ -2971,6 +3301,18 @@ async function handleSeal(args, config) {
           ok: false,
           code: 'PROOF_REQUIRED',
           error: `No valid passing dfmcp_verify proof matches ALL current inputs for Stage ${args.stage} (${resolvedSha}, ${args.spec_tests_sha256}). Run dfmcp_verify first.`,
+        },
+      };
+    }
+
+    if (config.enableOptimizer && (!state.optimization || state.optimization.status === 'PENDING' || state.optimization.status === 'NONE')) {
+      const stageDir = path.join(wsMeta.builderWorktreeDir || path.join(dirs.worktreesDir, `stage-${args.stage}-builder`), `stage-${args.stage}`);
+      return {
+        error: {
+          ok: false,
+          code: 'OPTIMIZATION_PENDING',
+          error: `OPTIMIZATION_PENDING: Stage ${args.stage} baseline (${resolvedSha}) has not completed the Optimization Gate yet. Hand off to the Optimizer seat first before calling dfmcp_seal.`,
+          next_action: `Do NOT seal yet. Send ONE concise jam_send to the Optimizer seat's exact @handle with stage=${args.stage}, baseline_commit_sha="${resolvedSha}", spec_sha256="${state.spec_sha256 || ''}", stageDir="${stageDir}", then reply 'Done.'.`,
         },
       };
     }
@@ -3221,7 +3563,16 @@ function buildRoleScopedNextAction(state, role, { maxStages = DEFAULT_MAX_STAGES
     return `Both inputs ready. Run dfmcp_verify(stage=${state.stage}, commit_sha="${state.candidate_commit_sha}", spec_tests_sha256="${state.spec_tests_sha256}").`;
   }
   if (s === STAGE_STATES.VERIFIED && (role === 'verifier' || role === 'all' || !role)) {
+    if (state.optimization?.status === 'PENDING') {
+      return `Baseline verified (${state.candidate_commit_sha}). Hand off Stage ${state.stage} to Optimizer before sealing.`;
+    }
     return `Proof verified. Run dfmcp_seal(stage=${state.stage}, commit_sha="${state.candidate_commit_sha}", spec_tests_sha256="${state.spec_tests_sha256}").`;
+  }
+  if (role === 'optimizer' && state.optimization?.status === 'PENDING') {
+    return `Read Stage ${state.stage} via dfmcp_read_spec, benchmark baseline vs distinct challengers in /tmp, then call dfmcp_commit (if verified gain) or dfmcp_complete_optimization(improved=false).`;
+  }
+  if (role === 'optimizer' && state.optimization?.status === 'NEEDS_FIX') {
+    return `Fix the reported optimization failure in stage-${state.stage}/ via dfmcp_write_file + dfmcp_commit, or call dfmcp_complete_optimization(improved=false) to restore verified baseline.`;
   }
   if (s === STAGE_STATES.NEEDS_FIX && (role === 'builder' || role === 'all' || !role)) {
     return `Fix reported failure inside stage-${state.stage}/ via dfmcp_write_file and commit via dfmcp_commit.`;
@@ -3378,6 +3729,16 @@ async function handleStatus(args, config) {
       confirmed_escalation_count: st.confirmed_escalation_count || 0,
     },
     last_error: lastError,
+    ...(st.optimization ? {
+      optimization: {
+        status: st.optimization.status,
+        baseline_commit_sha: st.optimization.baseline_commit_sha,
+        candidate_commit_sha: st.optimization.candidate_commit_sha,
+        verify_attempts: st.optimization.verify_attempts || 0,
+        max_attempts: st.optimization.max_attempts || 2,
+        summary: st.optimization.summary || null,
+      },
+    } : {}),
     allowed_actions: getAllowedActions(st, role, { maxStages }),
     next_action: buildRoleScopedNextAction(st, role, { maxStages, specLocked }),
     stages_overview: stagesOverview,
@@ -3544,6 +3905,8 @@ export async function handleToolCall(params, config) {
       return handleWriteFile(args, config);
     case 'dfmcp_commit':
       return handleCommit(args, config);
+    case 'dfmcp_complete_optimization':
+      return handleCompleteOptimization(args, config);
     case 'dfmcp_register_tests':
       return handleRegisterTests(args, config);
     case 'dfmcp_verify':

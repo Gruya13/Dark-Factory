@@ -14,8 +14,8 @@ const HARNESS_ROOTS = [
   path.join(ARENA_DIR, 'starfield-buildathon-2026'),
 ].filter((dir) => fs.existsSync(path.join(dir, 'harness')));
 
-test('all 4 master English mandates pass harness check._mandates and vocabulary.py across all available harness packages and tracks (0 violations)', () => {
-  const expectedFiles = ['builder.md', 'coordinator.md', 'spec-auditor.md', 'verifier.md'];
+test('all 5 master English mandates pass harness check._mandates and vocabulary.py across all available harness packages and tracks (0 violations)', () => {
+  const expectedFiles = ['builder.md', 'coordinator.md', 'optimizer.md', 'spec-auditor.md', 'verifier.md'];
   const actualFiles = fs.readdirSync(MANDATES_DIR).filter((f) => f.endsWith('.md')).sort();
   assert.deepEqual(actualFiles, expectedFiles);
   assert.ok(HARNESS_ROOTS.length > 0, 'Expected at least one harness package in arena/');

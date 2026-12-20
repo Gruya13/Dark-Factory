@@ -18,6 +18,7 @@ SEAT_ROLE="builder"
 INSTRUCTIONS_FILE=""
 STRICT_ROLES="0"
 ALLOW_INLINE_SPEC="0"
+ENABLE_OPTIMIZER="0"
 MAX_STAGES=""
 TRUST_DIRS=()
 
@@ -94,6 +95,8 @@ while [[ $# -gt 0 ]]; do
       STRICT_ROLES="1"; shift 1 ;;
     --allow-inline-spec)
       ALLOW_INLINE_SPEC="1"; shift 1 ;;
+    --enable-optimizer)
+      ENABLE_OPTIMIZER="1"; shift 1 ;;
     --max-stages)
       [[ $# -ge 2 ]] || { echo "Error: --max-stages requires a value" >&2; exit 2; }
       MAX_STAGES="$2"; shift 2 ;;
@@ -134,7 +137,7 @@ else
 fi
 
 TRUST_JSON="$(printf '%s\n' "${TRUST_DIRS[@]:-}")"
-python3 - "$GEMINI_DIR" "$MODEL_LABEL" "$MCP_SCRIPT" "$RUN_ROOT" "$SPEC_DIR" "$SPEC_MANIFEST" "$TRACK" "$HARNESS_ROOT" "$HARNESS_PYTHON" "$SCAFFOLD_DIR" "$SEAT_ROLE" "$STRICT_ROLES" "$ALLOW_INLINE_SPEC" "$MAX_STAGES" "$TRUST_JSON" <<'PY'
+python3 - "$GEMINI_DIR" "$MODEL_LABEL" "$MCP_SCRIPT" "$RUN_ROOT" "$SPEC_DIR" "$SPEC_MANIFEST" "$TRACK" "$HARNESS_ROOT" "$HARNESS_PYTHON" "$SCAFFOLD_DIR" "$SEAT_ROLE" "$STRICT_ROLES" "$ALLOW_INLINE_SPEC" "$ENABLE_OPTIMIZER" "$MAX_STAGES" "$TRUST_JSON" <<'PY'
 import json
 import pathlib
 import sys
@@ -153,9 +156,10 @@ import sys
     seat_role,
     strict_roles,
     allow_inline_spec,
+    enable_optimizer,
     max_stages,
     trust_raw,
-) = sys.argv[1:16]
+) = sys.argv[1:17]
 
 root = pathlib.Path(gemini_dir)
 args = [mcp_script]
@@ -179,6 +183,8 @@ if strict_roles == "1":
     args.append("--strict-roles")
 if allow_inline_spec == "1":
     args.append("--allow-inline-spec")
+if enable_optimizer == "1":
+    args.append("--enable-optimizer")
 
 mcp_env = {
     "DF_SEAT_ROLE": seat_role,
@@ -189,6 +195,8 @@ if spec_manifest:
     mcp_env["DF_SPEC_MANIFEST"] = spec_manifest
 if allow_inline_spec == "1":
     mcp_env["DF_ALLOW_INLINE_SPEC"] = "1"
+if enable_optimizer == "1":
+    mcp_env["DF_ENABLE_OPTIMIZER"] = "1"
 
 mcp_cfg = {
     "mcpServers": {

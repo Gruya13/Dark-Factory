@@ -6,7 +6,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/seat-homes.sh"
 df_load_seat_homes
 
-export CODEX_HOME="${DF_CHATGPT_CODEX_HOME:-$HOME/.codex-df-chatgpt}"
+if [[ "${DF_SEAT_ROLE:-}" == "optimizer" ]]; then
+  export CODEX_HOME="${DF_OPTIMIZER_CODEX_HOME:-${DF_CHATGPT_CODEX_HOME:-$HOME/.codex-df-optimizer}}"
+else
+  export CODEX_HOME="${DF_CHATGPT_CODEX_HOME:-$HOME/.codex-df-chatgpt}"
+fi
 export DF_STRICT_ROLES="${DF_STRICT_ROLES:-1}"
 export PATH="${HOME}/.local/share/mise/command-wrappers/bin:${HOME}/.local/share/mise/shims:${HOME}/.local/bin:${PATH}"
 
