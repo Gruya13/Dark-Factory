@@ -338,8 +338,10 @@ test('launch-factory-run.sh --preset 3-frontier-5seat --fresh-seat-homes --dry-r
     );
     assert.match(out, /DRY_RUN_OK preset=3-frontier-5seat/);
 
-    // All 5 mandates synced
+    // All 5 mandates synced (5-seat lean builder mandate)
     const mandatesDir = path.join(runRoot, 'result', 'mandates');
+    const builderMandate = fs.readFileSync(path.join(mandatesDir, 'df14-builder.md'), 'utf8');
+    assert.match(builderMandate, /post-verification Optimizer seat/);
     const optMandate = fs.readFileSync(path.join(mandatesDir, 'df14-optimizer.md'), 'utf8');
     assert.match(optMandate, /^Harness: Codex/m);
     assert.match(optMandate, /^Model: gpt-6\.3-astra/m);
@@ -350,11 +352,19 @@ test('launch-factory-run.sh --preset 3-frontier-5seat --fresh-seat-homes --dry-r
     const optWrapper = fs.readFileSync(path.join(runRoot, 'scratch', 'seat-wrappers', 'codex-optimizer.sh'), 'utf8');
     assert.match(optWrapper, /export DF_SEAT_ROLE=optimizer/);
 
-    // MCP --enable-optimizer configured on proxy home, Antigravity home, and optimizer home
+    // MCP --enable-optimizer configured on proxy home, Antigravity home, auditor home, and optimizer home
     const proxyCfg = fs.readFileSync(path.join(tmpDir, `.codex-df-${runId}`, 'config.toml'), 'utf8');
     assert.match(proxyCfg, /--enable-optimizer/);
     const agyCfg = fs.readFileSync(path.join(tmpDir, `.gemini-df-builder-${runId}`, 'config', 'mcp_config.json'), 'utf8');
     assert.match(agyCfg, /--enable-optimizer/);
+
+    const auditorCodexCfgPath = path.join(tmpDir, `.codex-df-chatgpt-${runId}`, 'config.toml');
+    if (fs.existsSync(auditorCodexCfgPath)) {
+      const auditorCfg = fs.readFileSync(auditorCodexCfgPath, 'utf8');
+      assert.match(auditorCfg, /model = "gpt-6\.3-astra"/);
+      assert.match(auditorCfg, /model_reasoning_effort = "medium"/);
+      assert.match(auditorCfg, /shell_tool = false/);
+    }
 
     const optCodexCfgPath = path.join(tmpDir, `.codex-df-optimizer-${runId}`, 'config.toml');
     if (fs.existsSync(optCodexCfgPath)) {

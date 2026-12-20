@@ -181,6 +181,9 @@ if [[ "$PRESET" == "3-frontier" || "$PRESET" == "3-frontier-5seat" || "$PRESET" 
   MODEL_A="${MODEL_A:-deepseek-flash}"
   MODEL_B="${MODEL_B:-deepseek-flash-verifier}"
   SEAT_PREFIX="${SEAT_PREFIX:-df14}"
+  if [[ "$PRESET" == "3-frontier-5seat" && "$AUDITOR_EFFORT_SET" != "1" ]]; then
+    AUDITOR_EFFORT="medium"
+  fi
   if [[ "$PRESET" == "3-frontier-swapped" ]]; then
     if [[ "$BUILDER_MODEL_SET" != "1" ]]; then
       BUILDER_MODEL="gpt-6.3-astra"
@@ -348,7 +351,11 @@ fi
 
 if [[ "$PRESET" == "3-frontier" || "$PRESET" == "3-frontier-5seat" ]]; then
   sync_mandate "${ROOT_DIR}/factory/mandates/coordinator.md"  "${RESULT_DIR}/mandates/${SEAT_PREFIX}-coordinator.md"  "Codex"       "$MODEL_A"
-  sync_mandate "${ROOT_DIR}/factory/mandates/builder.md"      "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md"      "Antigravity" "$BUILDER_MANDATE_MODEL"
+  BUILDER_MANDATE_SRC="${ROOT_DIR}/factory/mandates/builder.md"
+  if [[ "$ENABLE_OPTIMIZER" == "1" ]]; then
+    BUILDER_MANDATE_SRC="${ROOT_DIR}/factory/mandates/builder-5seat.md"
+  fi
+  sync_mandate "$BUILDER_MANDATE_SRC" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-builder.md" "Antigravity" "$BUILDER_MANDATE_MODEL"
   sync_mandate "${ROOT_DIR}/factory/mandates/spec-auditor.md" "${RESULT_DIR}/mandates/${SEAT_PREFIX}-spec-auditor.md" "Codex"       "$AUDITOR_MODEL"
   sync_mandate "${ROOT_DIR}/factory/mandates/verifier.md"     "${RESULT_DIR}/mandates/${VERIFIER_SEAT_NAME}.md"        "Codex"       "$MODEL_A"
   if [[ "$ENABLE_OPTIMIZER" == "1" ]]; then
