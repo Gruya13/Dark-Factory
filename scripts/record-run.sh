@@ -13,6 +13,7 @@ METRICS_LOG="${ROOT_DIR}/logs/soak-metrics.jsonl"
 DURATION_SEC="3600"
 INTERVAL_SEC="30"
 CAPTURE_TARGET="screen"
+RECORDER="auto"
 FPS="30"
 QUALITY="medium"
 NO_VIDEO="0"
@@ -24,6 +25,7 @@ while [[ $# -gt 0 ]]; do
     --duration) DURATION_SEC="$2"; shift 2 ;;
     --interval) INTERVAL_SEC="$2"; shift 2 ;;
     --target) CAPTURE_TARGET="$2"; shift 2 ;;
+    --recorder) RECORDER="$2"; shift 2 ;;
     --fps) FPS="$2"; shift 2 ;;
     --quality) QUALITY="$2"; shift 2 ;;
     --no-video) NO_VIDEO="1"; shift 1 ;;
@@ -37,10 +39,27 @@ if [[ -n "$OUTPUT_MP4" ]]; then
 fi
 
 run_inner() {
-  local rec_pid=""
+  # Must be global (not local) so the EXIT trap still sees them after run_inner returns.
+  rec_pid=""
+  sleep_pid=""
+  chosen_recorder="$RECORDER"
+  if [[ "$chosen_recorder" == "auto" ]]; then
+    if [[ "$CAPTURE_TARGET" == HEADLESS-* ]]; then
+      chosen_recorder="wf-recorder"
+    else
+      chosen_recorder="gsr"
+    fi
+  fi
   cleanup() {
-    if [[ -n "$rec_pid" ]] && kill -0 "$rec_pid" 2>/dev/null; then
-      kill -INT "$rec_pid" 2>/dev/null || true
+    if [[ -n "${sleep_pid:-}" ]] && kill -0 "$sleep_pid" 2>/dev/null; then
+      kill -TERM "$sleep_pid" 2>/dev/null || true
+    fi
+    if [[ -n "${rec_pid:-}" ]] && kill -0 "$rec_pid" 2>/dev/null; then
+      if [[ "${chosen_recorder:-}" == "wf-recorder" ]]; then
+        kill -TERM "$rec_pid" 2>/dev/null || true
+      else
+        kill -INT "$rec_pid" 2>/dev/null || true
+      fi
       wait "$rec_pid" 2>/dev/null || true
     fi
   }
@@ -48,14 +67,36 @@ run_inner() {
   trap 'exit 0' INT TERM
 
   if [[ "$NO_VIDEO" != "1" && -n "$OUTPUT_MP4" ]]; then
-    gpu-screen-recorder \
-      -w "$CAPTURE_TARGET" \
-      -f "$FPS" \
-      -q "$QUALITY" \
-      -k h264 \
-      -c mp4 \
-      -o "$OUTPUT_MP4" &
-    rec_pid=$!
+    if [[ "$chosen_recorder" == "wf-recorder" ]]; then
+      local crf="24"
+      case "$QUALITY" in
+        very_high|ultra) crf="18" ;;
+        high) crf="21" ;;
+        medium) crf="24" ;;
+        low) crf="28" ;;
+      esac
+      wf-recorder \
+        -D \
+        --no-dmabuf \
+        -o "$CAPTURE_TARGET" \
+        -r "$FPS" \
+        -c libx264 \
+        -p preset=veryfast \
+        -p "crf=${crf}" \
+        -x yuv420p \
+        -y \
+        -f "$OUTPUT_MP4" &
+      rec_pid=$!
+    else
+      gpu-screen-recorder \
+        -w "$CAPTURE_TARGET" \
+        -f "$FPS" \
+        -q "$QUALITY" \
+        -k h264 \
+        -c mp4 \
+        -o "$OUTPUT_MP4" &
+      rec_pid=$!
+    fi
   fi
 
   local start_ts now elapsed
@@ -85,11 +126,14 @@ run_inner() {
     fi
     local remaining=$((DURATION_SEC - elapsed))
     local step=$(( remaining < INTERVAL_SEC ? remaining : INTERVAL_SEC ))
-    sleep "$step"
+    sleep "$step" &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=""
   done
 }
 
-export OUTPUT_MP4 METRICS_LOG DURATION_SEC INTERVAL_SEC CAPTURE_TARGET FPS QUALITY NO_VIDEO
+export ROOT_DIR OUTPUT_MP4 METRICS_LOG DURATION_SEC INTERVAL_SEC CAPTURE_TARGET RECORDER FPS QUALITY NO_VIDEO
 export -f run_inner
 
 if command -v systemd-inhibit >/dev/null 2>&1; then
